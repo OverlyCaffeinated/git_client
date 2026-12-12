@@ -1,6 +1,7 @@
 //! Index staging and working-tree diffs (GIT-21).
 
 use std::fs;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
 use crate::diff::{parse_unified_diff, MAX_DIFF_LINES};
 use crate::error::Result;
@@ -8,14 +9,21 @@ use crate::model::{DiffHunk, DiffLine, FileDiff, FileStatus, LineOrigin};
 use crate::util::run_git;
 use crate::GitRepo;
 
+/// Only the first 8 KiB of an untracked file are examined for NUL bytes.
+const BINARY_SNIFF_BYTES: usize = 8192;
+/// Retained preview lines are bounded so one enormous line cannot inflate the
+/// model. The remainder of the line is still streamed, never materialised.
+const MAX_PREVIEW_LINE_BYTES: usize = 1024;
+
 impl GitRepo {
-    /// Stage exactly the given paths. Paths are passed after `--` so names
-    /// beginning with a dash are never mistaken for options.
+    /// Stage exactly the given paths. `--literal-pathspecs` stops Git from
+    /// interpreting `[id]`, `*`, `?` or a leading `:` as pathspec magic;
+    /// `--` also keeps names beginning with a dash from becoming options.
     pub fn stage_files(&self, paths: &[String]) -> Result<()> {
         if paths.is_empty() {
             return Ok(());
         }
-        let mut args: Vec<&str> = vec!["add", "--"];
+        let mut args: Vec<&str> = vec!["--literal-pathspecs", "add", "--"];
         args.extend(paths.iter().map(String::as_str));
         run_git(self.root(), args)?;
         Ok(())
@@ -29,11 +37,12 @@ impl GitRepo {
         if self.head_is_unborn() {
             // `git restore --staged` needs HEAD; an unborn repository has no
             // tree to restore from, so drop the index entries directly.
-            let mut args: Vec<&str> = vec!["rm", "--cached", "-r", "--"];
+            let mut args: Vec<&str> =
+                vec!["--literal-pathspecs", "rm", "--cached", "-r", "--"];
             args.extend(paths.iter().map(String::as_str));
             run_git(self.root(), args)?;
         } else {
-            let mut args: Vec<&str> = vec!["restore", "--staged", "--"];
+            let mut args: Vec<&str> = vec!["--literal-pathspecs", "restore", "--staged", "--"];
             args.extend(paths.iter().map(String::as_str));
             run_git(self.root(), args)?;
         }
@@ -49,9 +58,25 @@ impl GitRepo {
     /// Unstage every change without modifying working-tree files.
     pub fn unstage_all(&self) -> Result<()> {
         if self.head_is_unborn() {
-            run_git(self.root(), ["rm", "--cached", "-r", "--", "."])?;
+            // With an empty index `--ignore-unmatch` makes `git rm` a no-op
+            // instead of failing with "pathspec '.' did not match any files".
+            run_git(
+                self.root(),
+                [
+                    "--literal-pathspecs",
+                    "rm",
+                    "--cached",
+                    "-r",
+                    "--ignore-unmatch",
+                    "--",
+                    ".",
+                ],
+            )?;
         } else {
-            run_git(self.root(), ["restore", "--staged", "--", "."])?;
+            run_git(
+                self.root(),
+                ["--literal-pathspecs", "restore", "--staged", "--", "."],
+            )?;
         }
         Ok(())
     }
@@ -104,13 +129,37 @@ impl GitRepo {
     }
 
     fn preview_untracked(&self, path: &str) -> Option<FileDiff> {
-        let data = fs::read(self.root().join(path)).ok()?;
-        let size = data.len() as u64;
-        // A NUL byte in the first chunk is a reliable enough binary signal;
-        // binary content is deliberately never pushed into the diff view.
-        let is_binary = data.iter().take(8192).any(|&byte| byte == 0);
+        let full = self.root().join(path);
+        // Never follow the link: showing its destination as content would
+        // leak files outside the work tree, and broken links would vanish.
+        let meta = fs::symlink_metadata(&full).ok()?;
 
-        if is_binary {
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(&full).ok()?;
+            return Some(FileDiff {
+                path: path.to_string(),
+                old_path: None,
+                status: FileStatus::Untracked,
+                is_binary: false,
+                old_size: None,
+                new_size: None,
+                hunks: Vec::new(),
+                truncated: false,
+                total_lines: 0,
+                notice: Some(format!("Untracked symlink → {}", target.to_string_lossy())),
+            });
+        }
+
+        // FIFOs, sockets, devices and directories are skipped rather than
+        // opened: reading a FIFO without a writer would block forever.
+        if !meta.file_type().is_file() {
+            return None;
+        }
+
+        let size = meta.len();
+        let file = fs::File::open(&full).ok()?;
+        let mut reader = BufReader::new(file);
+        if sniff_binary(&mut reader).ok()? {
             return Some(FileDiff {
                 path: path.to_string(),
                 old_path: None,
@@ -125,13 +174,10 @@ impl GitRepo {
             });
         }
 
-        let text = String::from_utf8_lossy(&data);
-        let all: Vec<String> = text.lines().map(str::to_string).collect();
-        let total_lines = all.len();
-        let kept = total_lines.min(MAX_DIFF_LINES);
-        let lines: Vec<DiffLine> = all
+        let (total_lines, preview) = stream_preview_lines(&mut reader).ok()?;
+        let kept = preview.len();
+        let lines: Vec<DiffLine> = preview
             .into_iter()
-            .take(kept)
             .enumerate()
             .map(|(i, content)| DiffLine {
                 origin: LineOrigin::Addition,
@@ -161,6 +207,70 @@ impl GitRepo {
             notice: None,
         })
     }
+}
+
+/// Look for a NUL byte in the first `BINARY_SNIFF_BYTES` only, then rewind so
+/// the same reader can be streamed for the text preview. No whole-file read.
+fn sniff_binary<R: BufRead + Seek>(reader: &mut R) -> std::io::Result<bool> {
+    let mut head = vec![0u8; BINARY_SNIFF_BYTES];
+    let mut filled = 0;
+    while filled < head.len() {
+        let read = reader.read(&mut head[filled..])?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    reader.seek(SeekFrom::Start(0))?;
+    Ok(head[..filled].contains(&0))
+}
+
+/// Count every line of a (text) file but retain at most `MAX_DIFF_LINES`
+/// lines of at most `MAX_PREVIEW_LINE_BYTES` bytes each. The reader is
+/// consumed incrementally, so peak memory is independent of file size.
+fn stream_preview_lines<R: BufRead>(reader: &mut R) -> std::io::Result<(usize, Vec<String>)> {
+    let mut total_lines = 0;
+    let mut kept: Vec<String> = Vec::new();
+    let mut current: Vec<u8> = Vec::new();
+    let mut has_content = false;
+
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            if has_content {
+                total_lines += 1;
+                if kept.len() < MAX_DIFF_LINES {
+                    kept.push(preview_line(&current));
+                }
+            }
+            break;
+        }
+
+        let mut consumed = 0;
+        for &byte in chunk {
+            consumed += 1;
+            if byte == b'\n' {
+                total_lines += 1;
+                if kept.len() < MAX_DIFF_LINES {
+                    kept.push(preview_line(&current));
+                }
+                current.clear();
+                has_content = false;
+            } else {
+                has_content = true;
+                if kept.len() < MAX_DIFF_LINES && current.len() < MAX_PREVIEW_LINE_BYTES {
+                    current.push(byte);
+                }
+            }
+        }
+        reader.consume(consumed);
+    }
+    Ok((total_lines, kept))
+}
+
+/// Match `str::lines()`: drop a CR before LF and replace invalid UTF-8.
+fn preview_line(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes.strip_suffix(b"\r").unwrap_or(bytes)).into_owned()
 }
 
 #[cfg(test)]
@@ -409,5 +519,175 @@ mod tests {
         let status = t.repo.worktree_status().expect("status");
         assert_eq!(status.staged.len(), 1);
         assert_eq!(status.staged[0].path, "-dash.txt");
+    }
+
+    #[test]
+    fn literal_pathspecs_treat_glob_and_colon_names_exactly() {
+        let odd = [
+            "app/users/[id]/page.tsx",
+            "a*b.txt",
+            "q?.txt",
+            ":leading.txt",
+        ];
+        let t = TestRepo::new();
+        for path in odd {
+            t.write(path, b"base\n");
+        }
+        t.write("plain.txt", b"base\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "base"]);
+
+        for path in odd {
+            t.write(path, b"changed\n");
+        }
+        t.write("plain.txt", b"changed\n");
+
+        t.repo
+            .stage_files(&paths(&odd))
+            .expect("stage literal pathspecs");
+        let status = t.repo.worktree_status().expect("status");
+        let mut staged: Vec<&str> = status.staged.iter().map(|f| f.path.as_str()).collect();
+        staged.sort_unstable();
+        let mut expected: Vec<&str> = odd.to_vec();
+        expected.sort_unstable();
+        assert_eq!(staged, expected);
+        assert!(status.unstaged.iter().any(|f| f.path == "plain.txt"));
+
+        t.repo
+            .unstage_files(&paths(&odd))
+            .expect("unstage literal pathspecs");
+        let status = t.repo.worktree_status().expect("status");
+        assert!(status.staged.is_empty(), "staged: {:?}", status.staged);
+        assert_eq!(status.unstaged.len(), odd.len() + 1);
+
+        // The unborn-head fallback uses `git rm --cached` and needs the same
+        // literal treatment for these names.
+        let u = TestRepo::new();
+        for path in odd {
+            u.write(path, b"fresh\n");
+        }
+        u.repo
+            .stage_files(&paths(&odd))
+            .expect("stage literal pathspecs on unborn HEAD");
+        assert_eq!(u.repo.worktree_status().expect("status").staged.len(), 4);
+        u.repo
+            .unstage_files(&paths(&odd))
+            .expect("unstage literal pathspecs on unborn HEAD");
+        let status = u.repo.worktree_status().expect("status");
+        assert!(status.staged.is_empty());
+        assert_eq!(status.untracked.len(), odd.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untracked_preview_renders_symlinks_and_skips_special_files() {
+        use std::os::unix::fs::symlink;
+
+        let t = TestRepo::new();
+        t.write("target.txt", b"secret target content\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "base"]);
+
+        symlink("target.txt", t.dir.join("link.txt")).expect("symlink");
+        symlink("missing.txt", t.dir.join("broken.txt")).expect("broken symlink");
+
+        let outside = std::env::temp_dir().join(format!("git35-outside-{}", std::process::id()));
+        fs::write(&outside, b"outside secret content\n").expect("outside file");
+        symlink(&outside, t.dir.join("outside-link.txt")).expect("outside symlink");
+
+        let fifo = t.dir.join("pipe");
+        assert!(Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo")
+            .success());
+
+        // A FIFO must not be opened at all: fs::read on it would block.
+        assert!(t.repo.preview_untracked("pipe").is_none());
+
+        let diff = t.repo.working_diff(false).expect("working diff");
+        assert!(!diff.iter().any(|f| f.path == "pipe"));
+
+        let link = diff
+            .iter()
+            .find(|f| f.path == "link.txt")
+            .expect("symlink preview");
+        assert_eq!(link.status, FileStatus::Untracked);
+        assert!(link.hunks.is_empty());
+        assert_eq!(
+            link.notice.as_deref(),
+            Some("Untracked symlink → target.txt")
+        );
+
+        let broken = diff
+            .iter()
+            .find(|f| f.path == "broken.txt")
+            .expect("broken symlink preview");
+        assert_eq!(
+            broken.notice.as_deref(),
+            Some("Untracked symlink → missing.txt")
+        );
+
+        let outside_link = diff
+            .iter()
+            .find(|f| f.path == "outside-link.txt")
+            .expect("outside symlink preview");
+        assert!(outside_link
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains(outside.to_string_lossy().as_ref())));
+
+        // No preview may contain the contents of a symlink's target.
+        for file in &diff {
+            for hunk in &file.hunks {
+                for line in &hunk.lines {
+                    assert!(!line.content.contains("secret target content"));
+                    assert!(!line.content.contains("outside secret content"));
+                }
+            }
+        }
+        let _ = fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn unstage_all_is_noop_on_empty_unborn_head() {
+        let t = TestRepo::new();
+        assert!(t.repo.head_info().expect("head").unborn);
+        t.repo.unstage_all().expect("empty unborn unstage");
+        assert!(t.repo.worktree_status().expect("status").staged.is_empty());
+
+        // Still works when the first commit exists but nothing is staged.
+        t.write("file.txt", b"one\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "base"]);
+        t.repo.unstage_all().expect("nothing staged");
+        assert!(t.repo.worktree_status().expect("status").staged.is_empty());
+    }
+
+    #[test]
+    fn untracked_preview_sniffs_only_first_8kib_and_bounds_line_length() {
+        let t = TestRepo::new();
+        // A NUL past the 8 KiB sniff window must not mark the file as binary.
+        let mut content = vec![b'a'; 9000];
+        content.extend_from_slice(b"\x00\n");
+        t.write("late-nul.txt", &content);
+        // A single enormous line must not be materialised in the model.
+        t.write("long-line.txt", &[vec![b'x'; 200_000], vec![b'\n']].concat());
+
+        let diff = t.repo.working_diff(false).expect("working diff");
+        assert_eq!(diff.len(), 2);
+        let late = diff.iter().find(|f| f.path == "late-nul.txt").expect("late");
+        assert!(!late.is_binary);
+        assert_eq!(late.hunks[0].lines.len(), 1);
+        assert_eq!(late.hunks[0].lines[0].content.len(), MAX_PREVIEW_LINE_BYTES);
+
+        let long = diff
+            .iter()
+            .find(|f| f.path == "long-line.txt")
+            .expect("long");
+        assert!(!long.is_binary);
+        assert_eq!(long.total_lines, 1);
+        assert_eq!(long.hunks[0].lines.len(), 1);
+        assert_eq!(long.hunks[0].lines[0].content.len(), MAX_PREVIEW_LINE_BYTES);
     }
 }
