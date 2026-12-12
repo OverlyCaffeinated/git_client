@@ -6,6 +6,39 @@ use std::process::{Command, Output, Stdio};
 
 use crate::error::{GitError, Result};
 
+/// Build a `git` command in `repo` with the environment and platform settings
+/// every invocation needs.
+///
+/// `GitError::from_command` matches English phrases in git's stderr, so the
+/// child is pinned to the C locale regardless of the user's settings. On
+/// Windows, release GUI builds (`windows_subsystem = "windows"`) would otherwise
+/// flash a console window on every command, including background polls.
+fn git_command<I, S>(repo: &Path, args: I) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("LC_MESSAGES", "C")
+        .env("LANGUAGE", "C")
+        // `LC_ALL` overrides `LC_MESSAGES` where present, so neutralise it too.
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    command
+}
+
 /// Run git in `repo` and fail with a translated [`GitError`] on non-zero exit.
 pub fn run_git<I, S>(repo: &Path, args: I) -> Result<Output>
 where
@@ -13,13 +46,7 @@ where
     S: AsRef<OsStr>,
 {
     let args: Vec<S> = args.into_iter().collect();
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(&args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(GitError::io)?;
+    let output = git_command(repo, &args).output().map_err(GitError::io)?;
 
     if !output.status.success() {
         let strs: Vec<&str> = args
@@ -50,13 +77,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(GitError::io)
+    git_command(repo, args).output().map_err(GitError::io)
 }
 
 /// True when `git -C repo rev-parse --git-dir` succeeds.
@@ -91,4 +112,43 @@ pub fn parse_git_timestamp(raw: &str) -> i64 {
 /// Shorten a full hash to the standard 7 characters.
 pub fn short_hash(hash: &str) -> String {
     hash.chars().take(7).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every git child must pin the C locale so `GitError::from_command`'s
+    /// English phrase matching works under non-English system locales.
+    #[test]
+    fn git_command_forces_c_locale() {
+        let command = git_command(Path::new("/tmp"), ["status", "--short"]);
+        let envs: Vec<_> = command.get_envs().collect();
+        for key in ["LC_MESSAGES", "LANGUAGE", "LC_ALL"] {
+            assert!(
+                envs.iter()
+                    .any(|(k, v)| *k == OsStr::new(key) && *v == Some(OsStr::new("C"))),
+                "git command must set {}=C, got {:?}",
+                key,
+                envs
+            );
+        }
+    }
+
+    /// The shared builder must still target the requested repository and pass
+    /// arguments through unchanged.
+    #[test]
+    fn git_command_targets_repo_and_forwards_args() {
+        let command = git_command(Path::new("/repo"), ["rev-parse", "--git-dir"]);
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                OsStr::new("-C"),
+                OsStr::new("/repo"),
+                OsStr::new("rev-parse"),
+                OsStr::new("--git-dir"),
+            ]
+        );
+    }
 }
