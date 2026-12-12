@@ -120,10 +120,7 @@ impl GitError {
                 GitErrorKind::MissingIdentity,
                 "Git needs an author identity. Configure user.name and user.email in your Git settings, then try again.",
             )
-        } else if lower.contains("already exists")
-            || lower.contains("a branch named")
-            || lower.contains("refname")
-        {
+        } else if lower.contains("already exists") || lower.contains("a branch named") {
             (
                 GitErrorKind::BranchExists,
                 "A branch or ref with that name already exists. Choose a different name.",
@@ -143,7 +140,10 @@ impl GitError {
                 GitErrorKind::Unmerged,
                 "This branch contains commits that are not merged yet. Use force delete only if you are sure you want to discard them.",
             )
-        } else if lower.contains("conflict") {
+        } else if lower.contains("conflict")
+            || lower.contains("would be overwritten by")
+            || lower.contains("unmerged files")
+        {
             (
                 GitErrorKind::Conflict,
                 "The operation was blocked by uncommitted changes. Commit or stash them first.",
@@ -230,3 +230,52 @@ impl Serialize for GitError {
 }
 
 pub type Result<T> = std::result::Result<T, GitError>;
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    /// Build a failed-command output without relying on a real git failure.
+    /// `from_command` classifies from the captured text, not the exit status.
+    fn failure(stderr: &str) -> GitError {
+        let status = Command::new("git")
+            .arg("--version")
+            .output()
+            .expect("git must be installed")
+            .status;
+        GitError::from_command(
+            &["checkout", "main"],
+            &Output {
+                status,
+                stdout: Vec::new(),
+                stderr: stderr.as_bytes().to_vec(),
+            },
+        )
+    }
+
+    #[test]
+    fn checkout_overwrite_and_unmerged_files_are_conflicts() {
+        let overwrite = failure(
+            "error: Your local changes to the following files would be overwritten by checkout:\n\tfile.txt\nPlease commit your changes or stash them before you switch branches.",
+        );
+        assert_eq!(overwrite.kind, GitErrorKind::Conflict);
+        assert_eq!(overwrite.hint(), Some("Commit or stash your changes first."));
+
+        let unmerged = failure(
+            "error: Committing is not possible because you have unmerged files.\nhint: Fix them up in the work tree, and then use 'git add/rm <file>'.",
+        );
+        assert_eq!(unmerged.kind, GitErrorKind::Conflict);
+    }
+
+    #[test]
+    fn generic_refname_error_is_not_branch_exists() {
+        let invalid = failure("fatal: refname 'refs/heads/feature..x' is invalid");
+        assert_ne!(invalid.kind, GitErrorKind::BranchExists);
+        assert_eq!(invalid.kind, GitErrorKind::GitCommand);
+
+        let exists = failure("fatal: a branch named 'feature' already exists");
+        assert_eq!(exists.kind, GitErrorKind::BranchExists);
+    }
+}
