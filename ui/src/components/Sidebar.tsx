@@ -6,7 +6,8 @@ export interface SidebarProps {
   selectedHash: string | null;
   onSelect(hash: string): void;
   onCheckout(name: string): void;
-  onNewBranch(): void;
+  /** `startPoint` is the clicked ref's hash/name; omitted for the Cmd/Ctrl+B shortcut. */
+  onNewBranch(startPoint?: string | null): void;
   onDelete(name: string): void;
 }
 
@@ -16,6 +17,21 @@ interface MenuState {
   label: string;
   checkoutName: string | null;
   deleteName: string | null;
+  startPoint: string;
+}
+
+// The menu is position:fixed and sized by its content (title + up to three
+// items). Estimate its footprint so a right-click near an edge cannot push it
+// off-screen and clip the actions.
+const MENU_WIDTH = 210;
+const MENU_HEIGHT = 150;
+
+function clampMenuPosition(x: number, y: number): { left: number; top: number } {
+  if (typeof window === 'undefined') return { left: x, top: y };
+  return {
+    left: Math.max(0, Math.min(x, window.innerWidth - MENU_WIDTH)),
+    top: Math.max(0, Math.min(y, window.innerHeight - MENU_HEIGHT)),
+  };
 }
 
 function matches(filter: string, ...values: (string | null | undefined)[]): boolean {
@@ -66,7 +82,7 @@ interface RefRowProps {
   canDelete: boolean;
   onSelect(hash: string): void;
   onCheckout(): void;
-  onNewBranch(): void;
+  onNewBranch(startPoint: string): void;
   onDelete(): void;
   onMenu(x: number, y: number): void;
 }
@@ -92,6 +108,9 @@ function RefRow({
       onClick={() => hash && onSelect(hash)}
       onContextMenu={(event) => {
         event.preventDefault();
+        // Keep the event from reaching the window-level listener that closes
+        // an already-open menu, so right-clicking a second row switches it.
+        event.stopPropagation();
         onMenu(event.clientX, event.clientY);
       }}
       title={hash ? `${label} — click to inspect ${hash.slice(0, 8)}` : label}
@@ -120,7 +139,7 @@ function RefRow({
           title="New branch from here"
           onClick={(event) => {
             event.stopPropagation();
-            onNewBranch();
+            onNewBranch(hash ?? label);
           }}
         >
           ＋
@@ -158,11 +177,16 @@ export function Sidebar({
   useEffect(() => {
     if (!menu) return;
     const close = () => setMenu(null);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMenu(null);
+    };
     window.addEventListener('click', close);
     window.addEventListener('contextmenu', close);
+    window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('click', close);
       window.removeEventListener('contextmenu', close);
+      window.removeEventListener('keydown', onKeyDown);
     };
   }, [menu]);
 
@@ -189,7 +213,11 @@ export function Sidebar({
     label: string,
     checkoutName: string | null,
     deleteName: string | null,
-  ) => setMenu({ x: event.clientX, y: event.clientY, label, checkoutName, deleteName });
+    startPoint: string,
+  ) =>
+    setMenu({ x: event.clientX, y: event.clientY, label, checkoutName, deleteName, startPoint });
+
+  const menuPosition = menu ? clampMenuPosition(menu.x, menu.y) : null;
 
   return (
     <div className="sidebar">
@@ -246,7 +274,15 @@ export function Sidebar({
                     onCheckout={() => onCheckout(branch.name)}
                     onNewBranch={onNewBranch}
                     onDelete={() => onDelete(branch.name)}
-                    onMenu={(x, y) => openMenu({ clientX: x, clientY: y }, branch.name, branch.name, branch.name)}
+                    onMenu={(x, y) =>
+                      openMenu(
+                        { clientX: x, clientY: y },
+                        branch.name,
+                        branch.isActive ? null : branch.name,
+                        branch.isActive ? null : branch.name,
+                        hash ?? branch.name,
+                      )
+                    }
                   />
                 );
               })}
@@ -281,7 +317,13 @@ export function Sidebar({
                     onNewBranch={onNewBranch}
                     onDelete={() => undefined}
                     onMenu={(x, y) =>
-                      openMenu({ clientX: x, clientY: y }, branch.fullName, branch.fullName, null)
+                      openMenu(
+                        { clientX: x, clientY: y },
+                        branch.fullName,
+                        branch.fullName,
+                        null,
+                        hash ?? branch.fullName,
+                      )
                     }
                   />
                 );
@@ -314,7 +356,9 @@ export function Sidebar({
                     onCheckout={() => undefined}
                     onNewBranch={onNewBranch}
                     onDelete={() => undefined}
-                    onMenu={(x, y) => openMenu({ clientX: x, clientY: y }, tag.name, null, null)}
+                    onMenu={(x, y) =>
+                      openMenu({ clientX: x, clientY: y }, tag.name, null, null, hash ?? tag.name)
+                    }
                   />
                 );
               })}
@@ -326,7 +370,7 @@ export function Sidebar({
       {menu && (
         <div
           className="context-menu"
-          style={{ left: menu.x, top: menu.y }}
+          style={{ left: menuPosition?.left, top: menuPosition?.top }}
           onClick={(event) => event.stopPropagation()}
         >
           <div className="context-menu-title">{menu.label}</div>
@@ -346,7 +390,7 @@ export function Sidebar({
             className="context-item"
             type="button"
             onClick={() => {
-              onNewBranch();
+              onNewBranch(menu.startPoint);
               setMenu(null);
             }}
           >
