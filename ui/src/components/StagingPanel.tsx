@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { CSSProperties } from 'react';
 import type { FileChange, RepoSnapshot } from '../types';
 
@@ -250,9 +250,12 @@ function FileSection({
   onAll,
 }: FileSectionProps) {
   const prefix = staged ? 's:' : 'u:';
+  const sectionPaths = new Set(files.map((file) => file.path));
   const selectedPaths = Array.from(selectedKeys)
     .filter((key) => key.startsWith(prefix))
-    .map((key) => key.slice(prefix.length));
+    .map((key) => key.slice(prefix.length))
+    // Never show or submit a path that is no longer in this section.
+    .filter((path) => sectionPaths.has(path));
   const allLabel = staged ? 'Unstage All' : 'Stage All';
   const batchLabel = staged ? 'Unstage selected' : 'Stage selected';
 
@@ -313,36 +316,66 @@ export function StagingPanel({
     });
   };
 
-  const clearPaths = (paths: string[]) => {
+  // Keys that still point at a file in the current snapshot. Pruning them
+  // prevents ghost batch buttons on empty sections and stops stale paths from
+  // being submitted after a refresh moves or removes files.
+  const validKeys = useMemo(() => {
+    const keys = new Set<string>();
+    const status = snapshot.status;
+    for (const file of status?.staged ?? []) keys.add(selectionKey(true, file.path));
+    for (const file of status?.unstaged ?? []) keys.add(selectionKey(false, file.path));
+    for (const file of status?.untracked ?? []) keys.add(selectionKey(false, file.path));
+    return keys;
+  }, [snapshot]);
+
+  const activeKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const key of selectedKeys) if (validKeys.has(key)) keys.add(key);
+    return keys;
+  }, [selectedKeys, validKeys]);
+
+  useEffect(() => {
+    setSelectedKeys((previous) => (previous.size === activeKeys.size ? previous : activeKeys));
+  }, [activeKeys]);
+
+  const clearSide = (staged: boolean) => {
+    const prefix = staged ? 's:' : 'u:';
+    setSelectedKeys((previous) => {
+      const next = new Set<string>();
+      for (const key of previous) if (!key.startsWith(prefix)) next.add(key);
+      return next;
+    });
+  };
+
+  // Only clear the side that was acted upon: a partially staged file can be
+  // selected in both sections, and the other side's choice must survive.
+  const clearPaths = (paths: string[], staged: boolean) => {
     if (paths.length === 0) return;
     setSelectedKeys((previous) => {
       const next = new Set(previous);
-      for (const path of paths) {
-        next.delete(selectionKey(true, path));
-        next.delete(selectionKey(false, path));
-      }
+      for (const path of paths) next.delete(selectionKey(staged, path));
       return next;
     });
   };
 
   const handleStage = (paths: string[]) => {
     onStage(paths);
-    clearPaths(paths);
+    clearPaths(paths, false);
   };
 
   const handleUnstage = (paths: string[]) => {
     onUnstage(paths);
-    clearPaths(paths);
+    clearPaths(paths, true);
   };
 
   const handleStageAll = () => {
     onStageAll();
-    setSelectedKeys(new Set());
+    clearSide(false);
   };
 
   const handleUnstageAll = () => {
     onUnstageAll();
-    setSelectedKeys(new Set());
+    clearSide(true);
   };
 
   const status = snapshot.status;
@@ -376,7 +409,7 @@ export function StagingPanel({
         title="Staged Changes"
         files={staged}
         staged
-        selectedKeys={selectedKeys}
+        selectedKeys={activeKeys}
         emptyHint="Nothing staged yet. Select files below to include them in your next commit."
         onToggle={toggleKey}
         onSelectFile={onSelectFile}
@@ -387,7 +420,7 @@ export function StagingPanel({
         title="Unstaged / Untracked Changes"
         files={unstaged}
         staged={false}
-        selectedKeys={selectedKeys}
+        selectedKeys={activeKeys}
         emptyHint="Working tree is clean — no unstaged or untracked changes."
         onToggle={toggleKey}
         onSelectFile={onSelectFile}

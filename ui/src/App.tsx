@@ -178,14 +178,37 @@ export default function App() {
     path: string;
     staged: boolean;
   } | null>(null);
+  const [showAllWorkingFiles, setShowAllWorkingFiles] = useState(false);
 
   const layout = useMemo(() => computeGraphLayout(snapshot), [snapshot]);
   const repoPath = snapshot?.path ?? null;
   const stagedCount = snapshot?.status.staged.length ?? 0;
   const stagedSignature =
     snapshot?.status.staged.map((file) => `${file.path}:${file.status}`).join('\u0000') ?? '';
+
+  // A selection only makes sense while its file is still in the section it was
+  // picked from. Deriving this instead of trusting the raw state keeps the diff
+  // side and scope correct even on the render where a refresh moves the file
+  // between the staged and unstaged sections.
+  const effectiveSelection = useMemo(() => {
+    if (!selectedWorkingFile || !snapshot) return null;
+    const section = selectedWorkingFile.staged
+      ? snapshot.status.staged
+      : [...snapshot.status.unstaged, ...snapshot.status.untracked];
+    return section.some((file) => file.path === selectedWorkingFile.path)
+      ? selectedWorkingFile
+      : null;
+  }, [selectedWorkingFile, snapshot]);
+
   const workingStaged =
-    selectedWorkingFile?.staged ?? (snapshot ? snapshot.status.staged.length > 0 : true);
+    effectiveSelection?.staged ?? (snapshot ? snapshot.status.staged.length > 0 : true);
+  const visibleWorkingDiff = useMemo(
+    () =>
+      showAllWorkingFiles || !effectiveSelection
+        ? workingDiff
+        : workingDiff.filter((file) => file.path === effectiveSelection.path),
+    [workingDiff, showAllWorkingFiles, effectiveSelection],
+  );
 
   // Persist sidebar widths across sessions.
   useEffect(() => {
@@ -230,11 +253,28 @@ export default function App() {
     [leftWidth, rightWidth],
   );
 
-  // Working-tree diff for the Changes tab. Re-fetch when the repo path, the
-  // staged set, or the side selected in StagingPanel changes.
+  // A new repository or a file that moved out of its section invalidates the
+  // file selection and its "show all files" scope.
   useEffect(() => {
-    if (!repoPath) {
-      setWorkingDiff([]);
+    setSelectedWorkingFile(null);
+    setShowAllWorkingFiles(false);
+  }, [repoPath]);
+
+  useEffect(() => {
+    if (selectedWorkingFile && !effectiveSelection) {
+      setSelectedWorkingFile(null);
+      setShowAllWorkingFiles(false);
+    }
+  }, [selectedWorkingFile, effectiveSelection]);
+
+  // Working-tree diff for the Changes tab. `snapshot` is replaced on every
+  // refresh (including the external-change poller), so staged, unstaged and
+  // untracked edits made inside or outside the app all reload the diff rather
+  // than leaving a stale one behind. Skip entirely while the tab is hidden.
+  useEffect(() => {
+    if (rightTab !== 'changes' || !repoPath) {
+      setDiffLoading(false);
+      if (!repoPath) setWorkingDiff([]);
       return;
     }
     let cancelled = false;
@@ -256,7 +296,15 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [repoPath, workingStaged, stagedSignature, selectedWorkingFile?.path, pushToast]);
+  }, [
+    repoPath,
+    rightTab,
+    snapshot,
+    workingStaged,
+    stagedSignature,
+    effectiveSelection?.path,
+    pushToast,
+  ]);
 
   const runMutation = useCallback(
     async (action: (path: string) => Promise<unknown>, success?: string) => {
@@ -508,6 +556,7 @@ export default function App() {
               ) : (
                 <div className="changes-stack">
                   <StagingPanel
+                    key={snapshot.path}
                     snapshot={snapshot}
                     onStage={handleStage}
                     onUnstage={handleUnstage}
@@ -516,7 +565,22 @@ export default function App() {
                     onSelectFile={handleSelectFile}
                   />
                   <CommitComposer stagedCount={stagedCount} identityOk onCommit={handleCommit} />
-                  <DiffView files={workingDiff} loading={diffLoading} />
+                  {effectiveSelection && (
+                    <div className="diff-scope-bar">
+                      <span className="diff-scope-label" title={effectiveSelection.path}>
+                        {effectiveSelection.path}
+                      </span>
+                      <button
+                        type="button"
+                        className="diff-scope-toggle"
+                        aria-pressed={showAllWorkingFiles}
+                        onClick={() => setShowAllWorkingFiles((value) => !value)}
+                      >
+                        {showAllWorkingFiles ? 'Selected file' : 'All files'}
+                      </button>
+                    </div>
+                  )}
+                  <DiffView files={visibleWorkingDiff} loading={diffLoading} />
                 </div>
               )}
             </div>
