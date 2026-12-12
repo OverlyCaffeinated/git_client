@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import * as api from './api';
 import { useApp } from './store';
@@ -178,10 +185,15 @@ export default function App() {
     path: string;
     staged: boolean;
   } | null>(null);
+  const [committing, setCommitting] = useState(false);
+  // Synchronous guard: state updates are not visible until the next render, so
+  // two submissions in the same tick must be rejected by a ref.
+  const commitInFlight = useRef(false);
 
   const layout = useMemo(() => computeGraphLayout(snapshot), [snapshot]);
   const repoPath = snapshot?.path ?? null;
   const stagedCount = snapshot?.status.staged.length ?? 0;
+  const hasConflicts = snapshot?.status.hasConflicts ?? false;
   const stagedSignature =
     snapshot?.status.staged.map((file) => `${file.path}:${file.status}`).join('\u0000') ?? '';
   const workingStaged =
@@ -259,14 +271,16 @@ export default function App() {
   }, [repoPath, workingStaged, stagedSignature, selectedWorkingFile?.path, pushToast]);
 
   const runMutation = useCallback(
-    async (action: (path: string) => Promise<unknown>, success?: string) => {
-      if (!repoPath) return;
+    async (action: (path: string) => Promise<unknown>, success?: string): Promise<boolean> => {
+      if (!repoPath) return false;
       try {
         await action(repoPath);
         await refresh();
         if (success) pushToast('success', success);
+        return true;
       } catch (error) {
         pushToast('error', errorMessage(error), errorDetails(error));
+        return false;
       }
     },
     [repoPath, refresh, pushToast],
@@ -328,13 +342,24 @@ export default function App() {
   }, [runMutation]);
 
   const handleCommit = useCallback(
-    (summary: string, description: string) => {
-      void runMutation(
-        (path) => api.commitChanges(path, { summary, description }),
-        'Commit created.',
-      );
+    async (summary: string, description: string): Promise<boolean> => {
+      // Block duplicate submissions and commits during conflict resolution.
+      // The composer disables its button for these cases too; this guard keeps
+      // the invariant even if the handler is invoked another way.
+      if (commitInFlight.current || !repoPath || hasConflicts) return false;
+      commitInFlight.current = true;
+      setCommitting(true);
+      try {
+        return await runMutation(
+          (path) => api.commitChanges(path, { summary, description }),
+          'Commit created.',
+        );
+      } finally {
+        commitInFlight.current = false;
+        setCommitting(false);
+      }
     },
-    [runMutation],
+    [repoPath, hasConflicts, runMutation],
   );
 
   const handleCheckout = useCallback(
@@ -515,7 +540,27 @@ export default function App() {
                     onUnstageAll={handleUnstageAll}
                     onSelectFile={handleSelectFile}
                   />
-                  <CommitComposer stagedCount={stagedCount} identityOk onCommit={handleCommit} />
+                  {committing && (
+                    <div
+                      role="status"
+                      style={{
+                        margin: '10px 14px 0',
+                        padding: '8px 10px',
+                        borderRadius: 7,
+                        border: '1px solid rgba(37,99,235,0.35)',
+                        background: 'rgba(37,99,235,0.10)',
+                        color: 'var(--accent, #2563eb)',
+                        fontSize: 12,
+                      }}
+                    >
+                      Creating commit… please wait before submitting again.
+                    </div>
+                  )}
+                  <CommitComposer
+                    stagedCount={stagedCount}
+                    hasConflicts={hasConflicts}
+                    onCommit={handleCommit}
+                  />
                   <DiffView files={workingDiff} loading={diffLoading} />
                 </div>
               )}

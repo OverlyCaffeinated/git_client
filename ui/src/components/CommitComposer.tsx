@@ -1,10 +1,18 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
 
 export interface CommitComposerProps {
   stagedCount: number;
-  identityOk: boolean;
-  onCommit(summary: string, description: string): void;
+  /**
+   * The UI has no reliable Git identity signal (RepoSnapshot does not expose
+   * one), so this defaults to true and the backend's missingIdentity error is
+   * authoritative. Pass false only when a caller does have a negative signal.
+   */
+  identityOk?: boolean;
+  /** Merge conflicts must be resolved before committing. */
+  hasConflicts?: boolean;
+  /** Resolves true only when the commit actually succeeded. */
+  onCommit(summary: string, description: string): Promise<boolean>;
 }
 
 const WARN_AT = 50;
@@ -110,14 +118,30 @@ const styles: Record<string, CSSProperties> = {
   },
 };
 
-export function CommitComposer({ stagedCount, identityOk, onCommit }: CommitComposerProps) {
+export function CommitComposer({
+  stagedCount,
+  identityOk = true,
+  hasConflicts = false,
+  onCommit,
+}: CommitComposerProps) {
   const [summary, setSummary] = useState('');
   const [description, setDescription] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  // Ref guards against two submissions in the same tick, before state updates
+  // have been rendered.
+  const submittingRef = useRef(false);
 
   const trimmedSummary = summary.trim();
-  const canCommit = trimmedSummary.length > 0 && stagedCount > 0 && identityOk;
+  const canCommit =
+    trimmedSummary.length > 0 &&
+    stagedCount > 0 &&
+    identityOk &&
+    !hasConflicts &&
+    !submitting;
 
   const guidance: string[] = [];
+  if (hasConflicts) guidance.push('Resolve all merge conflicts before committing.');
+  if (submitting) guidance.push('A commit is already in progress. Please wait.');
   if (!identityOk) guidance.push('Configure git user.name and user.email to enable committing.');
   if (stagedCount === 0) guidance.push('Stage at least one file before committing.');
   if (trimmedSummary.length === 0) guidance.push('Enter a short commit summary.');
@@ -125,11 +149,25 @@ export function CommitComposer({ stagedCount, identityOk, onCommit }: CommitComp
   const counterColor =
     summary.length > LIMIT ? '#dc2626' : summary.length > WARN_AT ? '#d97706' : 'var(--muted, #6b7280)';
 
-  const submit = () => {
-    if (!canCommit) return;
-    onCommit(trimmedSummary, description.trim());
-    setSummary('');
-    setDescription('');
+  const submit = async () => {
+    if (!canCommit || submittingRef.current) return;
+    submittingRef.current = true;
+    setSubmitting(true);
+    try {
+      // Keep the typed message until the commit is confirmed; a failed commit
+      // (hook, identity, conflict, ...) must not discard the user's work.
+      const succeeded = await onCommit(trimmedSummary, description.trim());
+      if (succeeded) {
+        setSummary('');
+        setDescription('');
+      }
+    } catch {
+      // onCommit reports errors through its own toast; preserve the message so
+      // the user can retry.
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
   };
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -202,8 +240,9 @@ export function CommitComposer({ stagedCount, identityOk, onCommit }: CommitComp
         disabled={!canCommit}
         onClick={submit}
         title={canCommit ? 'Create commit' : guidance.join(' ')}
+        aria-busy={submitting}
       >
-        Commit ({stagedCount} staged)
+        {submitting ? 'Committing…' : `Commit (${stagedCount} staged)`}
       </button>
     </div>
   );
