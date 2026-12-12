@@ -172,6 +172,7 @@ export default function App() {
   );
   const [rightTab, setRightTab] = useState<'inspector' | 'changes'>('inspector');
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [focusCommitSummary, setFocusCommitSummary] = useState(false);
   const [workingDiff, setWorkingDiff] = useState<FileDiff[]>([]);
   const [diffLoading, setDiffLoading] = useState(false);
   const [selectedWorkingFile, setSelectedWorkingFile] = useState<{
@@ -409,11 +410,29 @@ export default function App() {
 
   const closeShortcuts = useCallback(() => setShortcutsOpen(false), []);
 
+  // Cmd/Ctrl+Enter from anywhere reveals the composer and puts the caret in the
+  // summary field. The field only exists once the Changes tab is mounted, so
+  // focus it in an effect after that render instead of querying too early.
+  const handleCommitShortcut = useCallback(() => {
+    setRightTab('changes');
+    setFocusCommitSummary(true);
+  }, []);
+
+  useEffect(() => {
+    if (!focusCommitSummary || rightTab !== 'changes') return;
+    const summary = document.getElementById('commit-summary');
+    if (summary instanceof HTMLInputElement) summary.focus();
+    setFocusCommitSummary(false);
+  }, [focusCommitSummary, rightTab]);
+
   useShortcuts({
+    // The cheat-sheet modal owns the keyboard while open; Escape still closes
+    // it because useShortcuts handles that key before checking `enabled`.
+    enabled: !shortcutsOpen,
     onOpen: handleOpen,
     onRefresh: handleRefresh,
     onNewBranch: handleNewBranch,
-    onCommit: () => setRightTab('changes'),
+    onCommit: handleCommitShortcut,
     onJumpHead: handleJumpHead,
     onToggleShortcuts: () => setShortcutsOpen((open) => !open),
     onEscape: closeShortcuts,
@@ -529,7 +548,7 @@ export default function App() {
       )}
 
       <ErrorToasts toasts={toasts} onDismiss={dismissToast} />
-      {shortcutsOpen && <ShortcutsOverlay open onClose={closeShortcuts} />}
+      <ShortcutsOverlay open={shortcutsOpen} onClose={closeShortcuts} />
     </div>
   );
 }

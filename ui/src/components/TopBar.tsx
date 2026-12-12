@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useApp } from '../store';
 import type { RepoSnapshot } from '../types';
 
@@ -21,6 +21,7 @@ export function TopBar({
 }: TopBarProps) {
   const { repoPath, openRepo, loading } = useApp();
   const [pathInput, setPathInput] = useState(repoPath ?? snapshot?.path ?? '');
+  const pathInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setPathInput(repoPath ?? snapshot?.path ?? '');
@@ -44,7 +45,11 @@ export function TopBar({
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
     const target = pathInput.trim();
-    if (target) void openRepo(target);
+    if (!target) return;
+    // Post-open focus reset: get out of the text field so the global shortcuts
+    // work immediately. Focusing/selecting the path input belongs only to an
+    // explicit "open" action, never to the completion of an open.
+    void openRepo(target).finally(() => pathInputRef.current?.blur());
   };
 
   return (
@@ -77,6 +82,7 @@ export function TopBar({
         </button>
         <form className="topbar-path-form" onSubmit={handleSubmit}>
           <input
+            ref={pathInputRef}
             className="path-input"
             value={pathInput}
             onChange={(event) => setPathInput(event.target.value)}

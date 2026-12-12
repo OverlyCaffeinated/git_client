@@ -9,6 +9,12 @@ export interface ShortcutHandlers {
   onToggleShortcuts?: () => void;
   onEscape?: () => void;
   onNavigate?: (delta: number) => void;
+  /**
+   * Workspace shortcuts are suppressed while this is false (e.g. when a modal
+   * owns the keyboard). Escape stays active so the modal can still be closed.
+   * Defaults to true.
+   */
+  enabled?: boolean;
 }
 
 function detectMac(): boolean {
@@ -33,9 +39,14 @@ function isEditableTarget(target: EventTarget | null): boolean {
  *
  * Shortcuts never fire while the user is typing in an input, textarea, select,
  * or contenteditable element — with two intentional exceptions:
- *  - Esc always fires (so overlays can be closed and selections cleared).
+ *  - Esc always fires (so overlays can be closed and selections cleared),
+ *    even when `enabled` is false.
  *  - Ctrl/Cmd+Enter inside the commit composer is handled by the composer
  *    itself, which stops propagation so this hook cannot double-submit.
+ *
+ * Mod shortcuts require the exact Mod (no Shift/Alt) combination, and plain
+ * navigation keys require no modifier at all, so browser/OS chords such as
+ * Cmd+Shift+R or Ctrl+J are never hijacked.
  */
 export function useShortcuts(handlers: ShortcutHandlers): void {
   const handlersRef = useRef(handlers);
@@ -46,18 +57,23 @@ export function useShortcuts(handlers: ShortcutHandlers): void {
     const handleKeyDown = (event: KeyboardEvent) => {
       const current = handlersRef.current;
 
-      // Esc works everywhere, including inside fields.
+      // Esc works everywhere, including inside fields and with a modal open.
       if (event.key === 'Escape') {
         current.onEscape?.();
         return;
       }
+
+      // A modal (e.g. the shortcuts cheat sheet) owns the keyboard while open.
+      if (current.enabled === false) return;
 
       // Never hijack typing. Navigation and '?' must reach the field normally.
       if (isEditableTarget(event.target)) return;
 
       const mod = isMac ? event.metaKey : event.ctrlKey;
 
-      if (mod && !event.altKey) {
+      // Requiring !shiftKey keeps browser/OS chords (Cmd+Shift+R, Cmd+Shift+O,
+      // ...) out of the single-key mod actions.
+      if (mod && !event.shiftKey && !event.altKey) {
         switch (event.key.toLowerCase()) {
           case 'o':
             event.preventDefault();
@@ -90,7 +106,9 @@ export function useShortcuts(handlers: ShortcutHandlers): void {
         return;
       }
 
-      if (!mod && !event.altKey) {
+      // On macOS `mod` is Cmd only; check Ctrl explicitly as well so Ctrl+J /
+      // Ctrl+K (browser downloads / search) never move the commit selection.
+      if (!event.ctrlKey && !event.metaKey && !event.altKey) {
         if (event.key === 'ArrowDown' || event.key.toLowerCase() === 'j') {
           event.preventDefault();
           current.onNavigate?.(1);
