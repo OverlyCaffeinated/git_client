@@ -1,0 +1,224 @@
+/**
+ * TypeScript mirror of `git-core/src/model.rs`.
+ *
+ * Rust serializes every model with `#[serde(rename_all = "camelCase")]`, so the
+ * names below must match exactly what crosses the Tauri IPC boundary. Enums are
+ * declared as string unions (unit variants) or adjacent-tagged unions where
+ * `model.rs` uses `tag = "type", content = "data"`.
+ */
+
+export type FileStatus =
+  | 'added'
+  | 'modified'
+  | 'deleted'
+  | 'renamed'
+  | 'copied'
+  | 'untracked'
+  | 'typeChanged'
+  | 'conflict';
+
+export type LineOrigin = 'context' | 'addition' | 'deletion';
+export type EdgeKind = 'direct' | 'merge';
+
+export type GitErrorKind =
+  | 'notARepository'
+  | 'invalidPath'
+  | 'gitCommand'
+  | 'io'
+  | 'missingIdentity'
+  | 'branchExists'
+  | 'branchNotFound'
+  | 'activeBranch'
+  | 'unmerged'
+  | 'conflict'
+  | 'detachedHead'
+  | 'nothingToCommit'
+  | 'network'
+  | 'other';
+
+/** Shape produced by the custom `Serialize` impl in `git-core/src/error.rs`. */
+export interface GitError {
+  kind: GitErrorKind;
+  message: string;
+  hint: string | null;
+  details: string | null;
+  friendly: string;
+}
+
+export interface RepoValidation {
+  valid: boolean;
+  path: string;
+  root: string | null;
+  reason: string | null;
+  isEmpty: boolean;
+}
+
+export interface HeadInfo {
+  /** Branch short name, or null when HEAD is detached. */
+  branch: string | null;
+  detached: boolean;
+  commitHash: string | null;
+  shortHash: string | null;
+  /** True when the repository has no commits yet (unborn HEAD). */
+  unborn: boolean;
+}
+
+export interface CommitSummary {
+  hash: string;
+  shortHash: string;
+  parents: string[];
+  authorName: string;
+  authorEmail: string;
+  /** Unix timestamp in milliseconds. */
+  authorTime: number;
+  committerName: string;
+  committerEmail: string;
+  committerTime: number;
+  subject: string;
+  hasBody: boolean;
+  body: string | null;
+}
+
+/**
+ * `Decoration` is ADJACENTLY tagged in Rust:
+ * `#[serde(rename_all = "camelCase", tag = "type", content = "data")]`.
+ * Wire form: `{ type: 'head', data: null }` or
+ * `{ type: 'localBranch', data: { name, upstream } }`, etc.
+ */
+export type Decoration =
+  | { type: 'head'; data: null }
+  | { type: 'localBranch'; data: { name: string; upstream: string | null } }
+  | { type: 'remoteBranch'; data: { remote: string; name: string } }
+  | { type: 'tag'; data: { name: string; annotated: boolean } };
+
+export interface BranchInfo {
+  name: string;
+  isActive: boolean;
+  tipHash: string | null;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  isMerged: boolean;
+  /** Commits on this branch not reachable from HEAD. */
+  unmergedCount: number;
+}
+
+export interface RemoteBranchInfo {
+  remote: string;
+  name: string;
+  /** e.g. `origin/main`. */
+  fullName: string;
+  tipHash: string;
+}
+
+export interface TagInfo {
+  name: string;
+  targetHash: string;
+  annotated: boolean;
+}
+
+export interface FileChange {
+  path: string;
+  oldPath: string | null;
+  status: FileStatus;
+}
+
+export interface WorkingTreeStatus {
+  staged: FileChange[];
+  unstaged: FileChange[];
+  untracked: FileChange[];
+  hasConflicts: boolean;
+}
+
+export interface RepoSnapshot {
+  path: string;
+  root: string;
+  name: string;
+  head: HeadInfo;
+  commits: CommitSummary[];
+  decorations: Record<string, Decoration[]>;
+  branches: BranchInfo[];
+  remoteBranches: RemoteBranchInfo[];
+  tags: TagInfo[];
+  status: WorkingTreeStatus;
+  ahead: number;
+  behind: number;
+}
+
+export interface DiffLine {
+  origin: LineOrigin;
+  oldNumber: number | null;
+  newNumber: number | null;
+  content: string;
+}
+
+export interface DiffHunk {
+  header: string;
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: DiffLine[];
+}
+
+export interface FileDiff {
+  path: string;
+  oldPath: string | null;
+  status: FileStatus;
+  isBinary: boolean;
+  oldSize: number | null;
+  newSize: number | null;
+  hunks: DiffHunk[];
+  /** True when the diff was cut short; the UI can offer a full-diff action. */
+  truncated: boolean;
+  totalLines: number;
+  /** Notice for rename-only / mode-only / binary changes. */
+  notice: string | null;
+}
+
+export interface CommitOptions {
+  summary: string;
+  description: string;
+}
+
+export interface BranchOptions {
+  name: string;
+  /** Commit hash or ref to branch from. Defaults to HEAD. */
+  startPoint: string | null;
+  checkout: boolean;
+}
+
+export interface GraphConnection {
+  /** Hash of the parent this edge points to. */
+  toHash: string;
+  toLane: number;
+  kind: EdgeKind;
+}
+
+export interface GraphRow {
+  hash: string;
+  lane: number;
+  colorIndex: number;
+  connections: GraphConnection[];
+}
+
+export interface GraphLayout {
+  rows: GraphRow[];
+  maxLane: number;
+}
+
+export interface OperationResult {
+  ok: boolean;
+  message: string;
+  snapshot: RepoSnapshot | null;
+}
+
+/** Notification shown by `ErrorToasts`. */
+export interface Toast {
+  id: string;
+  kind: string;
+  message: string;
+  hint?: string;
+  details?: string;
+  friendly?: string;
+}

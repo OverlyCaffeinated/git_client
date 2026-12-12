@@ -1,0 +1,401 @@
+import { useState } from 'react';
+import type { CSSProperties } from 'react';
+import type { FileChange, RepoSnapshot } from '../types';
+
+export interface StagingPanelProps {
+  snapshot: RepoSnapshot;
+  onStage(paths: string[]): void;
+  onUnstage(paths: string[]): void;
+  onStageAll(): void;
+  onUnstageAll(): void;
+  onSelectFile(path: string, staged: boolean): void;
+}
+
+type FileStatusValue = FileChange['status'];
+
+const BADGES: Record<FileStatusValue, string> = {
+  added: 'A',
+  modified: 'M',
+  deleted: 'D',
+  renamed: 'R',
+  copied: 'C',
+  untracked: 'U',
+  typeChanged: 'T',
+  conflict: 'X',
+};
+
+const BADGE_COLORS: Record<FileStatusValue, string> = {
+  added: '#16a34a',
+  modified: '#d97706',
+  deleted: '#dc2626',
+  renamed: '#2563eb',
+  copied: '#0891b2',
+  untracked: '#7c3aed',
+  typeChanged: '#c026d3',
+  conflict: '#e11d48',
+};
+
+function badgeFor(status: FileStatusValue): string {
+  return BADGES[status] ?? '?';
+}
+
+function colorFor(status: FileStatusValue): string {
+  return BADGE_COLORS[status] ?? '#6b7280';
+}
+
+/** Selection keys are prefixed so a path can be selected independently in
+ * both the staged and the unstaged section (a file may appear in both). */
+function selectionKey(staged: boolean, path: string): string {
+  return `${staged ? 's' : 'u'}:${path}`;
+}
+
+const styles: Record<string, CSSProperties> = {
+  root: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 14,
+    padding: 14,
+    height: '100%',
+    minHeight: 0,
+    overflowY: 'auto',
+    color: 'var(--text, #1f2937)',
+    fontSize: 13,
+  },
+  header: {
+    display: 'flex',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  title: {
+    margin: 0,
+    fontSize: 15,
+    fontWeight: 650,
+    letterSpacing: '0.01em',
+  },
+  count: {
+    color: 'var(--muted, #6b7280)',
+    fontSize: 12,
+  },
+  section: {
+    border: '1px solid var(--border, #e5e7eb)',
+    borderRadius: 10,
+    overflow: 'hidden',
+    background: 'var(--panel-alt, transparent)',
+  },
+  sectionHead: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    padding: '8px 10px',
+    background: 'var(--panel-header, rgba(127,127,127,0.06))',
+    borderBottom: '1px solid var(--border, #e5e7eb)',
+  },
+  sectionTitle: {
+    fontWeight: 650,
+    fontSize: 12,
+    textTransform: 'uppercase',
+    letterSpacing: '0.06em',
+    flex: 1,
+  },
+  list: {
+    display: 'flex',
+    flexDirection: 'column',
+  },
+  row: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    padding: '6px 10px',
+    borderBottom: '1px solid var(--border-subtle, rgba(127,127,127,0.14))',
+  },
+  checkbox: {
+    width: 14,
+    height: 14,
+    accentColor: 'var(--accent, #2563eb)',
+    cursor: 'pointer',
+    flex: '0 0 auto',
+  },
+  badge: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 18,
+    height: 18,
+    borderRadius: 4,
+    color: '#fff',
+    fontSize: 11,
+    fontWeight: 700,
+    flex: '0 0 auto',
+  },
+  fileButton: {
+    flex: 1,
+    minWidth: 0,
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+    padding: '2px 4px',
+    border: 0,
+    borderRadius: 4,
+    background: 'transparent',
+    color: 'inherit',
+    font: 'inherit',
+    textAlign: 'left',
+    cursor: 'pointer',
+    overflow: 'hidden',
+  },
+  oldPath: {
+    color: 'var(--muted, #6b7280)',
+    textDecoration: 'line-through',
+    opacity: 0.8,
+    whiteSpace: 'nowrap',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+  },
+  newPath: {
+    whiteSpace: 'nowrap',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+  },
+  arrow: {
+    color: 'var(--muted, #6b7280)',
+    flex: '0 0 auto',
+  },
+  miniButton: {
+    border: '1px solid var(--border, #e5e7eb)',
+    background: 'var(--button-bg, transparent)',
+    color: 'var(--text, #1f2937)',
+    borderRadius: 5,
+    padding: '3px 8px',
+    fontSize: 11,
+    cursor: 'pointer',
+    flex: '0 0 auto',
+  },
+  empty: {
+    padding: '14px 12px',
+    color: 'var(--muted, #6b7280)',
+    fontSize: 12,
+    lineHeight: 1.5,
+  },
+};
+
+interface FileRowProps {
+  change: FileChange;
+  staged: boolean;
+  selected: boolean;
+  onToggle(): void;
+  onSelect(): void;
+  onAction(): void;
+}
+
+function FileRow({ change, staged, selected, onToggle, onSelect, onAction }: FileRowProps) {
+  const actionLabel = staged ? 'Unstage' : 'Stage';
+  return (
+    <div style={styles.row}>
+      <input
+        type="checkbox"
+        style={styles.checkbox}
+        checked={selected}
+        onChange={onToggle}
+        aria-label={`Select ${change.path} for batch action`}
+      />
+      <span
+        style={{ ...styles.badge, background: colorFor(change.status) }}
+        title={change.status}
+        aria-label={`Status: ${change.status}`}
+      >
+        {badgeFor(change.status)}
+      </span>
+      <button type="button" style={styles.fileButton} onClick={onSelect} title={change.path}>
+        {change.oldPath ? (
+          <>
+            <span style={styles.oldPath}>{change.oldPath}</span>
+            <span style={styles.arrow} aria-hidden="true">
+              →
+            </span>
+            <span style={styles.newPath}>{change.path}</span>
+          </>
+        ) : (
+          <span style={styles.newPath}>{change.path}</span>
+        )}
+      </button>
+      <button type="button" style={styles.miniButton} onClick={onAction} aria-label={`${actionLabel} ${change.path}`}>
+        {actionLabel}
+      </button>
+    </div>
+  );
+}
+
+interface FileSectionProps {
+  title: string;
+  files: FileChange[];
+  staged: boolean;
+  selectedKeys: Set<string>;
+  emptyHint: string;
+  onToggle(key: string): void;
+  onSelectFile(path: string, staged: boolean): void;
+  onAction(paths: string[]): void;
+  onAll(): void;
+}
+
+function FileSection({
+  title,
+  files,
+  staged,
+  selectedKeys,
+  emptyHint,
+  onToggle,
+  onSelectFile,
+  onAction,
+  onAll,
+}: FileSectionProps) {
+  const prefix = staged ? 's:' : 'u:';
+  const selectedPaths = Array.from(selectedKeys)
+    .filter((key) => key.startsWith(prefix))
+    .map((key) => key.slice(prefix.length));
+  const allLabel = staged ? 'Unstage All' : 'Stage All';
+  const batchLabel = staged ? 'Unstage selected' : 'Stage selected';
+
+  return (
+    <section style={styles.section} aria-label={title}>
+      <div style={styles.sectionHead}>
+        <span style={styles.sectionTitle}>{title}</span>
+        <span style={styles.count}>{files.length}</span>
+        {selectedPaths.length > 0 && (
+          <button type="button" style={styles.miniButton} onClick={() => onAction(selectedPaths)}>
+            {batchLabel} ({selectedPaths.length})
+          </button>
+        )}
+        <button type="button" style={styles.miniButton} onClick={onAll}>
+          {allLabel}
+        </button>
+      </div>
+      {files.length === 0 ? (
+        <div style={styles.empty}>{emptyHint}</div>
+      ) : (
+        <div style={styles.list}>
+          {files.map((change) => {
+            const key = selectionKey(staged, change.path);
+            return (
+              <FileRow
+                key={`${staged ? 'staged' : 'unstaged'}:${change.path}`}
+                change={change}
+                staged={staged}
+                selected={selectedKeys.has(key)}
+                onToggle={() => onToggle(key)}
+                onSelect={() => onSelectFile(change.path, staged)}
+                onAction={() => onAction([change.path])}
+              />
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}
+
+export function StagingPanel({
+  snapshot,
+  onStage,
+  onUnstage,
+  onStageAll,
+  onUnstageAll,
+  onSelectFile,
+}: StagingPanelProps) {
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
+
+  const toggleKey = (key: string) => {
+    setSelectedKeys((previous) => {
+      const next = new Set(previous);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const clearPaths = (paths: string[]) => {
+    if (paths.length === 0) return;
+    setSelectedKeys((previous) => {
+      const next = new Set(previous);
+      for (const path of paths) {
+        next.delete(selectionKey(true, path));
+        next.delete(selectionKey(false, path));
+      }
+      return next;
+    });
+  };
+
+  const handleStage = (paths: string[]) => {
+    onStage(paths);
+    clearPaths(paths);
+  };
+
+  const handleUnstage = (paths: string[]) => {
+    onUnstage(paths);
+    clearPaths(paths);
+  };
+
+  const handleStageAll = () => {
+    onStageAll();
+    setSelectedKeys(new Set());
+  };
+
+  const handleUnstageAll = () => {
+    onUnstageAll();
+    setSelectedKeys(new Set());
+  };
+
+  const status = snapshot.status;
+  const staged = status?.staged ?? [];
+  const unstaged = [...(status?.unstaged ?? []), ...(status?.untracked ?? [])];
+
+  return (
+    <div style={styles.root}>
+      <div style={styles.header}>
+        <h2 style={styles.title}>Staging</h2>
+        <span style={styles.count}>
+          {staged.length} staged · {unstaged.length} unstaged
+        </span>
+      </div>
+      {status?.hasConflicts && (
+        <div
+          style={{
+            border: '1px solid #fecaca',
+            background: 'rgba(220,38,38,0.08)',
+            color: '#b91c1c',
+            borderRadius: 8,
+            padding: '8px 10px',
+            fontSize: 12,
+          }}
+          role="status"
+        >
+          This repository has merge conflicts. Resolve them before committing.
+        </div>
+      )}
+      <FileSection
+        title="Staged Changes"
+        files={staged}
+        staged
+        selectedKeys={selectedKeys}
+        emptyHint="Nothing staged yet. Select files below to include them in your next commit."
+        onToggle={toggleKey}
+        onSelectFile={onSelectFile}
+        onAction={handleUnstage}
+        onAll={handleUnstageAll}
+      />
+      <FileSection
+        title="Unstaged / Untracked Changes"
+        files={unstaged}
+        staged={false}
+        selectedKeys={selectedKeys}
+        emptyHint="Working tree is clean — no unstaged or untracked changes."
+        onToggle={toggleKey}
+        onSelectFile={onSelectFile}
+        onAction={handleStage}
+        onAll={handleStageAll}
+      />
+    </div>
+  );
+}
+
+export default StagingPanel;

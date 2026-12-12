@@ -1,0 +1,36 @@
+# Rust build artifacts
+/target/
+**/target/
+*.rs.bk
+
+# Note: Cargo.lock is intentionally committed — this workspace builds a binary
+# (the Tauri app), so the lockfile is needed for reproducible builds.
+
+# Node / Vite / TypeScript
+node_modules/
+ui/dist/
+ui/.vite/
+*.tsbuildinfo
+*.local
+
+# Tauri generated files (icons/config are source; gen/ is regenerated)
+src-tauri/gen/
+
+# Logs and debugging
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# Test / coverage output
+coverage/
+*.profraw
+
+# OS and editor files
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/

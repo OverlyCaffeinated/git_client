@@ -1,0 +1,381 @@
+import * as React from 'react';
+import { getCommitDiff } from '../api';
+import type { FileDiff, RepoSnapshot } from '../types';
+import { countFileChanges, DiffView, statusBadge } from './DiffView';
+
+export interface InspectorProps {
+  snapshot: RepoSnapshot;
+  hash: string | null;
+  onSelect(hash: string): void;
+}
+
+const BADGE_COLORS: Record<string, { background: string; text: string }> = {
+  A: { background: 'rgba(46, 160, 67, 0.22)', text: '#7ee787' },
+  M: { background: 'rgba(210, 153, 34, 0.22)', text: '#e3b341' },
+  D: { background: 'rgba(248, 81, 73, 0.22)', text: '#ff7b72' },
+  R: { background: 'rgba(88, 166, 255, 0.22)', text: '#79c0ff' },
+  C: { background: 'rgba(88, 166, 255, 0.18)', text: '#a5d6ff' },
+  U: { background: 'rgba(163, 113, 247, 0.22)', text: '#d2a8ff' },
+  T: { background: 'rgba(210, 153, 34, 0.22)', text: '#e3b341' },
+  X: { background: 'rgba(248, 81, 73, 0.3)', text: '#ffa198' },
+};
+
+function formatTime(value: unknown): string {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number <= 0) return '—';
+  const milliseconds = number < 1e12 ? number * 1000 : number;
+  return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(
+    new Date(milliseconds),
+  );
+}
+
+const SECTION_TITLE_STYLE: React.CSSProperties = {
+  margin: '0 0 8px',
+  fontSize: 11,
+  letterSpacing: 0.6,
+  textTransform: 'uppercase',
+  color: 'var(--text-muted, #8b949e)',
+};
+
+/**
+ * Full commit detail panel. Commit metadata comes from the snapshot's history
+ * index; the changed-file list and inline patch are loaded on demand with the
+ * existing getCommitDiff command.
+ */
+export const Inspector = (props: InspectorProps): React.ReactElement => {
+  const { snapshot, hash, onSelect } = props;
+
+  const commit = React.useMemo(
+    () => (hash ? (snapshot?.commits ?? []).find((entry) => entry.hash === hash) ?? null : null),
+    [hash, snapshot],
+  );
+
+  const [files, setFiles] = React.useState<FileDiff[]>([]);
+  const [loading, setLoading] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
+  const [selectedFile, setSelectedFile] = React.useState<string | null>(null);
+  const [copied, setCopied] = React.useState(false);
+
+  React.useEffect(() => {
+    setSelectedFile(null);
+    setCopied(false);
+  }, [hash]);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    if (!hash || !snapshot || !snapshot.path) {
+      setFiles([]);
+      setLoading(false);
+      setError(null);
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    getCommitDiff(snapshot.path, hash)
+      .then((result) => {
+        if (cancelled) return;
+        setFiles(Array.isArray(result) ? result : []);
+        setLoading(false);
+      })
+      .catch((reason: unknown) => {
+        if (cancelled) return;
+        setFiles([]);
+        setLoading(false);
+        setError(reason instanceof Error ? reason.message : String(reason));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hash, snapshot]);
+
+  const copyHash = async (): Promise<void> => {
+    if (!hash) return;
+    try {
+      await navigator.clipboard.writeText(hash);
+      setCopied(true);
+    } catch {
+      // Clipboard access can be denied in embedded webviews; leave the hash visible.
+    }
+  };
+
+  if (!hash) {
+    return (
+      <div
+        className="inspector inspector-empty"
+        style={{ padding: 24, color: 'var(--text-muted, #8b949e)', fontSize: 13 }}
+      >
+        Select a commit in the timeline to inspect its details, parents and patch.
+      </div>
+    );
+  }
+
+  const message = commit
+    ? (() => {
+        const body = (commit.body ?? '').trim();
+        if (!body) return commit.subject;
+        if (body.startsWith(commit.subject)) return body;
+        return `${commit.subject}\n\n${body}`;
+      })()
+    : '';
+
+  const visibleFiles =
+    selectedFile === null ? files : files.filter((file) => file.path === selectedFile);
+
+  return (
+    <div className="inspector" style={{ overflowY: 'auto', height: '100%', padding: '14px 16px' }}>
+      {!commit && (
+        <div style={{ marginBottom: 16 }}>
+          <h3 style={SECTION_TITLE_STYLE}>Commit</h3>
+          <p style={{ color: 'var(--text-muted, #8b949e)', fontSize: 12, margin: 0 }}>
+            This commit is not present in the current history index.
+          </p>
+        </div>
+      )}
+
+      <section style={{ marginBottom: 18 }}>
+        <h3 style={SECTION_TITLE_STYLE}>Commit</h3>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <code
+            title={hash}
+            style={{
+              fontFamily: 'var(--font-mono, ui-monospace, Menlo, monospace)',
+              fontSize: 12,
+              color: 'var(--text, #c9d1d9)',
+              wordBreak: 'break-all',
+            }}
+          >
+            {hash}
+          </code>
+          <button
+            type="button"
+            onClick={() => void copyHash()}
+            title="Copy full commit hash"
+            style={{
+              background: 'var(--button-bg, #21262d)',
+              color: 'var(--text, #c9d1d9)',
+              border: '1px solid var(--border, #30363d)',
+              borderRadius: 5,
+              padding: '2px 8px',
+              fontSize: 11,
+              cursor: 'pointer',
+            }}
+          >
+            {copied ? 'Copied' : 'Copy'}
+          </button>
+        </div>
+      </section>
+
+      {commit && (
+        <>
+          <section style={{ marginBottom: 18 }}>
+            <h3 style={SECTION_TITLE_STYLE}>Message</h3>
+            <pre
+              className="inspector-message"
+              style={{
+                margin: 0,
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+                fontFamily: 'var(--font-ui, system-ui, sans-serif)',
+                fontSize: 13,
+                lineHeight: 1.5,
+                color: 'var(--text, #c9d1d9)',
+              }}
+            >
+              {message}
+            </pre>
+          </section>
+
+          <section style={{ marginBottom: 18 }}>
+            <h3 style={SECTION_TITLE_STYLE}>Metadata</h3>
+            <dl
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'max-content 1fr',
+                gap: '6px 14px',
+                margin: 0,
+                fontSize: 12,
+              }}
+            >
+              <dt style={{ color: 'var(--text-muted, #8b949e)' }}>Author</dt>
+              <dd style={{ margin: 0, color: 'var(--text, #c9d1d9)' }}>
+                {commit.authorName || '—'} <span style={{ color: 'var(--text-faint, #6e7681)' }}>&lt;{commit.authorEmail || '—'}&gt;</span>
+                <div style={{ color: 'var(--text-faint, #6e7681)', fontSize: 11 }}>
+                  {formatTime(commit.authorTime)}
+                </div>
+              </dd>
+
+              <dt style={{ color: 'var(--text-muted, #8b949e)' }}>Committer</dt>
+              <dd style={{ margin: 0, color: 'var(--text, #c9d1d9)' }}>
+                {commit.committerName || '—'} <span style={{ color: 'var(--text-faint, #6e7681)' }}>&lt;{commit.committerEmail || '—'}&gt;</span>
+                <div style={{ color: 'var(--text-faint, #6e7681)', fontSize: 11 }}>
+                  {formatTime(commit.committerTime)}
+                </div>
+              </dd>
+            </dl>
+          </section>
+
+          <section style={{ marginBottom: 18 }}>
+            <h3 style={SECTION_TITLE_STYLE}>Parents</h3>
+            {commit.parents.length === 0 ? (
+              <div style={{ fontSize: 12, color: 'var(--text-muted, #8b949e)' }}>
+                Root commit — no parents.
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {commit.parents.map((parent, index) => (
+                  <button
+                    key={parent}
+                    type="button"
+                    onClick={() => onSelect(parent)}
+                    title={parent}
+                    style={{
+                      background: 'var(--button-bg, #21262d)',
+                      color: 'var(--accent, #58a6ff)',
+                      border: '1px solid var(--border, #30363d)',
+                      borderRadius: 5,
+                      padding: '3px 8px',
+                      fontFamily: 'var(--font-mono, ui-monospace, Menlo, monospace)',
+                      fontSize: 11,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {index === 0 ? 'parent' : `parent ${index + 1}`}: {parent.slice(0, 10)}
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+        </>
+      )}
+
+      <section style={{ marginBottom: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+          <h3 style={{ ...SECTION_TITLE_STYLE, margin: 0, flex: '1 1 auto' }}>
+            Changed files {files.length > 0 && `(${files.length})`}
+          </h3>
+          <button
+            type="button"
+            onClick={() => setSelectedFile(null)}
+            style={{
+              background: selectedFile === null ? 'var(--button-active-bg, #1f6feb)' : 'var(--button-bg, #21262d)',
+              color: selectedFile === null ? '#ffffff' : 'var(--text, #c9d1d9)',
+              border: '1px solid var(--border, #30363d)',
+              borderRadius: 5,
+              padding: '2px 8px',
+              fontSize: 11,
+              cursor: 'pointer',
+            }}
+          >
+            All files
+          </button>
+        </div>
+
+        {loading && (
+          <div style={{ fontSize: 12, color: 'var(--text-muted, #8b949e)' }}>
+            Loading changed files…
+          </div>
+        )}
+
+        {!loading && error && (
+          <div
+            role="alert"
+            style={{
+              fontSize: 12,
+              color: '#ff7b72',
+              background: 'rgba(248, 81, 73, 0.1)',
+              border: '1px solid rgba(248, 81, 73, 0.3)',
+              borderRadius: 5,
+              padding: '6px 8px',
+            }}
+          >
+            Could not load the diff: {error}
+          </div>
+        )}
+
+        {!loading && !error && files.length === 0 && (
+          <div style={{ fontSize: 12, color: 'var(--text-muted, #8b949e)' }}>
+            No changed files were reported for this commit.
+          </div>
+        )}
+
+        {!loading && files.length > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2, marginBottom: 10 }}>
+            {files.map((file, index) => {
+              const badge = statusBadge(file.status);
+              const color = BADGE_COLORS[badge] ?? { background: '#30363d', text: '#c9d1d9' };
+              const { additions, deletions } = countFileChanges(file);
+              const pathLabel =
+                file.oldPath && file.oldPath !== file.path
+                  ? `${file.oldPath} → ${file.path}`
+                  : file.path;
+              const active = selectedFile === file.path;
+              return (
+                <button
+                  key={`${file.path}:${index}`}
+                  type="button"
+                  onClick={() => setSelectedFile(active ? null : file.path)}
+                  title={pathLabel}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    width: '100%',
+                    textAlign: 'left',
+                    background: active ? 'var(--row-selected-bg, rgba(88, 166, 255, 0.12))' : 'transparent',
+                    color: 'var(--text, #c9d1d9)',
+                    border: '1px solid transparent',
+                    borderRadius: 4,
+                    padding: '4px 6px',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <span
+                    style={{
+                      flex: '0 0 18px',
+                      width: 18,
+                      height: 18,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      borderRadius: 4,
+                      background: color.background,
+                      color: color.text,
+                      fontFamily: 'var(--font-mono, monospace)',
+                      fontWeight: 700,
+                      fontSize: 11,
+                    }}
+                  >
+                    {badge}
+                  </span>
+                  <span
+                    style={{
+                      flex: '1 1 auto',
+                      minWidth: 0,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      fontFamily: 'var(--font-mono, monospace)',
+                      fontSize: 11,
+                    }}
+                  >
+                    {pathLabel}
+                  </span>
+                  <span style={{ fontFamily: 'var(--font-mono, monospace)', fontSize: 11, whiteSpace: 'nowrap' }}>
+                    <span style={{ color: '#7ee787' }}>+{additions}</span>{' '}
+                    <span style={{ color: '#ff7b72' }}>−{deletions}</span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {(files.length > 0 || loading) && (
+          <div style={{ maxHeight: 360, overflow: 'auto', border: '1px solid var(--border, #30363d)', borderRadius: 6 }}>
+            <DiffView files={visibleFiles} loading={loading} />
+          </div>
+        )}
+      </section>
+    </div>
+  );
+};

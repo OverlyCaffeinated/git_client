@@ -1,0 +1,223 @@
+import type { CSSProperties, MouseEvent as ReactMouseEvent } from 'react';
+
+export interface ShortcutsOverlayProps {
+  open: boolean;
+  onClose(): void;
+}
+
+interface Shortcut {
+  keys: string[];
+  label: string;
+}
+
+interface ShortcutGroup {
+  title: string;
+  items: Shortcut[];
+}
+
+function detectMac(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const platform = navigator.platform ?? '';
+  const userAgent = navigator.userAgent ?? '';
+  return /mac|iphone|ipad|ipod/i.test(platform) || /macintosh|mac os x/i.test(userAgent);
+}
+
+function groupsFor(mod: string): ShortcutGroup[] {
+  return [
+    {
+      title: 'Repository',
+      items: [
+        { keys: [mod, 'O'], label: 'Open repository' },
+        { keys: [mod, 'R'], label: 'Refresh snapshot' },
+      ],
+    },
+    {
+      title: 'Navigation',
+      items: [
+        { keys: ['↑', '↓'], label: 'Move between commits' },
+        { keys: ['j', 'k'], label: 'Move between commits (keyboard)' },
+        { keys: [mod, 'H'], label: 'Jump to HEAD' },
+      ],
+    },
+    {
+      title: 'Branches',
+      items: [{ keys: [mod, 'B'], label: 'Create a new branch' }],
+    },
+    {
+      title: 'Commit',
+      items: [{ keys: [mod, 'Enter'], label: 'Commit staged changes' }],
+    },
+    {
+      title: 'General',
+      items: [
+        { keys: ['?'], label: 'Show / hide this cheat sheet' },
+        { keys: ['Esc'], label: 'Close overlay or clear selection' },
+      ],
+    },
+  ];
+}
+
+const styles: Record<string, CSSProperties> = {
+  backdrop: {
+    position: 'fixed',
+    inset: 0,
+    zIndex: 2000,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 20,
+    background: 'rgba(0, 0, 0, 0.55)',
+    backdropFilter: 'blur(2px)',
+  },
+  dialog: {
+    position: 'relative',
+    width: '100%',
+    maxWidth: 620,
+    maxHeight: 'calc(100vh - 40px)',
+    overflowY: 'auto',
+    boxSizing: 'border-box',
+    padding: '24px 28px 28px',
+    borderRadius: 14,
+    border: '1px solid var(--border, #e5e7eb)',
+    background: 'var(--panel, #ffffff)',
+    color: 'var(--text, #1f2937)',
+    boxShadow: '0 24px 70px rgba(0,0,0,0.35)',
+  },
+  close: {
+    position: 'absolute',
+    top: 14,
+    right: 14,
+    width: 28,
+    height: 28,
+    borderRadius: 7,
+    border: '1px solid var(--border, #e5e7eb)',
+    background: 'var(--button-bg, transparent)',
+    color: 'var(--muted, #6b7280)',
+    fontSize: 18,
+    lineHeight: 1,
+    cursor: 'pointer',
+  },
+  title: {
+    margin: 0,
+    fontSize: 20,
+    fontWeight: 700,
+  },
+  subtitle: {
+    margin: '6px 0 20px',
+    fontSize: 12,
+    color: 'var(--muted, #6b7280)',
+  },
+  grid: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(248px, 1fr))',
+    gap: '18px 28px',
+  },
+  groupTitle: {
+    margin: '0 0 8px',
+    fontSize: 11,
+    fontWeight: 700,
+    textTransform: 'uppercase',
+    letterSpacing: '0.08em',
+    color: 'var(--accent, #2563eb)',
+  },
+  list: {
+    margin: 0,
+    padding: 0,
+    listStyle: 'none',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 8,
+  },
+  item: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    fontSize: 12.5,
+  },
+  label: {
+    color: 'var(--text, #1f2937)',
+  },
+  keys: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 4,
+    flex: '0 0 auto',
+  },
+  kbd: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    minWidth: 22,
+    padding: '2px 6px',
+    borderRadius: 5,
+    border: '1px solid var(--border, #d1d5db)',
+    borderBottomWidth: 2,
+    background: 'var(--panel-alt, rgba(127,127,127,0.06))',
+    color: 'var(--text, #1f2937)',
+    fontFamily: 'inherit',
+    fontSize: 11,
+    fontWeight: 600,
+  },
+  plus: {
+    color: 'var(--muted, #9ca3af)',
+    fontSize: 10,
+  },
+  footer: {
+    marginTop: 22,
+    paddingTop: 14,
+    borderTop: '1px solid var(--border, #e5e7eb)',
+    fontSize: 11,
+    color: 'var(--muted, #6b7280)',
+  },
+};
+
+export function ShortcutsOverlay({ open, onClose }: ShortcutsOverlayProps) {
+  if (!open) return null;
+
+  const mod = detectMac() ? '⌘' : 'Ctrl';
+  const groups = groupsFor(mod);
+
+  const handleBackdropClick = (event: ReactMouseEvent<HTMLDivElement>) => {
+    if (event.target === event.currentTarget) onClose();
+  };
+
+  return (
+    <div style={styles.backdrop} onClick={handleBackdropClick}>
+      <div style={styles.dialog} role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
+        <button type="button" style={styles.close} onClick={onClose} aria-label="Close keyboard shortcuts" title="Close">
+          ×
+        </button>
+        <h2 style={styles.title}>Keyboard shortcuts</h2>
+        <p style={styles.subtitle}>A quick reference for getting around the app.</p>
+
+        <div style={styles.grid}>
+          {groups.map((group) => (
+            <section key={group.title}>
+              <h3 style={styles.groupTitle}>{group.title}</h3>
+              <ul style={styles.list}>
+                {group.items.map((item) => (
+                  <li key={`${group.title}:${item.label}`} style={styles.item}>
+                    <span style={styles.label}>{item.label}</span>
+                    <span style={styles.keys}>
+                      {item.keys.map((key, index) => (
+                        <span key={`${key}-${index}`} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                          {index > 0 && <span style={styles.plus}>+</span>}
+                          <kbd style={styles.kbd}>{key}</kbd>
+                        </span>
+                      ))}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ))}
+        </div>
+
+        <div style={styles.footer}>Press Esc or click outside to close. Shortcuts are paused while you type in a field.</div>
+      </div>
+    </div>
+  );
+}
+
+export default ShortcutsOverlay;

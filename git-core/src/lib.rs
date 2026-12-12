@@ -1,0 +1,33 @@
+//! `git-core` — a UI-agnostic library for inspecting and mutating local Git
+//! repositories. Implemented on top of the installed `git` CLI so credential
+//! helpers, commit hooks and all ref formats behave exactly as developers expect.
+//!
+//! The whole crate returns one [`error::GitError`] type, which the UI translates
+//! into actionable notifications (GIT-25).
+
+pub mod branches;
+pub mod commit;
+pub mod diff;
+pub mod error;
+pub mod graph;
+pub mod history;
+pub mod model;
+pub mod repository;
+pub mod staging;
+pub mod status;
+pub mod util;
+pub mod watcher;
+
+pub use error::{GitError, GitErrorKind, Result};
+pub use model::*;
+pub use watcher::RepoWatcher;
+
+use std::path::PathBuf;
+
+/// A handle to one local repository. All operations are methods implemented in
+/// the focused modules above; each is independently unit-testable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitRepo {
+    /// Path supplied by the user (may be a subdirectory of the work tree).
+    pub path: PathBuf,
+}

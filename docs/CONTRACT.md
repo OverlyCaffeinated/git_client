@@ -1,0 +1,227 @@
+# GIT v1 — Implementation Contract
+
+This is the shared interface all parallel workers must implement against. The
+workspace root is `/Users/joshp/dev/overlycaffeinated/git`.
+
+**Stack:** Tauri v2 desktop shell (`src-tauri`) → Rust library crate `git-core`
+→ React + TypeScript UI (`ui`). The Git backend is the installed `git` CLI
+(no cmake/pkg-config available, so `git2` vendored is not buildable here).
+
+**Rule:** Only edit files you own. Never edit `git-core/src/lib.rs`, `model.rs`,
+`error.rs`, `util.rs`, `repository.rs`, `src-tauri/*`, or another worker's files.
+If you need a change in those files, report it instead of editing.
+
+## Shared types (already written — read them)
+
+- `git-core/src/model.rs` — all view models, serde camelCase.
+- `git-core/src/error.rs` — `GitError`, `GitErrorKind`, `Result<T>`.
+- `git-core/src/util.rs` — `run_git`, `run_git_text`, `run_git_checked`,
+  `is_git_repo`, `repo_root`, `lines`, `parse_git_timestamp`, `short_hash`.
+
+`GitRepo { pub path: PathBuf }` is defined in `git-core/src/lib.rs`. Every
+operation is an `impl GitRepo` method in the owning module file. Use
+`self.root()` to get `&Path`.
+
+## git-core modules and exact signatures
+
+### `history.rs` — GIT-10 (owner: Worker A)
+```rust
+impl GitRepo {
+    /// Commits across ALL refs in topological + time order, child before parents.
+    /// Must return Ok(vec![]) for an unborn HEAD (never an error).
+    pub fn walk_history(&self) -> Result<Vec<CommitSummary>>;
+
+    /// Map commit hash -> typed decorations (Head/LocalBranch/RemoteBranch/Tag).
+    pub fn build_ref_index(&self) -> Result<HashMap<String, Vec<Decoration>>>;
+
+    /// Full commit metadata (used by the inspector). Returns None if not found.
+    pub fn commit_detail(&self, hash: &str) -> Result<Option<CommitSummary>>;
+}
+```
+Use `git log --all --topo-order --date-order --format=...` with a NUL/unit
+separator, or a robust record format (`%H%x1f%P%x1f%an%x1f%ae%x1f%aI...`).
+Parse body (`%B`) preserving multi-line text; `subject` = first line, `has_body`
+true when more than one non-empty line. Author/committer time via
+`parse_git_timestamp` on `%at`/`%ct` (raw epoch seconds). Include both annotated
+and lightweight tags. Never panic on malformed records — skip and continue.
+
+### `graph.rs` — GIT-11 (owner: Worker A)
+```rust
+/// Deterministic lane/column layout from an ordered commit list.
+/// `commits` must be in child-before-parent order. `decorations` is the ref index.
+pub fn layout_graph(
+    commits: &[CommitSummary],
+    decorations: &HashMap<String, Vec<Decoration>>,
+) -> GraphLayout;
+
+/// Verify every child appears before all of its parents (used by tests).
+pub fn is_topological(commits: &[CommitSummary]) -> bool;
+```
+This is a pure function (no git calls). Assign lanes greedily: first-parent
+continuation keeps its lane; fork/merge parents get the lowest free lane. Stable,
+deterministic, no lane reuse collisions. `color_index = lane % 8`.
+`GraphRow.connections` describes edges to parents (`to_hash`, `to_lane`,
+`kind` = Merge for 2nd+ parent, Direct otherwise). `max_lane` = highest lane + 1.
+
+### `diff.rs` — GIT-14 (owner: Worker B)
+```rust
+impl GitRepo {
+    /// Unified diffs for every changed file of a commit. Root commits diff
+    /// against the empty tree; merge commits diff against the first parent.
+    /// Reuse `diff_between` so the same parser serves working-tree diffs.
+    pub fn commit_diff(&self, hash: &str) -> Result<Vec<FileDiff>>;
+
+    /// Diff between two tree-ish expressions (e.g. "HEAD" vs "INDEX"/"WORKTREE",
+    /// or "<parent>" vs "<commit>").
+    pub fn diff_between(&self, from: &str, to: &str) -> Result<Vec<FileDiff>>;
+}
+```
+Run `git diff --no-color --find-renames --full-index <from> <to>` with
+`--numstat`/`--raw` metadata; parse standard unified hunks (`@@ -a,b +c,d @@`)
+into `DiffHunk { header, old_start, old_lines, new_start, new_lines, lines }`.
+`DiffLine` carries old/new line numbers and origin. Handle:
+- binary (`GIT binary patch` / "Binary files ... differ") → `is_binary=true`,
+  sizes via `git cat-file -s`, notice "Binary file changed (N → M bytes)".
+- rename-only → `notice = "File renamed with <pct>% similarity"`.
+- mode-only → `notice = "File mode changed"`.
+- large diffs >5000 lines → `truncated=true`, keep first 5000, set `total_lines`.
+Use `--` before paths. Never let garbled bytes into the UI.
+
+### `status.rs` — GIT-19 (owner: Worker B)
+```rust
+impl GitRepo {
+    pub fn worktree_status(&self) -> Result<WorkingTreeStatus>;
+}
+```
+Parse `git status --porcelain=v1 -z --untracked-files=all`. Map XY codes into
+`staged`, `unstaged`, `untracked`. Renames carry `old_path`. Set
+`has_conflicts` when any code contains `U`/`AA`/`DD`. Stable sort by path.
+
+### `staging.rs` — GIT-21 (owner: Worker B)
+```rust
+impl GitRepo {
+    pub fn stage_files(&self, paths: &[String]) -> Result<()>;
+    pub fn unstage_files(&self, paths: &[String]) -> Result<()>;
+    pub fn stage_all(&self) -> Result<()>;
+    pub fn unstage_all(&self) -> Result<()>;
+    /// Working-tree diff for staged (HEAD->index) or unstaged (index->worktree).
+    pub fn working_diff(&self, staged: bool) -> Result<Vec<FileDiff>>;
+}
+```
+Use `git add -- <paths>`, `git restore --staged -- <paths>`, `git add -A`,
+`git restore --staged .`, `git diff --cached` / `git diff`. For untracked file
+previews, show a synthetic "Untracked file — content preview" hunk from disk.
+
+### `commit.rs` — GIT-22 (owner: Worker B)
+```rust
+impl GitRepo {
+    pub fn commit(&self, opts: &CommitOptions) -> Result<CommitSummary>;
+}
+```
+Validate: summary non-blank, at least one staged file, identity configured
+(`self.author_identity()`). Build `-m summary` plus `-m description` when
+non-empty. Support initial root commit (unborn HEAD) naturally via `git commit`.
+Run `git commit --no-verify`? NO — respect hooks: run plain `git commit -m ...`.
+Return the newly created commit via `commit_detail(HEAD)`.
+
+### `branches.rs` — GIT-15/16/17/18 (owner: Worker C)
+```rust
+impl GitRepo {
+    pub fn list_branches(&self) -> Result<Vec<BranchInfo>>;
+    pub fn list_remote_branches(&self) -> Result<Vec<RemoteBranchInfo>>;
+    pub fn list_tags(&self) -> Result<Vec<TagInfo>>;
+    pub fn ahead_behind(&self) -> Result<(usize, usize)>;
+    pub fn checkout_branch(&self, name: &str) -> Result<()>;
+    pub fn create_branch(&self, opts: &BranchOptions) -> Result<()>;
+    /// force=false behaves like `git branch -d`; force=true like `-D`.
+    /// `delete_remote` runs `git push <remote> --delete <branch>`.
+    pub fn delete_branch(&self, name: &str, force: bool, delete_remote: bool) -> Result<()>;
+}
+```
+Block deleting the active branch (GitErrorKind::ActiveBranch). For merged check
+use `git merge-base --is-ancestor <tip> HEAD`; if unmerged and !force →
+GitErrorKind::Unmerged with unmerged_count in details. Remote-delete must be
+opt-in and surface network/auth errors via the translated error.
+
+### `watcher.rs` — GIT-9 (owner: Worker C)
+```rust
+/// Poll-based external-change detector. No native filewatch dependency needed.
+pub struct RepoWatcher {
+    pub path: PathBuf,
+    last_fingerprint: Option<String>,
+}
+impl RepoWatcher {
+    pub fn new(path: impl Into<PathBuf>) -> Self;
+    /// Compute a cheap fingerprint from `.git/HEAD`, `.git/index` and refs.
+    pub fn fingerprint(&self) -> Result<String>;
+    /// True when external tools changed the repo since the last poll.
+    pub fn changed(&mut self) -> Result<bool>;
+    /// Record the current state as the baseline.
+    pub fn mark_clean(&mut self) -> Result<()>;
+}
+```
+
+## Tauri command layer (`src-tauri/src/commands.rs`, owner: Me)
+
+Commands mirror the methods above and always return a fresh `RepoSnapshot`
+where useful:
+`open_repository(path)`, `validate_path(path)`, `get_snapshot(path)`,
+`get_commit_diff(path, hash)`, `get_working_diff(path, staged)`,
+`checkout_branch(path, name)`, `create_branch(path, opts)`,
+`delete_branch(path, name, force, delete_remote)`, `stage_files(path, paths)`,
+`unstage_files(path, paths)`, `stage_all(path)`, `unstage_all(path)`,
+`commit(path, opts)`, `head_label(path)`.
+
+## UI contract (`ui/src/types.ts` + `ui/src/api.ts`, owner: Worker D)
+
+`types.ts` re-declares the camelCase models as TypeScript interfaces with the
+same field names (snake→camel). `api.ts` exports one function per Tauri command
+above, all `async`, taking the same args in the same order, e.g.:
+```ts
+export const getSnapshot = (path: string): Promise<RepoSnapshot> =>
+  invoke('get_snapshot', { path });
+```
+Also export `openRepository`, `validatePath`, `getCommitDiff`,
+`getWorkingDiff`, `checkoutBranch`, `createBranch`, `deleteBranch`,
+`stageFiles`, `unstageFiles`, `stageAll`, `unstageAll`, `commitChanges`,
+`headLabel`.
+
+`store.ts` (Worker D) exports a small React context/hook:
+```ts
+interface AppState {
+  repoPath: string | null;
+  snapshot: RepoSnapshot | null;
+  loading: boolean;
+  toasts: Toast[];
+  selectedHash: string | null;
+  refresh(): Promise<void>;
+  openRepo(path: string): Promise<void>;
+  pushToast(kind: string, message: string, details?: string): void;
+  dismissToast(id: string): void;
+  selectCommit(hash: string | null): void;
+}
+export const useApp = (): AppState;
+```
+`Toast { id, kind, message, hint?, details?, friendly? }`.
+
+Components (props fixed so owners stay independent):
+- `TopBar` (D): `{ snapshot: RepoSnapshot | null; onRefresh: () => void; onOpen: () => void; onShortcuts: () => void }`
+- `Sidebar` (D): `{ snapshot: RepoSnapshot; selectedHash: string|null; onSelect(hash:string):void; onCheckout(name:string):void; onNewBranch():void; onDelete(name:string):void }`
+- `Timeline` + `GraphCanvas` (E): `{ snapshot: RepoSnapshot; layout: GraphLayout; selectedHash: string|null; onSelect(hash:string):void }`
+- `Inspector` (E): `{ snapshot: RepoSnapshot; hash: string|null; onSelect(hash:string):void }`
+- `DiffView` (E): `{ files: FileDiff[]; loading: boolean }` — reusable for commits and working tree.
+- `StagingPanel` (F): `{ snapshot: RepoSnapshot; onStage(paths:string[]):void; onUnstage(paths:string[]):void; onStageAll():void; onUnstageAll():void; onSelectFile(path:string,staged:boolean):void }`
+- `CommitComposer` (F): `{ stagedCount: number; identityOk: boolean; onCommit(summary:string, description:string):void }`
+- `EmptyState`, `ErrorToasts`, `ShortcutsOverlay`, `useShortcuts` (F).
+
+`App.tsx` (D) wires these together and is the only place that imports all components.
+
+## Tests
+
+- Unit tests live beside modules (`#[cfg(test)] mod tests`). Workers A/B/C each
+  add tests for their own module using temp repos created with `git init` and
+  helper functions in `git-core/tests/common/mod.rs` (owner: Worker G).
+- Worker G owns `git-core/tests/integration.rs` + `git-core/tests/common/mod.rs`
+  and the `tests/fixtures` builder script. It tests all 6 core scenarios from
+  GIT-27 against real temporary repositories.
+- Worker G also writes `docs/adr/0001-tech-stack.md` (GIT-6) and `README.md`.

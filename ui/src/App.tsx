@@ -1,0 +1,535 @@
+import { useCallback, useEffect, useMemo, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import * as api from './api';
+import { useApp } from './store';
+import type { FileDiff, GraphConnection, GraphLayout, GraphRow, RepoSnapshot } from './types';
+
+import { TopBar } from './components/TopBar';
+import { Sidebar } from './components/Sidebar';
+import { Timeline } from './components/Timeline';
+import { Inspector } from './components/Inspector';
+import { DiffView } from './components/DiffView';
+import { StagingPanel } from './components/StagingPanel';
+import { CommitComposer } from './components/CommitComposer';
+import { EmptyState } from './components/EmptyState';
+import { ErrorToasts } from './components/ErrorToasts';
+import { ShortcutsOverlay } from './components/ShortcutsOverlay';
+import { useShortcuts } from './hooks/useShortcuts';
+
+interface ErrorLike {
+  message?: unknown;
+  hint?: unknown;
+  details?: unknown;
+  friendly?: unknown;
+}
+
+function errorText(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+function asError(error: unknown): ErrorLike {
+  return error && typeof error === 'object' ? (error as ErrorLike) : {};
+}
+
+function errorMessage(error: unknown): string {
+  const err = asError(error);
+  return (
+    errorText(err.friendly) ??
+    errorText(err.message) ??
+    (typeof error === 'string' ? error : 'The operation could not be completed.')
+  );
+}
+
+function errorDetails(error: unknown): string | undefined {
+  return errorText(asError(error).details);
+}
+
+/* ---------- Resizable panes (GIT-28) ---------- */
+const LEFT_WIDTH_KEY = 'git.panes.leftWidth';
+const RIGHT_WIDTH_KEY = 'git.panes.rightWidth';
+const LEFT_MIN = 180;
+const LEFT_MAX = 420;
+const RIGHT_MIN = 300;
+const RIGHT_MAX = 700;
+const CENTER_MIN = 360;
+const HANDLE_WIDTH = 6;
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function storedWidth(key: string, fallback: number, min: number, max: number): number {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    const value = Number(raw);
+    return Number.isFinite(value) ? clamp(value, min, max) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * Rust's `layout_graph` is a pure library function, not a Tauri command, so
+ * reproduce its greedy lane assignment here. Commits arrive child-before-parent:
+ * the first parent inherits the child's lane, extra parents take the lowest
+ * lane not currently held by a not-yet-processed ref. HEAD gets lane 0.
+ */
+export function computeGraphLayout(snapshot: RepoSnapshot | null): GraphLayout {
+  const commits = snapshot?.commits ?? [];
+  if (commits.length === 0) return { rows: [], maxLane: 0 };
+
+  const known = new Set(commits.map((commit) => commit.hash));
+  const assigned = new Map<string, number>();
+  const pending = new Set<string>();
+  const processed = new Set<string>();
+
+  let headHash = snapshot?.head?.commitHash ?? null;
+  if (!headHash && snapshot) {
+    for (const [hash, decorations] of Object.entries(snapshot.decorations ?? {})) {
+      if ((decorations ?? []).some((decoration) => decoration.type === 'head')) {
+        headHash = hash;
+        break;
+      }
+    }
+  }
+  if (headHash && known.has(headHash)) {
+    assigned.set(headHash, 0);
+    pending.add(headHash);
+  }
+
+  const allocateLane = (avoid: number[] = []): number => {
+    const used = new Set<number>();
+    for (const hash of pending) {
+      const lane = assigned.get(hash);
+      if (lane !== undefined) used.add(lane);
+    }
+    avoid.forEach((lane) => used.add(lane));
+    let lane = 0;
+    while (used.has(lane)) lane += 1;
+    return lane;
+  };
+
+  const rows: GraphRow[] = [];
+  let maxLane = 0;
+
+  for (const commit of commits) {
+    let lane = assigned.get(commit.hash);
+    if (lane === undefined) {
+      lane = allocateLane();
+      assigned.set(commit.hash, lane);
+    }
+    pending.delete(commit.hash);
+    const currentLane: number = lane;
+
+    const connections: GraphConnection[] = [];
+    commit.parents.forEach((parentHash, index) => {
+      let parentLane = assigned.get(parentHash);
+      if (parentLane === undefined) {
+        parentLane = index === 0 ? currentLane : allocateLane([currentLane]);
+        assigned.set(parentHash, parentLane);
+      }
+      if (known.has(parentHash) && !processed.has(parentHash)) pending.add(parentHash);
+      connections.push({
+        toHash: parentHash,
+        toLane: parentLane,
+        kind: index === 0 ? 'direct' : 'merge',
+      });
+      maxLane = Math.max(maxLane, parentLane);
+    });
+
+    maxLane = Math.max(maxLane, currentLane);
+    rows.push({
+      hash: commit.hash,
+      lane: currentLane,
+      colorIndex: currentLane % 8,
+      connections,
+    });
+    processed.add(commit.hash);
+  }
+
+  return { rows, maxLane: maxLane + 1 };
+}
+
+export default function App() {
+  const {
+    snapshot,
+    loading,
+    toasts,
+    selectedHash,
+    refresh,
+    openRepo,
+    pushToast,
+    dismissToast,
+    selectCommit,
+  } = useApp();
+
+  const [leftWidth, setLeftWidth] = useState(() =>
+    storedWidth(LEFT_WIDTH_KEY, 246, LEFT_MIN, LEFT_MAX),
+  );
+  const [rightWidth, setRightWidth] = useState(() =>
+    storedWidth(RIGHT_WIDTH_KEY, 380, RIGHT_MIN, RIGHT_MAX),
+  );
+  const [rightTab, setRightTab] = useState<'inspector' | 'changes'>('inspector');
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [workingDiff, setWorkingDiff] = useState<FileDiff[]>([]);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [selectedWorkingFile, setSelectedWorkingFile] = useState<{
+    path: string;
+    staged: boolean;
+  } | null>(null);
+
+  const layout = useMemo(() => computeGraphLayout(snapshot), [snapshot]);
+  const repoPath = snapshot?.path ?? null;
+  const stagedCount = snapshot?.status.staged.length ?? 0;
+  const stagedSignature =
+    snapshot?.status.staged.map((file) => `${file.path}:${file.status}`).join('\u0000') ?? '';
+  const workingStaged =
+    selectedWorkingFile?.staged ?? (snapshot ? snapshot.status.staged.length > 0 : true);
+
+  // Persist sidebar widths across sessions.
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(LEFT_WIDTH_KEY, String(leftWidth));
+      window.localStorage.setItem(RIGHT_WIDTH_KEY, String(rightWidth));
+    } catch {
+      // Storage may be unavailable (private mode); resizing still works.
+    }
+  }, [leftWidth, rightWidth]);
+
+  const startResize = useCallback(
+    (side: 'left' | 'right') => (event: ReactPointerEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      const handle = event.currentTarget;
+      const startX = event.clientX;
+      const startWidth = side === 'left' ? leftWidth : rightWidth;
+      handle.classList.add('resize-handle--active');
+      document.body.classList.add('is-resizing');
+
+      const onMove = (move: PointerEvent) => {
+        const delta = move.clientX - startX;
+        const available = window.innerWidth - CENTER_MIN - HANDLE_WIDTH * 2 - 24;
+        if (side === 'left') {
+          const max = Math.min(LEFT_MAX, available - rightWidth);
+          setLeftWidth(clamp(startWidth + delta, LEFT_MIN, Math.max(LEFT_MIN, max)));
+        } else {
+          const max = Math.min(RIGHT_MAX, available - leftWidth);
+          setRightWidth(clamp(startWidth - delta, RIGHT_MIN, Math.max(RIGHT_MIN, max)));
+        }
+      };
+      const onUp = () => {
+        handle.classList.remove('resize-handle--active');
+        document.body.classList.remove('is-resizing');
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    },
+    [leftWidth, rightWidth],
+  );
+
+  // Working-tree diff for the Changes tab. Re-fetch when the repo path, the
+  // staged set, or the side selected in StagingPanel changes.
+  useEffect(() => {
+    if (!repoPath) {
+      setWorkingDiff([]);
+      return;
+    }
+    let cancelled = false;
+    setDiffLoading(true);
+    api
+      .getWorkingDiff(repoPath, workingStaged)
+      .then((files) => {
+        if (!cancelled) setWorkingDiff(files ?? []);
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setWorkingDiff([]);
+          pushToast('error', errorMessage(error), errorDetails(error));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setDiffLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [repoPath, workingStaged, stagedSignature, selectedWorkingFile?.path, pushToast]);
+
+  const runMutation = useCallback(
+    async (action: (path: string) => Promise<unknown>, success?: string) => {
+      if (!repoPath) return;
+      try {
+        await action(repoPath);
+        await refresh();
+        if (success) pushToast('success', success);
+      } catch (error) {
+        pushToast('error', errorMessage(error), errorDetails(error));
+      }
+    },
+    [repoPath, refresh, pushToast],
+  );
+
+  const handleRefresh = useCallback(() => {
+    void refresh();
+  }, [refresh]);
+
+  const handleOpen = useCallback(async () => {
+    try {
+      const selection = await openDialog({
+        directory: true,
+        multiple: false,
+        title: 'Open Git repository',
+      });
+      // `null` means the user cancelled: leave everything untouched.
+      if (typeof selection !== 'string' || !selection.trim()) return;
+      setRightTab('inspector');
+      await openRepo(selection.trim());
+    } catch (error) {
+      pushToast('error', errorMessage(error), errorDetails(error));
+    }
+  }, [openRepo, pushToast]);
+
+  const handleSelect = useCallback(
+    (hash: string) => {
+      selectCommit(hash);
+      setRightTab('inspector');
+    },
+    [selectCommit],
+  );
+
+  const handleJumpHead = useCallback(() => {
+    const hash = snapshot?.head?.commitHash;
+    if (hash) handleSelect(hash);
+  }, [snapshot?.head?.commitHash, handleSelect]);
+
+  const handleStage = useCallback(
+    (paths: string[]) => {
+      void runMutation((path) => api.stageFiles(path, paths));
+    },
+    [runMutation],
+  );
+
+  const handleUnstage = useCallback(
+    (paths: string[]) => {
+      void runMutation((path) => api.unstageFiles(path, paths));
+    },
+    [runMutation],
+  );
+
+  const handleStageAll = useCallback(() => {
+    void runMutation((path) => api.stageAll(path));
+  }, [runMutation]);
+
+  const handleUnstageAll = useCallback(() => {
+    void runMutation((path) => api.unstageAll(path));
+  }, [runMutation]);
+
+  const handleCommit = useCallback(
+    (summary: string, description: string) => {
+      void runMutation(
+        (path) => api.commitChanges(path, { summary, description }),
+        'Commit created.',
+      );
+    },
+    [runMutation],
+  );
+
+  const handleCheckout = useCallback(
+    (name: string) => {
+      void runMutation((path) => api.checkoutBranch(path, name), `Switched to ${name}.`);
+    },
+    [runMutation],
+  );
+
+  const handleNewBranch = useCallback(() => {
+    if (!repoPath) return;
+    const answer = window.prompt('New branch name');
+    const name = answer?.trim();
+    if (!name) return;
+    void runMutation(
+      (path) =>
+        api.createBranch(path, {
+          name,
+          startPoint: selectedHash ?? null,
+          checkout: true,
+        }),
+      `Created branch ${name}.`,
+    );
+  }, [repoPath, runMutation, selectedHash]);
+
+  const handleDelete = useCallback(
+    (name: string) => {
+      if (!repoPath) return;
+      const local = snapshot?.branches.find((branch) => branch.name === name);
+      const remote = snapshot?.remoteBranches.find(
+        (branch) => branch.fullName === name || branch.name === name,
+      );
+      const target = remote?.fullName ?? local?.name ?? name;
+      const unmerged = local?.unmergedCount ?? 0;
+
+      const confirmed = window.confirm(
+        `Delete ${target}?\n\n` +
+          (unmerged > 0
+            ? `This branch has ${unmerged} unmerged commit(s) that would be discarded.\n\n`
+            : '') +
+          'This cannot be undone.',
+      );
+      if (!confirmed) return;
+
+      const force =
+        unmerged > 0 &&
+        window.confirm('This branch is not fully merged. Permanently discard its commits?');
+      const deleteRemote = !!remote && window.confirm('Also delete this branch from the remote?');
+      void runMutation(
+        (path) => api.deleteBranch(path, target, force, deleteRemote),
+        `Deleted ${target}.`,
+      );
+    },
+    [repoPath, snapshot, runMutation],
+  );
+
+  const handleSelectFile = useCallback((path: string, staged: boolean) => {
+    setSelectedWorkingFile({ path, staged });
+  }, []);
+
+  const moveSelection = useCallback(
+    (delta: number) => {
+      const commits = snapshot?.commits ?? [];
+      if (commits.length === 0) return;
+      const index = commits.findIndex((commit) => commit.hash === selectedHash);
+      const nextIndex = Math.min(commits.length - 1, Math.max(0, index + delta));
+      const next = commits[nextIndex];
+      if (next) handleSelect(next.hash);
+    },
+    [snapshot, selectedHash, handleSelect],
+  );
+
+  const closeShortcuts = useCallback(() => setShortcutsOpen(false), []);
+
+  useShortcuts({
+    onOpen: handleOpen,
+    onRefresh: handleRefresh,
+    onNewBranch: handleNewBranch,
+    onCommit: () => setRightTab('changes'),
+    onJumpHead: handleJumpHead,
+    onToggleShortcuts: () => setShortcutsOpen((open) => !open),
+    onEscape: closeShortcuts,
+    onNavigate: moveSelection,
+  });
+
+  return (
+    <div className="app-shell">
+      {loading && <div className="loading-bar" role="progressbar" aria-label="Loading" />}
+
+      <TopBar
+        snapshot={snapshot}
+        onRefresh={handleRefresh}
+        onOpen={handleOpen}
+        onShortcuts={() => setShortcutsOpen(true)}
+        onJumpHead={handleJumpHead}
+      />
+
+      {snapshot ? (
+        <div
+          className="workspace"
+          style={{
+            gridTemplateColumns: `${leftWidth}px ${HANDLE_WIDTH}px minmax(${CENTER_MIN}px, 1fr) ${HANDLE_WIDTH}px ${rightWidth}px`,
+          }}
+        >
+          <aside className="pane sidebar-pane">
+            <Sidebar
+              snapshot={snapshot}
+              selectedHash={selectedHash}
+              onSelect={handleSelect}
+              onCheckout={handleCheckout}
+              onNewBranch={handleNewBranch}
+              onDelete={handleDelete}
+            />
+          </aside>
+
+          <div
+            className="resize-handle"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize branches sidebar"
+            title="Drag to resize the branches sidebar"
+            onPointerDown={startResize('left')}
+          />
+
+          {/* Timeline embeds GraphCanvas and owns its own scroll container. */}
+          <main className="pane center-pane">
+            <Timeline
+              snapshot={snapshot}
+              layout={layout}
+              selectedHash={selectedHash}
+              onSelect={handleSelect}
+            />
+          </main>
+
+          <div
+            className="resize-handle"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize detail sidebar"
+            title="Drag to resize the detail panel"
+            onPointerDown={startResize('right')}
+          />
+
+          <section className="pane detail-pane">
+            <div className="pane-tabs" role="tablist" aria-label="Detail views">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightTab === 'inspector'}
+                className={`pane-tab${rightTab === 'inspector' ? ' pane-tab--active' : ''}`}
+                onClick={() => setRightTab('inspector')}
+              >
+                Inspector
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightTab === 'changes'}
+                className={`pane-tab${rightTab === 'changes' ? ' pane-tab--active' : ''}`}
+                onClick={() => setRightTab('changes')}
+              >
+                Changes
+                {stagedCount > 0 && <span className="tab-count">{stagedCount}</span>}
+              </button>
+            </div>
+
+            <div className="pane-body">
+              {rightTab === 'inspector' ? (
+                // Inspector already loads and renders the selected commit's diff.
+                <Inspector snapshot={snapshot} hash={selectedHash} onSelect={handleSelect} />
+              ) : (
+                <div className="changes-stack">
+                  <StagingPanel
+                    snapshot={snapshot}
+                    onStage={handleStage}
+                    onUnstage={handleUnstage}
+                    onStageAll={handleStageAll}
+                    onUnstageAll={handleUnstageAll}
+                    onSelectFile={handleSelectFile}
+                  />
+                  <CommitComposer stagedCount={stagedCount} identityOk onCommit={handleCommit} />
+                  <DiffView files={workingDiff} loading={diffLoading} />
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
+      ) : (
+        <main className="empty-host">
+          <EmptyState onOpen={handleOpen} />
+        </main>
+      )}
+
+      <ErrorToasts toasts={toasts} onDismiss={dismissToast} />
+      {shortcutsOpen && <ShortcutsOverlay open onClose={closeShortcuts} />}
+    </div>
+  );
+}
