@@ -225,3 +225,52 @@ Components (props fixed so owners stay independent):
   and the `tests/fixtures` builder script. It tests all 6 core scenarios from
   GIT-27 against real temporary repositories.
 - Worker G also writes `docs/adr/0001-tech-stack.md` (GIT-6) and `README.md`.
+
+## Remote sync additions (GIT-50)
+
+Backend support for Fetch / Pull / Push and their IPC surface. These extend the
+contract above; all pre-existing commands and types are unchanged.
+
+### `git-core/src/remotes.rs`
+
+```rust
+impl GitRepo {
+    /// `git fetch --all --prune`; clear Network error when no remotes exist.
+    pub fn fetch(&self) -> Result<()>;
+    /// Plain `git pull` (honours pull.ff / pull.rebase); requires an upstream
+    /// and a real branch. Conflicts map to `GitErrorKind::Conflict`.
+    pub fn pull(&self) -> Result<()>;
+    /// `git push` when an upstream exists, otherwise `git push -u <remote> <branch>`
+    /// against `origin` or the sole remote. Detached/unborn HEAD is rejected.
+    pub fn push(&self) -> Result<()>;
+}
+```
+
+All git invocations inherit `GIT_TERMINAL_PROMPT=0` from the shared
+`git-core/src/util.rs` command builder, so credential prompts can never hang
+the desktop app. Remote failures (auth, unreachable host, no remote,
+no upstream, non-fast-forward rejection) map to `GitErrorKind::Network` with
+actionable messages; pull merge/rebase conflicts map to
+`GitErrorKind::Conflict`. Unborn/detached HEAD maps to
+`GitErrorKind::DetachedHead`.
+
+### Tauri commands (`src-tauri/src/commands.rs`, registered in `src-tauri/src/lib.rs`)
+
+```rust
+async fn fetch_remote(path: String, state: State<_, WatcherState>) -> Result<RepoSnapshot>;
+async fn pull_remote(path: String, state: State<_, WatcherState>) -> Result<RepoSnapshot>;
+async fn push_remote(path: String, state: State<_, WatcherState>) -> Result<RepoSnapshot>;
+```
+
+Each uses `blocking_with_clean`: the network I/O runs on the blocking pool and
+`WatcherState` is refreshed so the next external-change poll is not confused by
+our own sync. Each returns a fresh `RepoSnapshot`.
+
+### Frontend (`ui/src/api.ts`)
+
+```ts
+fetchRemote(path: string): Promise<RepoSnapshot>  // invoke('fetch_remote', { path })
+pullRemote(path: string): Promise<RepoSnapshot>   // invoke('pull_remote', { path })
+pushRemote(path: string): Promise<RepoSnapshot>   // invoke('push_remote', { path })
+```
+

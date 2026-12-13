@@ -91,10 +91,14 @@ impl GitError {
     /// Build an error from a failed `git` invocation, translating common
     /// failure modes into actionable messages while retaining raw details.
     pub fn from_command(args: &[&str], output: &Output) -> Self {
-        let raw = String::from_utf8_lossy(&output.stderr);
-        let raw = raw.trim();
+        // Git is inconsistent about which stream carries the useful message:
+        // fetch progress goes to stderr, but merge conflict reports ("CONFLICT
+        // (content)", "Automatic merge failed") go to stdout. Classify from
+        // both so a pull conflict is never mistaken for a generic failure.
+        let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let combined = if raw.is_empty() { stdout.trim() } else { raw };
+        let combined = format!("{}\n{}", stderr.trim(), stdout.trim());
+        let combined = combined.trim();
         let lower = combined.to_lowercase();
 
         let (kind, message) = if lower.contains("not a git repository")
@@ -140,6 +144,24 @@ impl GitError {
                 GitErrorKind::Unmerged,
                 "This branch contains commits that are not merged yet. Use force delete only if you are sure you want to discard them.",
             )
+        } else if lower.contains("need to specify how to reconcile divergent branches")
+            || lower.contains("reconcile divergent branches")
+        {
+            (
+                GitErrorKind::Conflict,
+                "Your branch and its upstream have diverged. Set 'git config pull.rebase true' to rebase or 'git config pull.rebase false' to merge, then pull again.",
+            )
+        } else if lower.contains("automatic merge failed")
+            || lower.contains("merge conflict")
+            || lower.contains("conflict (content)")
+            || (lower.contains("could not apply") && lower.contains("rebase"))
+        {
+            // A pull that stops mid-merge/rebase is a different recovery to a
+            // checkout blocked by dirty files, even though both are conflicts.
+            (
+                GitErrorKind::Conflict,
+                "The pull introduced merge conflicts. Resolve the conflicting files, then commit or continue the rebase.",
+            )
         } else if lower.contains("conflict")
             || lower.contains("would be overwritten by")
             || lower.contains("unmerged files")
@@ -153,11 +175,41 @@ impl GitError {
                 GitErrorKind::NothingToCommit,
                 "There are no staged changes to commit. Stage at least one file first.",
             )
+        } else if lower.contains("no remote")
+            || lower.contains("no such remote")
+            || lower.contains("does not appear to be a git repository")
+        {
+            (
+                GitErrorKind::Network,
+                "No remote is configured for this repository. Add one with 'git remote add origin <url>' first.",
+            )
+        } else if lower.contains("no upstream")
+            || lower.contains("no tracking information")
+            || lower.contains("has no upstream branch")
+        {
+            (
+                GitErrorKind::Network,
+                "The current branch has no upstream branch. Push it with 'git push -u <remote> <branch>' or set an upstream before pulling.",
+            )
+        } else if lower.contains("non-fast-forward")
+            || lower.contains("updates were rejected")
+            || lower.contains("failed to push some refs")
+            || lower.contains("fetch first")
+        {
+            (
+                GitErrorKind::Network,
+                "The push was rejected because the remote branch has newer commits. Pull those changes first, then push again.",
+            )
         } else if lower.contains("could not resolve host")
             || lower.contains("authentication failed")
             || lower.contains("permission denied")
             || lower.contains("repository not found")
             || lower.contains("ssl")
+            || lower.contains("unreachable")
+            || lower.contains("could not read username")
+            || lower.contains("terminal prompt disabled")
+            || lower.contains("timed out")
+            || lower.contains("connection refused")
         {
             (
                 GitErrorKind::Network,
@@ -190,7 +242,15 @@ impl GitError {
             ),
             GitErrorKind::ActiveBranch => Some("Switch branches, then delete this one."),
             GitErrorKind::Unmerged => Some("Review the commits, then confirm force delete."),
-            GitErrorKind::Conflict => Some("Commit or stash your changes first."),
+            GitErrorKind::Conflict => {
+                if self.message.contains("diverged") {
+                    Some("Choose rebase or merge in your Git settings, then pull again.")
+                } else if self.message.to_lowercase().contains("pull") {
+                    Some("Resolve the conflicting files, then commit or continue the rebase.")
+                } else {
+                    Some("Commit or stash your changes first.")
+                }
+            }
             GitErrorKind::Network => Some("Verify credentials and connectivity."),
             GitErrorKind::NothingToCommit => Some("Stage files in the Working Changes panel."),
             _ => None,
@@ -277,5 +337,81 @@ mod tests {
 
         let exists = failure("fatal: a branch named 'feature' already exists");
         assert_eq!(exists.kind, GitErrorKind::BranchExists);
+    }
+
+    /// Remote sync failures must be actionable, not raw git stderr (GIT-50).
+    #[test]
+    fn remote_failures_are_classified_as_network_errors() {
+        let cases = [
+            (
+                "fatal: 'origin' does not appear to be a git repository\nhint: Did you run 'git remote add'?",
+                "remote",
+            ),
+            (
+                "fatal: The current branch main has no upstream branch.",
+                "upstream",
+            ),
+            (
+                "error: failed to push some refs to '/tmp/remote.git'\nhint: Updates were rejected because the tip of your current branch is behind\nhint: its remote counterpart (non-fast-forward)",
+                "rejected",
+            ),
+            (
+                "fatal: unable to access 'https://example.invalid/repo.git': Could not resolve host: example.invalid",
+                "host",
+            ),
+            (
+                "fatal: could not read Username for 'https://example.invalid': terminal prompts disabled",
+                "credentials",
+            ),
+        ];
+        for (stderr, label) in cases {
+            let err = failure(stderr);
+            assert_eq!(err.kind, GitErrorKind::Network, "case: {label}");
+            assert!(err.message.len() > 20, "case: {label}");
+            assert!(err.hint().is_some(), "case: {label}");
+        }
+    }
+
+    /// `git pull` prints fetch progress to stderr but the actual CONFLICT
+    /// report to stdout; both streams must feed the classifier.
+    #[test]
+    fn merge_conflicts_on_stdout_are_classified_from_both_streams() {
+        let status = Command::new("git")
+            .arg("--version")
+            .output()
+            .expect("git must be installed")
+            .status;
+        let err = GitError::from_command(
+            &["pull"],
+            &Output {
+                status,
+                stdout: b"Auto-merging base.txt\nCONFLICT (content): Merge conflict in base.txt\nAutomatic merge failed; fix conflicts and then commit the result.".to_vec(),
+                stderr: b"From /tmp/remote\n   abcdef0..1234567  master -> origin/master".to_vec(),
+            },
+        );
+        assert_eq!(err.kind, GitErrorKind::Conflict);
+        assert!(err.details.expect("details").contains("CONFLICT"));
+    }
+
+    #[test]
+    fn pull_merge_conflicts_are_conflicts_with_a_resolution_hint() {
+        let err = failure(
+            "Auto-merging a.txt\nCONFLICT (content): Merge conflict in a.txt\nAutomatic merge failed; fix conflicts and then commit the result.",
+        );
+        assert_eq!(err.kind, GitErrorKind::Conflict);
+        let hint = err.hint().expect("conflict hint");
+        assert!(
+            hint.to_lowercase().contains("resolve"),
+            "hint should explain how to recover: {hint}"
+        );
+
+        // Modern Git refuses a divergent pull until the user chooses a
+        // reconciliation strategy; that is actionable, not a generic error.
+        let divergent = failure(
+            "hint: You have divergent branches and need to specify how to reconcile them.\nfatal: Need to specify how to reconcile divergent branches.",
+        );
+        assert_eq!(divergent.kind, GitErrorKind::Conflict);
+        assert!(divergent.message.contains("diverged"));
+        assert!(divergent.hint().unwrap_or("").contains("rebase or merge"));
     }
 }

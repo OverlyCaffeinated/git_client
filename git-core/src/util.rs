@@ -48,7 +48,12 @@ where
         .arg("-C")
         .arg(repo)
         .args(args)
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        // A desktop app must never block forever on an interactive credential
+        // prompt (GIT-50). `GIT_TERMINAL_PROMPT=0` makes credential helpers fail
+        // fast instead; it is harmless for purely local commands and, unlike a
+        // per-call override, protects every future remote invocation too.
+        .env("GIT_TERMINAL_PROMPT", "0");
     force_c_locale(&mut command);
 
     if let Some(lctype) = lctype_from_lc_all {
@@ -225,6 +230,22 @@ mod tests {
                 OsStr::new("rev-parse"),
                 OsStr::new("--git-dir"),
             ]
+        );
+    }
+
+    /// Remote commands must fail fast rather than wait on stdin for a username
+    /// or password; the safety is installed on the shared builder so it also
+    /// covers future commands that talk to a remote.
+    #[test]
+    fn git_command_disables_interactive_terminal_prompts() {
+        let command = git_command(Path::new("/tmp"), ["fetch", "--all"]);
+        let envs: Vec<_> = command.get_envs().collect();
+        assert!(
+            envs.iter().any(|(k, v)| {
+                *k == OsStr::new("GIT_TERMINAL_PROMPT") && *v == Some(OsStr::new("0"))
+            }),
+            "git command must set GIT_TERMINAL_PROMPT=0, got {:?}",
+            envs
         );
     }
 
