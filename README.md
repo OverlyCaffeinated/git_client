@@ -95,9 +95,17 @@ In the app, type an absolute path to any local Git repository into the top bar
 and press **Open** (or `Cmd/Ctrl+O`). A browser-only `npm run dev` will not work:
 the UI calls native Tauri commands, so it must run inside the desktop window.
 
-`cargo tauri` comes from the Tauri v2 CLI (`cargo install tauri-cli --version '^2'`
+`cargo tauri` comes from the Tauri v2 CLI (`cargo install tauri-cli --version '^2' --locked`
 or the `taurify` initializer). The UI build output must be the `frontendDist`
 configured in `src-tauri/tauri.conf.json`.
+
+## Releases
+
+Pushing a version tag (`vX.Y.Z`) runs the `Release` GitHub Actions workflow,
+which verifies the version, tests the workspace, builds macOS (arm64 + x64),
+Linux and Windows installers, and opens a Draft Release for review. See
+[`docs/RELEASING.md`](docs/RELEASING.md) for the full maintainer guide,
+including `scripts/bump-version.sh` and how to run the workflow manually.
 
 ## Features by phase
 

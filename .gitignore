@@ -12,6 +12,7 @@ ui/dist/
 ui/.vite/
 *.tsbuildinfo
 *.local
+ui/tests/.graphWindow.test.cjs
 
 # Tauri generated files (icons/config are source; gen/ is regenerated)
 src-tauri/gen/

@@ -1,0 +1,190 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional version tag to build (e.g. v0.2.0). Defaults to the current ref.'
+        required: false
+        type: string
+      dry_run:
+        description: 'Build the bundles without creating or updating a GitHub Release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify version and tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Verify tag matches all version files
+        if: github.ref_type == 'tag' || inputs.tag != ''
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-.+)?$ ]]; then
+            echo "::error::Invalid release tag '$RELEASE_TAG' (expected vX.Y.Z or vX.Y.Z-prerelease)."
+            exit 1
+          fi
+          expected="${RELEASE_TAG#v}"
+
+          cargo_version="$(awk '/^\[workspace\.package\]/{in_section=1; next} /^\[/{in_section=0} in_section && /^version[[:space:]]*=/{gsub(/["[:space:]]/, "", $3); print $3; exit}' Cargo.toml)"
+          tauri_version="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' src-tauri/tauri.conf.json | head -n 1)"
+          ui_version="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' ui/package.json | head -n 1)"
+
+          echo "Tag: $expected"
+          echo "  Cargo.toml:            $cargo_version"
+          echo "  tauri.conf.json:       $tauri_version"
+          echo "  ui/package.json:       $ui_version"
+
+          failed=0
+          for pair in "Cargo.toml:$cargo_version" "src-tauri/tauri.conf.json:$tauri_version" "ui/package.json:$ui_version"; do
+            file="${pair%%:*}"
+            value="${pair#*:}"
+            if [[ "$value" != "$expected" ]]; then
+              echo "::error::$file version '$value' does not match tag '$expected'. Run ./scripts/bump-version.sh ${expected%%-*} first."
+              failed=1
+            fi
+          done
+          [[ "$failed" -eq 0 ]] || exit 1
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+
+      - name: Install UI dependencies
+        run: npm ci --prefix ui
+
+      - name: Build UI
+        run: npm run build --prefix ui
+
+      - name: Test UI
+        run: npm test --prefix ui
+
+      - name: Test Rust workspace
+        run: cargo test --workspace
+
+  publish-tauri:
+    name: Build ${{ matrix.label }}
+    needs: verify
+    runs-on: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            label: macOS Apple Silicon
+            args: --target aarch64-apple-darwin
+            rust_target: aarch64-apple-darwin
+          - platform: macos-latest
+            label: macOS Intel
+            args: --target x86_64-apple-darwin
+            rust_target: x86_64-apple-darwin
+          - platform: ubuntu-22.04
+            label: Linux x86_64
+            args: ''
+            rust_target: ''
+          - platform: windows-latest
+            label: Windows x86_64
+            args: ''
+            rust_target: ''
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+
+      # There is no root package.json, so tauri-action cannot rely on a local
+      # @tauri-apps/cli. Install the Cargo CLI and use `tauriScript` below.
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Install Linux system dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev \
+            librsvg2-dev patchelf libssl-dev libxdo-dev
+
+      - name: Install UI dependencies
+        run: npm ci --prefix ui
+
+      - name: Release metadata
+        id: meta
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+          # Empty tag/name makes tauri-action build without creating a release.
+          if [[ "$DRY_RUN" == "true" ]]; then
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            echo "name=" >> "$GITHUB_OUTPUT"
+            echo "draft=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=v__VERSION__" >> "$GITHUB_OUTPUT"
+            echo "name=Git Client v__VERSION__" >> "$GITHUB_OUTPUT"
+            echo "draft=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and upload bundles
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          # Run from the repository root so the configured beforeBuildCommand
+          # (`npm run build --prefix ui`) resolves correctly.
+          tauriScript: cargo tauri
+          tagName: ${{ steps.meta.outputs.tag }}
+          releaseName: ${{ steps.meta.outputs.name }}
+          releaseBody: |
+            See the assets below to download and install this version.
+
+            **Note:** Current builds are unsigned; on macOS you may need to allow the app in Privacy & Security, and on Windows bypass SmartScreen.
+          releaseDraft: ${{ steps.meta.outputs.draft == 'true' }}
+          prerelease: ${{ steps.meta.outputs.draft == 'true' && steps.meta.outputs.prerelease == 'true' }}
+          args: ${{ matrix.args }}
