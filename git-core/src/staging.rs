@@ -14,6 +14,9 @@ const BINARY_SNIFF_BYTES: usize = 8192;
 /// Retained preview lines are bounded so one enormous line cannot inflate the
 /// model. The remainder of the line is still streamed, never materialised.
 const MAX_PREVIEW_LINE_BYTES: usize = 1024;
+/// Total bytes scanned per untracked file. Without this cap a multi-GB log
+/// would be read byte-by-byte to EOF on every `working_diff(false)` refresh.
+const MAX_PREVIEW_SCAN_BYTES: usize = 4 * 1024 * 1024;
 
 impl GitRepo {
     /// Stage exactly the given paths. `--literal-pathspecs` stops Git from
@@ -174,9 +177,11 @@ impl GitRepo {
             });
         }
 
-        let (total_lines, preview) = stream_preview_lines(&mut reader).ok()?;
-        let kept = preview.len();
-        let lines: Vec<DiffLine> = preview
+        let scan = stream_preview_lines(&mut reader).ok()?;
+        let total_lines = scan.total_lines;
+        let kept = scan.lines.len();
+        let lines: Vec<DiffLine> = scan
+            .lines
             .into_iter()
             .enumerate()
             .map(|(i, content)| DiffLine {
@@ -202,7 +207,7 @@ impl GitRepo {
             old_size: None,
             new_size: Some(size),
             hunks: vec![hunk],
-            truncated: total_lines > MAX_DIFF_LINES,
+            truncated: total_lines > MAX_DIFF_LINES || scan.truncated,
             total_lines,
             notice: None,
         })
@@ -225,14 +230,27 @@ fn sniff_binary<R: BufRead + Seek>(reader: &mut R) -> std::io::Result<bool> {
     Ok(head[..filled].contains(&0))
 }
 
-/// Count every line of a (text) file but retain at most `MAX_DIFF_LINES`
-/// lines of at most `MAX_PREVIEW_LINE_BYTES` bytes each. The reader is
-/// consumed incrementally, so peak memory is independent of file size.
-fn stream_preview_lines<R: BufRead>(reader: &mut R) -> std::io::Result<(usize, Vec<String>)> {
+/// Result of scanning an untracked file for a text preview.
+struct PreviewScan {
+    total_lines: usize,
+    lines: Vec<String>,
+    /// A retained line was clipped at `MAX_PREVIEW_LINE_BYTES` or the scan
+    /// stopped at `MAX_PREVIEW_SCAN_BYTES` before reaching EOF.
+    truncated: bool,
+}
+
+/// Count lines of a (text) file but retain at most `MAX_DIFF_LINES` lines of
+/// at most `MAX_PREVIEW_LINE_BYTES` bytes each, and stop scanning after
+/// `MAX_PREVIEW_SCAN_BYTES` bytes. Both the work and peak memory are bounded,
+/// so a huge untracked file cannot block every working-tree refresh.
+fn stream_preview_lines<R: BufRead>(reader: &mut R) -> std::io::Result<PreviewScan> {
     let mut total_lines = 0;
     let mut kept: Vec<String> = Vec::new();
     let mut current: Vec<u8> = Vec::new();
     let mut has_content = false;
+    let mut scanned = 0usize;
+    let mut clipped = false;
+    let mut byte_cap_hit = false;
 
     loop {
         let chunk = reader.fill_buf()?;
@@ -248,7 +266,12 @@ fn stream_preview_lines<R: BufRead>(reader: &mut R) -> std::io::Result<(usize, V
 
         let mut consumed = 0;
         for &byte in chunk {
+            if scanned == MAX_PREVIEW_SCAN_BYTES {
+                byte_cap_hit = true;
+                break;
+            }
             consumed += 1;
+            scanned += 1;
             if byte == b'\n' {
                 total_lines += 1;
                 if kept.len() < MAX_DIFF_LINES {
@@ -258,14 +281,26 @@ fn stream_preview_lines<R: BufRead>(reader: &mut R) -> std::io::Result<(usize, V
                 has_content = false;
             } else {
                 has_content = true;
-                if kept.len() < MAX_DIFF_LINES && current.len() < MAX_PREVIEW_LINE_BYTES {
-                    current.push(byte);
+                if kept.len() < MAX_DIFF_LINES {
+                    if current.len() < MAX_PREVIEW_LINE_BYTES {
+                        current.push(byte);
+                    } else {
+                        // The retained line is longer than the preview cap.
+                        clipped = true;
+                    }
                 }
             }
         }
         reader.consume(consumed);
+        if byte_cap_hit {
+            break;
+        }
     }
-    Ok((total_lines, kept))
+    Ok(PreviewScan {
+        total_lines,
+        lines: kept,
+        truncated: clipped || byte_cap_hit,
+    })
 }
 
 /// Match `str::lines()`: drop a CR before LF and replace invalid UTF-8.
@@ -523,21 +558,28 @@ mod tests {
 
     #[test]
     fn literal_pathspecs_treat_glob_and_colon_names_exactly() {
-        let odd = [
+        // `[id]` is a legal filename on every platform, so the core
+        // regression is exercised everywhere. `*`, `?` and a leading `:` are
+        // invalid NTFS filename characters and would fail on Windows.
+        #[cfg(unix)]
+        let odd = vec![
             "app/users/[id]/page.tsx",
             "a*b.txt",
             "q?.txt",
             ":leading.txt",
         ];
+        #[cfg(not(unix))]
+        let odd = vec!["app/users/[id]/page.tsx"];
+
         let t = TestRepo::new();
-        for path in odd {
+        for &path in &odd {
             t.write(path, b"base\n");
         }
         t.write("plain.txt", b"base\n");
         t.git(&["add", "-A"]);
         t.git(&["commit", "-q", "-m", "base"]);
 
-        for path in odd {
+        for &path in &odd {
             t.write(path, b"changed\n");
         }
         t.write("plain.txt", b"changed\n");
@@ -563,13 +605,16 @@ mod tests {
         // The unborn-head fallback uses `git rm --cached` and needs the same
         // literal treatment for these names.
         let u = TestRepo::new();
-        for path in odd {
+        for &path in &odd {
             u.write(path, b"fresh\n");
         }
         u.repo
             .stage_files(&paths(&odd))
             .expect("stage literal pathspecs on unborn HEAD");
-        assert_eq!(u.repo.worktree_status().expect("status").staged.len(), 4);
+        assert_eq!(
+            u.repo.worktree_status().expect("status").staged.len(),
+            odd.len()
+        );
         u.repo
             .unstage_files(&paths(&odd))
             .expect("unstage literal pathspecs on unborn HEAD");
@@ -680,6 +725,7 @@ mod tests {
         assert!(!late.is_binary);
         assert_eq!(late.hunks[0].lines.len(), 1);
         assert_eq!(late.hunks[0].lines[0].content.len(), MAX_PREVIEW_LINE_BYTES);
+        assert!(late.truncated, "clipped lines must set truncated");
 
         let long = diff
             .iter()
@@ -689,5 +735,34 @@ mod tests {
         assert_eq!(long.total_lines, 1);
         assert_eq!(long.hunks[0].lines.len(), 1);
         assert_eq!(long.hunks[0].lines[0].content.len(), MAX_PREVIEW_LINE_BYTES);
+        assert!(long.truncated, "clipped lines must set truncated");
+    }
+
+    #[test]
+    fn untracked_preview_stops_at_total_scan_byte_cap() {
+        let t = TestRepo::new();
+        // Each line fits the per-line cap, and the file has fewer than
+        // MAX_DIFF_LINES lines, so only the total byte cap can mark it
+        // truncated. The scan must stop before reading all of it.
+        let line_bytes = 1000;
+        let line = format!("{}\n", "x".repeat(line_bytes));
+        let lines = MAX_PREVIEW_SCAN_BYTES / line.len() + 10;
+        t.write("huge.txt", line.repeat(lines).as_bytes());
+
+        let diff = t.repo.working_diff(false).expect("working diff");
+        assert_eq!(diff.len(), 1);
+        let huge = &diff[0];
+        assert!(huge.truncated, "byte cap must set truncated");
+        assert!(huge.total_lines > 0);
+        assert!(
+            huge.total_lines < lines,
+            "scan stopped at the byte cap, not EOF"
+        );
+        assert!(huge.total_lines < MAX_DIFF_LINES);
+        assert_eq!(huge.hunks[0].lines.len(), huge.total_lines);
+        assert!(huge.hunks[0]
+            .lines
+            .iter()
+            .all(|l| l.content.len() == line_bytes));
     }
 }
