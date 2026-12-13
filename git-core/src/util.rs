@@ -7,6 +7,19 @@ use std::process::{Command, Output, Stdio};
 
 use crate::error::{GitError, Result};
 
+/// Force a stable C message locale on a command whose output is parsed as text.
+///
+/// Git translates stderr and `%(upstream:track)` (e.g. `ahead`/`behind`) via
+/// gettext, so parsing must not depend on the caller's locale. `LC_ALL`
+/// overrides `LC_MESSAGES` and therefore has to be removed explicitly (without
+/// pinning it to `C`, which would force an ASCII `LC_CTYPE`); `LANGUAGE` is a
+/// GNU gettext override that must be neutralized as well.
+pub(crate) fn force_c_locale(cmd: &mut Command) {
+    cmd.env_remove("LC_ALL")
+        .env("LC_MESSAGES", "C")
+        .env("LANGUAGE", "C");
+}
+
 /// Build a `git` command in `repo` with the environment and platform settings
 /// every invocation needs.
 ///
@@ -22,12 +35,9 @@ where
 {
     let mut command = Command::new("git");
 
-    // `LC_ALL` overrides every locale category, so pinning it to `C` would
-    // force an ASCII `LC_CTYPE` (breaking UTF-8 filenames, messages and hook
-    // tools). Remove it instead and let the lower-priority `LC_MESSAGES` /
-    // `LANGUAGE` values below produce English errors. When `LC_CTYPE` was not
-    // configured by the caller, reuse the old `LC_ALL` value so the character
-    // classification the user chose is not lost along with `LC_ALL`.
+    // When `LC_CTYPE` was not configured by the caller, reuse the old `LC_ALL`
+    // value so the character classification the user chose is not lost when
+    // `LC_ALL` is removed below.
     let lctype_from_lc_all = if env::var_os("LC_CTYPE").is_none() {
         env::var_os("LC_ALL")
     } else {
@@ -38,10 +48,8 @@ where
         .arg("-C")
         .arg(repo)
         .args(args)
-        .env("LC_MESSAGES", "C")
-        .env("LANGUAGE", "C")
-        .env_remove("LC_ALL")
         .stdin(Stdio::null());
+    force_c_locale(&mut command);
 
     if let Some(lctype) = lctype_from_lc_all {
         command.env("LC_CTYPE", lctype);
@@ -74,6 +82,16 @@ where
         return Err(GitError::from_command(&strs, &output));
     }
     Ok(output)
+}
+
+/// Like [`run_git_text`], forcing a C message locale so git's localized text
+/// (notably `%(upstream:track)`) stays parseable on non-English systems.
+pub fn run_git_text_c_locale<I, S>(repo: &Path, args: I) -> Result<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    run_git_text(repo, args)
 }
 
 /// Run git and return trimmed stdout as a UTF-8 string (lossy).
@@ -208,6 +226,25 @@ mod tests {
                 OsStr::new("--git-dir"),
             ]
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn force_c_locale_neutralizes_all_inherited_overrides() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env("LC_ALL", "de_DE.UTF-8")
+            .env("LC_MESSAGES", "de_DE.UTF-8")
+            .env("LANGUAGE", "de")
+            .args([
+                "-c",
+                r#"printf '%s|%s|%s' "${LC_ALL-unset}" "${LC_MESSAGES-unset}" "${LANGUAGE-unset}""#,
+            ]);
+
+        // LC_ALL must be gone entirely; the other two must be forced to C.
+        force_c_locale(&mut cmd);
+        let output = cmd.output().expect("run shell");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "unset|C|C");
     }
 
     #[test]

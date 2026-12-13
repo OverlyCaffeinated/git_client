@@ -195,38 +195,32 @@ impl GitRepo {
                 if name.is_empty() {
                     continue;
                 }
-                if object_type == "commit" {
+                // `for-each-ref` already peeled annotated tags for us via
+                // `%(*objectname)` / `%(*objecttype)`; no per-tag `rev-parse`
+                // subprocess is needed.
+                let (target, annotated) = if object_type == "commit" {
                     // Lightweight tag: points straight at a commit.
-                    push_decoration(
-                        &mut index,
-                        object,
-                        Decoration::Tag {
-                            name: name.to_string(),
-                            annotated: false,
-                        },
-                    );
+                    (object, false)
                 } else if object_type == "tag" {
-                    // Annotated tag (possibly nested). `^{commit}` fully peels
-                    // it to the commit the UI should decorate.
-                    let spec = format!("{refname}^{{commit}}");
-                    let peeled = run_git_checked(self.root(), ["rev-parse", "--verify", &spec])?;
-                    if !peeled.status.success() {
+                    // Annotated tag (possibly nested): decorate the commit it
+                    // ultimately peels to, if that is a commit at all.
+                    let peeled = fields[4];
+                    if fields[5] != "commit" || !looks_like_hash(peeled) {
                         continue;
                     }
-                    let target = String::from_utf8_lossy(&peeled.stdout).trim().to_string();
-                    if !looks_like_hash(&target) {
-                        continue;
-                    }
-                    push_decoration(
-                        &mut index,
-                        target,
-                        Decoration::Tag {
-                            name: name.to_string(),
-                            annotated: true,
-                        },
-                    );
-                }
-                // Tags pointing at trees/blobs are not commit decorations.
+                    (peeled, true)
+                } else {
+                    // Tags pointing at trees/blobs are not commit decorations.
+                    continue;
+                };
+                push_decoration(
+                    &mut index,
+                    target,
+                    Decoration::Tag {
+                        name: name.to_string(),
+                        annotated,
+                    },
+                );
             }
         }
 
@@ -529,6 +523,42 @@ mod tests {
             .iter()
             .any(|d| matches!(d, Decoration::Tag { name, annotated }
                 if name == "annotated" && *annotated)));
+    }
+
+    #[test]
+    fn ref_index_annotated_tag_colliding_with_branch_uses_peeled_commit() {
+        let repo = init("collide");
+        let tag_target = commit_file(&repo.path, "a.txt", "first commit");
+        git_ok(
+            &repo.path,
+            &["tag", "-a", "docs", "-m", "annotated tag", &tag_target],
+        );
+        let branch_target = commit_file(&repo.path, "b.txt", "second commit");
+        git_ok(&repo.path, &["branch", "docs"]);
+
+        let index = repo.git_repo().build_ref_index().expect("build_ref_index");
+
+        // The peeled object from for-each-ref must decorate the tagged commit,
+        // and the colliding name must be plain `docs`, not `tags/docs`.
+        let tag_decorations = index
+            .get(&tag_target)
+            .expect("annotated tag must decorate its peeled commit");
+        assert!(
+            tag_decorations.iter().any(
+                |d| matches!(d, Decoration::Tag { name, annotated } if name == "docs" && *annotated)
+            ),
+            "missing annotated tag decoration: {tag_decorations:?}"
+        );
+
+        let branch_decorations = index
+            .get(&branch_target)
+            .expect("branch must decorate its own tip");
+        assert!(
+            branch_decorations
+                .iter()
+                .any(|d| matches!(d, Decoration::LocalBranch { name, .. } if name == "docs")),
+            "missing local branch decoration: {branch_decorations:?}"
+        );
     }
 
     #[test]
