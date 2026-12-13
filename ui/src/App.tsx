@@ -258,6 +258,7 @@ export default function App() {
   useEffect(() => {
     setSelectedWorkingFile(null);
     setShowAllWorkingFiles(false);
+    setWorkingDiff([]);
   }, [repoPath]);
 
   useEffect(() => {
@@ -441,6 +442,7 @@ export default function App() {
 
   const handleSelectFile = useCallback((path: string, staged: boolean) => {
     setSelectedWorkingFile({ path, staged });
+    setShowAllWorkingFiles(false);
   }, []);
 
   const moveSelection = useCallback(
