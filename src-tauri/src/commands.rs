@@ -316,6 +316,43 @@ pub async fn commit(
     .await
 }
 
+/// Remote sync commands (GIT-50). All three run off the event loop through
+/// `blocking_with_clean` so a slow remote never freezes the UI and the watcher
+/// baseline is refreshed from the resulting repository state.
+
+#[tauri::command]
+pub async fn fetch_remote(path: String, state: State<'_, WatcherState>) -> Result<RepoSnapshot> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.fetch()?;
+        let snap = r.snapshot()?;
+        Ok((r.root().to_path_buf(), snap))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn pull_remote(path: String, state: State<'_, WatcherState>) -> Result<RepoSnapshot> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.pull()?;
+        let snap = r.snapshot()?;
+        Ok((r.root().to_path_buf(), snap))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn push_remote(path: String, state: State<'_, WatcherState>) -> Result<RepoSnapshot> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.push()?;
+        let snap = r.snapshot()?;
+        Ok((r.root().to_path_buf(), snap))
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn head_label(path: String) -> Result<String> {
     blocking(move || repo(&path)?.head_label()).await

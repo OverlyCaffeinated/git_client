@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use common::{
-    commit_all, git, git_text, read_text, set_local_identity, write_file, write_text, Fixture,
-    TempDir, WithoutIdentity,
+    commit_all, git, git_allow_fail, git_text, read_text, set_local_identity, write_file,
+    write_text, Fixture, TempDir, WithoutIdentity,
 };
 use git_core::{
     graph, BranchOptions, CommitOptions, CommitSummary, Decoration, FileStatus, GitErrorKind,
@@ -766,4 +766,326 @@ fn commit_requires_an_identity_and_never_uses_developer_global_config() {
     assert_eq!(committed.subject, "With identity");
     assert_eq!(committed.author_name, common::TEST_NAME);
     assert_eq!(committed.author_email, common::TEST_EMAIL);
+}
+
+// ---------------------------------------------------------------------------
+// GIT-50 — remote sync against local bare repositories
+// ---------------------------------------------------------------------------
+
+/// A `git init --bare` repository used as a real (but local) remote, so the
+/// tests never need network access or credentials.
+struct BareRemote {
+    _dir: TempDir,
+}
+
+impl BareRemote {
+    fn new(label: &str) -> Self {
+        let dir = TempDir::new(label);
+        git(dir.path(), &["init", "-q", "--bare"]);
+        Self { _dir: dir }
+    }
+
+    fn url(&self) -> String {
+        self._dir.path().to_string_lossy().to_string()
+    }
+
+    fn has_branch(&self, branch: &str) -> bool {
+        let refname = format!("refs/heads/{branch}");
+        git_allow_fail(self._dir.path(), &["show-ref", "--verify", "--quiet", &refname])
+            .status
+            .success()
+    }
+
+    fn tip(&self, branch: &str) -> String {
+        git_text(
+            self._dir.path(),
+            &["rev-parse", &format!("refs/heads/{branch}")],
+        )
+    }
+}
+
+/// Clone a bare fixture into another unique temp directory ("a teammate").
+fn clone_remote(url: &str, label: &str) -> TempDir {
+    let dir = TempDir::new(label);
+    git(
+        std::env::temp_dir().as_path(),
+        &["clone", "-q", url, dir.path().to_str().expect("utf-8 path")],
+    );
+    dir
+}
+
+/// A local repository with one commit already pushed to a bare `origin`.
+fn local_with_bare_remote(label: &str) -> (BareRemote, Fixture) {
+    let remote = BareRemote::new(&format!("{label}-remote"));
+    let fixture = Fixture::new(&format!("{label}-local"));
+    write_text(fixture.path(), "base.txt", "base\n");
+    commit_all(fixture.path(), "base");
+    git(
+        fixture.path(),
+        &["remote", "add", "origin", &remote.url()],
+    );
+    git(
+        fixture.path(),
+        &["push", "-q", "-u", "origin", &fixture.branch],
+    );
+    (remote, fixture)
+}
+
+#[test]
+fn fetch_retrieves_remote_commits_and_prunes_deleted_branches() {
+    let (remote, local) = local_with_bare_remote("fetch");
+    let root = local.path();
+    let branch = local.branch.clone();
+    let peer = clone_remote(&remote.url(), "fetch-peer");
+
+    // A teammate publishes a new commit on the tracked branch.
+    write_text(peer.path(), "peer.txt", "from the peer\n");
+    let peer_tip = commit_all(peer.path(), "peer commit");
+    git(peer.path(), &["push", "-q", "origin", &branch]);
+
+    // A second branch is published, fetched locally, then deleted remotely.
+    git(peer.path(), &["checkout", "-q", "-b", "ephemeral"]);
+    write_text(peer.path(), "temp.txt", "temporary\n");
+    commit_all(peer.path(), "ephemeral commit");
+    git(peer.path(), &["push", "-q", "origin", "ephemeral"]);
+    local.repo.fetch().expect("first fetch");
+    assert!(git_allow_fail(
+        root,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/remotes/origin/ephemeral",
+        ],
+    )
+    .status
+    .success());
+
+    git(peer.path(), &["push", "-q", "origin", "--delete", "ephemeral"]);
+
+    local.repo.fetch().expect("fetch with pruning");
+    assert_eq!(
+        git_text(root, &["rev-parse", &format!("refs/remotes/origin/{branch}")]),
+        peer_tip
+    );
+    assert!(
+        !git_allow_fail(
+            root,
+            &[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/remotes/origin/ephemeral",
+            ],
+        )
+        .status
+        .success(),
+        "deleted remote branch must be pruned"
+    );
+
+    let snapshot = local.repo.snapshot().expect("fresh snapshot after fetch");
+    let tracked = snapshot
+        .remote_branches
+        .iter()
+        .find(|b| b.full_name == format!("origin/{branch}"))
+        .expect("tracked remote branch");
+    assert_eq!(tracked.tip_hash, peer_tip);
+    assert!(!snapshot
+        .remote_branches
+        .iter()
+        .any(|b| b.full_name == "origin/ephemeral"));
+}
+
+#[test]
+fn fetch_without_a_remote_fails_clearly_instead_of_hanging() {
+    let fixture = Fixture::new("fetch-no-remote");
+    let err = fixture.repo.fetch().expect_err("no remotes configured");
+    assert_eq!(err.kind, GitErrorKind::Network);
+    assert!(
+        err.message.to_lowercase().contains("remote"),
+        "error must tell the user what to configure: {}",
+        err.message
+    );
+    assert!(err.details.is_none());
+}
+
+#[test]
+fn pull_integrates_upstream_and_reports_conflicts_detached_and_no_upstream() {
+    let (remote, local) = local_with_bare_remote("pull");
+    let root = local.path();
+    let branch = local.branch.clone();
+    let peer = clone_remote(&remote.url(), "pull-peer");
+
+    write_text(peer.path(), "base.txt", "base\nfrom the peer\n");
+    let peer_tip = commit_all(peer.path(), "peer commit");
+    git(peer.path(), &["push", "-q", "origin", &branch]);
+
+    local.repo.pull().expect("fast-forward pull");
+    assert_eq!(git_text(root, &["rev-parse", "HEAD"]), peer_tip);
+    assert_eq!(read_text(root, "base.txt"), "base\nfrom the peer\n");
+
+    // Detached HEAD has no branch to integrate into.
+    git(root, &["checkout", "-q", "--detach", "HEAD~1"]);
+    assert_eq!(
+        local.repo.pull().expect_err("detached HEAD").kind,
+        GitErrorKind::DetachedHead
+    );
+    git(root, &["checkout", "-q", &branch]);
+
+    // An unborn HEAD is rejected with the same kind.
+    let unborn = Fixture::new("pull-unborn");
+    assert_eq!(
+        unborn.repo.pull().expect_err("unborn HEAD").kind,
+        GitErrorKind::DetachedHead
+    );
+
+    // A branch without an upstream gets an actionable network error.
+    git(root, &["checkout", "-q", "-b", "no-upstream"]);
+    let err = local.repo.pull().expect_err("no upstream");
+    assert_eq!(err.kind, GitErrorKind::Network);
+    assert!(err.message.to_lowercase().contains("upstream"));
+    git(root, &["checkout", "-q", &branch]);
+
+    // Respect the user's pull configuration: ask for a merge so a divergent
+    // pull exercises the conflict path (with rebase it would be a rebase stop).
+    git(root, &["config", "pull.rebase", "false"]);
+
+    // Divergent edits to the same line produce a conflict, not a silent merge.
+    write_text(root, "base.txt", "local version\n");
+    commit_all(root, "local change");
+    write_text(peer.path(), "base.txt", "peer version\n");
+    let peer_conflict_tip = commit_all(peer.path(), "peer conflicting change");
+    git(peer.path(), &["push", "-q", "origin", &branch]);
+
+    let err = local.repo.pull().expect_err("merge conflict");
+    assert_eq!(err.kind, GitErrorKind::Conflict, "{err:?}");
+    assert!(err
+        .hint()
+        .unwrap_or("")
+        .to_lowercase()
+        .contains("resolve"));
+    assert!(
+        read_text(root, "base.txt").contains("<<<<<<<"),
+        "conflict markers must be left for the user to resolve"
+    );
+    assert_eq!(remote.tip(&branch), peer_conflict_tip);
+}
+
+#[test]
+fn push_sets_upstream_on_first_push_and_rejects_bad_states() {
+    let remote = BareRemote::new("push-remote");
+    let fixture = Fixture::new("push-local");
+    let root = fixture.path();
+    let branch = fixture.branch.clone();
+    write_text(root, "a.txt", "one\n");
+    commit_all(root, "first commit");
+    git(root, &["remote", "add", "origin", &remote.url()]);
+
+    // Detached HEAD is rejected before any network I/O.
+    git(root, &["checkout", "-q", "--detach", "HEAD"]);
+    assert_eq!(
+        fixture.repo.push().expect_err("detached HEAD").kind,
+        GitErrorKind::DetachedHead
+    );
+    git(root, &["checkout", "-q", &branch]);
+
+    // First push has no upstream: -u origin <branch> sets one up.
+    fixture.repo.push().expect("first push");
+    assert_eq!(remote.tip(&branch), git_text(root, &["rev-parse", "HEAD"]));
+    assert_eq!(
+        git_text(
+            root,
+            &[
+                "rev-parse",
+                "--symbolic-full-name",
+                &format!("{branch}@{{upstream}}"),
+            ],
+        ),
+        format!("refs/remotes/origin/{branch}")
+    );
+    assert!(fixture
+        .repo
+        .snapshot()
+        .expect("snapshot")
+        .remote_branches
+        .iter()
+        .any(|b| b.full_name == format!("origin/{branch}")));
+
+    // Later pushes use the configured upstream.
+    write_text(root, "a.txt", "two\n");
+    commit_all(root, "second commit");
+    fixture.repo.push().expect("second push");
+    assert_eq!(remote.tip(&branch), git_text(root, &["rev-parse", "HEAD"]));
+
+    // No remote at all is an actionable error.
+    let no_remote = Fixture::new("push-no-remote");
+    write_text(no_remote.path(), "a.txt", "solo\n");
+    commit_all(no_remote.path(), "base");
+    let err = no_remote.repo.push().expect_err("no remote");
+    assert_eq!(err.kind, GitErrorKind::Network);
+    assert!(err.message.to_lowercase().contains("remote"));
+
+    // A sole remote is used even when it is not named origin.
+    let solo_remote = BareRemote::new("push-solo-remote");
+    let solo = Fixture::new("push-solo");
+    write_text(solo.path(), "a.txt", "solo\n");
+    commit_all(solo.path(), "solo commit");
+    git(
+        solo.path(),
+        &["remote", "add", "upstream", &solo_remote.url()],
+    );
+    solo.repo.push().expect("push to sole remote");
+    assert!(solo_remote.has_branch(&solo.branch));
+
+    // Multiple remotes without origin are ambiguous.
+    let other_remote = BareRemote::new("push-other-remote");
+    let multi = Fixture::new("push-multi");
+    write_text(multi.path(), "a.txt", "multi\n");
+    commit_all(multi.path(), "multi commit");
+    git(
+        multi.path(),
+        &["remote", "add", "upstream", &solo_remote.url()],
+    );
+    git(
+        multi.path(),
+        &["remote", "add", "backup", &other_remote.url()],
+    );
+    let err = multi.repo.push().expect_err("ambiguous remote");
+    assert_eq!(err.kind, GitErrorKind::Network);
+    assert!(
+        err.message.to_lowercase().contains("origin"),
+        "error must suggest configuring origin: {}",
+        err.message
+    );
+
+    // A remote that is ahead rejects the push as non-fast-forward.
+    let ff_remote = BareRemote::new("push-nff-remote");
+    let base = Fixture::new("push-nff-local");
+    write_text(base.path(), "nff.txt", "base\n");
+    commit_all(base.path(), "base");
+    write_text(base.path(), "nff.txt", "local second\n");
+    commit_all(base.path(), "local second");
+    git(
+        base.path(),
+        &["remote", "add", "origin", &ff_remote.url()],
+    );
+    git(
+        base.path(),
+        &["push", "-q", "-u", "origin", &base.branch],
+    );
+    let peer = clone_remote(&ff_remote.url(), "push-nff-peer");
+    write_text(peer.path(), "nff.txt", "peer wins\n");
+    let peer_tip = commit_all(peer.path(), "peer wins");
+    git(peer.path(), &["push", "-q", "origin", &base.branch]);
+    git(base.path(), &["reset", "-q", "--hard", "HEAD~1"]);
+
+    let err = base.repo.push().expect_err("non-fast-forward push");
+    assert_eq!(err.kind, GitErrorKind::Network, "{err:?}");
+    let message = err.message.to_lowercase();
+    assert!(
+        message.contains("newer") || message.contains("pull"),
+        "error must tell the user to integrate remote changes: {}",
+        err.message
+    );
+    assert_eq!(ff_remote.tip(&base.branch), peer_tip);
 }
