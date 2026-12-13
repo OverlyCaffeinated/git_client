@@ -29,6 +29,33 @@ function formatTime(value: unknown): string {
   );
 }
 
+interface GitErrorLike {
+  message?: unknown;
+  hint?: unknown;
+  friendly?: unknown;
+}
+
+/** Tauri rejects with a plain serialized GitError, not an `Error` instance. */
+function formatError(reason: unknown): string {
+  const text = (value: unknown): string | undefined =>
+    typeof value === 'string' && value.trim() ? value.trim() : undefined;
+
+  if (reason instanceof Error) return text(reason.message) ?? String(reason);
+  if (typeof reason === 'string') return text(reason) ?? 'Unknown error';
+  if (reason && typeof reason === 'object') {
+    const err = reason as GitErrorLike;
+    // `friendly` already combines message and hint in the Rust GitError.
+    const friendly = text(err.friendly);
+    if (friendly) return friendly;
+    const message = text(err.message);
+    const hint = text(err.hint);
+    if (message && hint) return `${message} ${hint}`;
+    return message ?? hint ?? 'Unknown error';
+  }
+  const fallback = String(reason);
+  return fallback && fallback !== '[object Object]' ? fallback : 'Unknown error';
+}
+
 const SECTION_TITLE_STYLE: React.CSSProperties = {
   margin: '0 0 8px',
   fontSize: 11,
@@ -63,7 +90,10 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
 
   React.useEffect(() => {
     let cancelled = false;
-    if (!hash || !snapshot || !snapshot.path) {
+    // Only the path matters here: unrelated snapshot refreshes must not
+    // refetch an immutable commit diff.
+    const path = snapshot?.path;
+    if (!hash || !path) {
       setFiles([]);
       setLoading(false);
       setError(null);
@@ -71,7 +101,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
     }
     setLoading(true);
     setError(null);
-    getCommitDiff(snapshot.path, hash)
+    getCommitDiff(path, hash)
       .then((result) => {
         if (cancelled) return;
         setFiles(Array.isArray(result) ? result : []);
@@ -81,12 +111,12 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
         if (cancelled) return;
         setFiles([]);
         setLoading(false);
-        setError(reason instanceof Error ? reason.message : String(reason));
+        setError(formatError(reason));
       });
     return () => {
       cancelled = true;
     };
-  }, [hash, snapshot]);
+  }, [hash, snapshot?.path]);
 
   const copyHash = async (): Promise<void> => {
     if (!hash) return;

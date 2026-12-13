@@ -54,13 +54,6 @@ const styles: Record<string, CSSProperties> = {
     flex: 1,
     minWidth: 0,
   },
-  eyebrow: {
-    fontSize: 10,
-    textTransform: 'uppercase',
-    letterSpacing: '0.08em',
-    color: 'var(--muted, #6b7280)',
-    marginBottom: 2,
-  },
   message: {
     lineHeight: 1.45,
     overflowWrap: 'anywhere',
@@ -191,6 +184,14 @@ export function ErrorToasts({ toasts, onDismiss }: ErrorToastsProps) {
       {toasts.map((toast) => {
         const kindStyle = styleForKind(toast.kind);
         const showDetails = expanded.has(toast.id) && Boolean(toast.details);
+        // `friendly` (from Rust) already contains message + hint, so render at
+        // most one secondary line and never repeat the message itself.
+        const secondary =
+          toast.hint && toast.hint.trim() && toast.hint !== toast.message
+            ? toast.hint
+            : toast.friendly && toast.friendly.trim() && toast.friendly !== toast.message
+              ? toast.friendly
+              : undefined;
         return (
           <div
             key={toast.id}
@@ -202,9 +203,8 @@ export function ErrorToasts({ toasts, onDismiss }: ErrorToastsProps) {
                 {kindStyle.icon}
               </span>
               <div style={styles.body}>
-                {toast.friendly && <div style={styles.eyebrow}>{toast.friendly}</div>}
                 <div style={styles.message}>{toast.message}</div>
-                {toast.hint && <div style={styles.hint}>{toast.hint}</div>}
+                {secondary && <div style={styles.hint}>{secondary}</div>}
               </div>
               <button
                 type="button"
