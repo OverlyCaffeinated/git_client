@@ -221,9 +221,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const poll = async () => {
       if (pollInFlightRef.current || inFlightRef.current > 0) return;
       pollInFlightRef.current = true;
+      const requestIdAtStart = requestIdRef.current;
       try {
         const changed = await api.checkExternalChanges(repoPath);
-        if (changed && !cancelled) await refreshRef.current();
+        if (
+          changed &&
+          !cancelled &&
+          inFlightRef.current === 0 &&
+          requestIdRef.current === requestIdAtStart
+        )
+          await refreshRef.current();
       } catch {
         // A transient watcher failure must never break the UI; manual refresh
         // and the next poll will recover.
