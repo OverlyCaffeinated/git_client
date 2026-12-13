@@ -540,25 +540,10 @@ export default function App() {
                     onUnstageAll={handleUnstageAll}
                     onSelectFile={handleSelectFile}
                   />
-                  {committing && (
-                    <div
-                      role="status"
-                      style={{
-                        margin: '10px 14px 0',
-                        padding: '8px 10px',
-                        borderRadius: 7,
-                        border: '1px solid rgba(37,99,235,0.35)',
-                        background: 'rgba(37,99,235,0.10)',
-                        color: 'var(--accent, #2563eb)',
-                        fontSize: 12,
-                      }}
-                    >
-                      Creating commit… please wait before submitting again.
-                    </div>
-                  )}
                   <CommitComposer
                     stagedCount={stagedCount}
                     hasConflicts={hasConflicts}
+                    submitting={committing}
                     onCommit={handleCommit}
                   />
                   <DiffView files={workingDiff} loading={diffLoading} />

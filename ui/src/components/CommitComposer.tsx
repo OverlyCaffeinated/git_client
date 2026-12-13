@@ -11,6 +11,11 @@ export interface CommitComposerProps {
   identityOk?: boolean;
   /** Merge conflicts must be resolved before committing. */
   hasConflicts?: boolean;
+  /**
+   * In-flight commit state, owned by the parent so it stays accurate across
+   * tab remounts. Single source of truth for the submitting UI.
+   */
+  submitting?: boolean;
   /** Resolves true only when the commit actually succeeded. */
   onCommit(summary: string, description: string): Promise<boolean>;
 }
@@ -122,13 +127,13 @@ export function CommitComposer({
   stagedCount,
   identityOk = true,
   hasConflicts = false,
+  submitting = false,
   onCommit,
 }: CommitComposerProps) {
   const [summary, setSummary] = useState('');
   const [description, setDescription] = useState('');
-  const [submitting, setSubmitting] = useState(false);
-  // Ref guards against two submissions in the same tick, before state updates
-  // have been rendered.
+  // Ref guards against two submissions in the same tick, before the parent's
+  // submitting state has been rendered.
   const submittingRef = useRef(false);
 
   const trimmedSummary = summary.trim();
@@ -152,7 +157,6 @@ export function CommitComposer({
   const submit = async () => {
     if (!canCommit || submittingRef.current) return;
     submittingRef.current = true;
-    setSubmitting(true);
     try {
       // Keep the typed message until the commit is confirmed; a failed commit
       // (hook, identity, conflict, ...) must not discard the user's work.
@@ -166,7 +170,6 @@ export function CommitComposer({
       // the user can retry.
     } finally {
       submittingRef.current = false;
-      setSubmitting(false);
     }
   };
 
@@ -198,6 +201,7 @@ export function CommitComposer({
           value={summary}
           placeholder="Short description of the change"
           maxLength={200}
+          disabled={submitting}
           onChange={(event) => setSummary(event.target.value)}
           aria-required="true"
         />
@@ -219,6 +223,7 @@ export function CommitComposer({
           style={styles.textarea}
           value={description}
           placeholder="Add more detail about this change…"
+          disabled={submitting}
           onChange={(event) => setDescription(event.target.value)}
         />
       </div>
