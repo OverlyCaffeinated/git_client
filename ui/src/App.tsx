@@ -438,6 +438,15 @@ export default function App() {
   // deletion: no remote prompt and no backend call is made.
   const handleDeleteCancel = useCallback(() => setDeleteDialog(null), []);
 
+  // On the remote prompt, "Delete local only" is the explicit path to finish
+  // the deletion without touching the remote. Plain Cancel still aborts all.
+  const handleDeleteLocalOnly = useCallback(() => {
+    const dialog = deleteDialog;
+    if (!dialog) return;
+    const force = dialog.force || dialog.step === 'force';
+    finishDelete(force, false);
+  }, [deleteDialog, finishDelete]);
+
   const handleSelectFile = useCallback((path: string, staged: boolean) => {
     setSelectedWorkingFile({ path, staged });
   }, []);
@@ -456,16 +465,35 @@ export default function App() {
 
   const closeShortcuts = useCallback(() => setShortcutsOpen(false), []);
 
-  useShortcuts({
-    onOpen: handleOpen,
-    onRefresh: handleRefresh,
-    onNewBranch: handleNewBranch,
-    onCommit: () => setRightTab('changes'),
-    onJumpHead: handleJumpHead,
-    onToggleShortcuts: () => setShortcutsOpen((open) => !open),
-    onEscape: closeShortcuts,
-    onNavigate: moveSelection,
-  });
+  // Escape is handled globally (not just on .modal-card) so it closes the
+  // active dialog/overlay even when focus is on static text or document.body.
+  const handleEscape = useCallback(() => {
+    if (deleteDialog) {
+      setDeleteDialog(null);
+    } else if (branchDialogOpen) {
+      setBranchDialogOpen(false);
+    } else {
+      setShortcutsOpen(false);
+    }
+  }, [deleteDialog, branchDialogOpen]);
+
+  // Background shortcuts must not fire behind an open branch/delete dialog.
+  // Esc stays active via handleEscape so the dialog can always be dismissed.
+  const modalsOpen = branchDialogOpen || deleteDialog !== null;
+
+  useShortcuts(
+    {
+      onOpen: handleOpen,
+      onRefresh: handleRefresh,
+      onNewBranch: handleNewBranch,
+      onCommit: () => setRightTab('changes'),
+      onJumpHead: handleJumpHead,
+      onToggleShortcuts: () => setShortcutsOpen((open) => !open),
+      onEscape: handleEscape,
+      onNavigate: moveSelection,
+    },
+    !modalsOpen,
+  );
 
   return (
     <div className="app-shell">
@@ -588,6 +616,9 @@ export default function App() {
 
       {deleteDialog && (
         <ConfirmDialog
+          // Remount on every step so Cancel is refocused (autoFocus runs again);
+          // the destructive button must never retain focus across steps.
+          key={deleteDialog.step}
           open
           danger
           title={
@@ -606,6 +637,11 @@ export default function App() {
           }
           onConfirm={handleDeleteConfirm}
           onCancel={handleDeleteCancel}
+          extraAction={
+            deleteDialog.step === 'remote'
+              ? { label: 'Delete local only', onClick: handleDeleteLocalOnly }
+              : undefined
+          }
         >
           {deleteDialog.step === 'confirm' && (
             <>

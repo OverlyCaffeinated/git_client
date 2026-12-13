@@ -1,8 +1,9 @@
-import type {
-  KeyboardEvent as ReactKeyboardEvent,
-  MouseEvent as ReactMouseEvent,
-  ReactNode,
-} from 'react';
+import type { MouseEvent as ReactMouseEvent, ReactNode } from 'react';
+
+export interface ConfirmDialogAction {
+  label: string;
+  onClick(): void;
+}
 
 export interface ConfirmDialogProps {
   open: boolean;
@@ -11,6 +12,8 @@ export interface ConfirmDialogProps {
   confirmLabel?: string;
   cancelLabel?: string;
   danger?: boolean;
+  /** Optional third action (e.g. "Delete local only") shown before Confirm. */
+  extraAction?: ConfirmDialogAction;
   onConfirm(): void;
   onCancel(): void;
 }
@@ -23,19 +26,15 @@ export function ConfirmDialog({
   confirmLabel = 'Confirm',
   cancelLabel = 'Cancel',
   danger = false,
+  extraAction,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
   if (!open) return null;
 
-  // Escape and a backdrop click both mean "no" — never a destructive action.
-  const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'Escape') {
-      event.stopPropagation();
-      onCancel();
-    }
-  };
-
+  // Escape is handled globally (via useShortcuts -> App's onEscape) so it
+  // works even when focus is on static text / document.body. A backdrop click
+  // still means "no" — never a destructive action.
   const handleBackdropClick = (event: ReactMouseEvent<HTMLDivElement>) => {
     if (event.target === event.currentTarget) onCancel();
   };
@@ -47,7 +46,6 @@ export function ConfirmDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby="confirm-dialog-title"
-        onKeyDown={handleKeyDown}
       >
         <h2 id="confirm-dialog-title" className="modal-title">{title}</h2>
         <div className="modal-message">{children}</div>
@@ -55,6 +53,11 @@ export function ConfirmDialog({
           <button type="button" className="btn" onClick={onCancel} autoFocus>
             {cancelLabel}
           </button>
+          {extraAction && (
+            <button type="button" className="btn" onClick={extraAction.onClick}>
+              {extraAction.label}
+            </button>
+          )}
           <button
             type="button"
             className={`btn ${danger ? 'btn--danger' : 'btn--primary'}`}

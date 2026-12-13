@@ -3,7 +3,6 @@ import {
   useRef,
   useState,
   type FormEvent,
-  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from 'react';
 
@@ -34,14 +33,8 @@ export function BranchNameDialog({ open, onConfirm, onCancel }: BranchNameDialog
     onConfirm(trimmed);
   };
 
-  // Keep Escape local to the dialog instead of letting global shortcuts run.
-  const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'Escape') {
-      event.stopPropagation();
-      onCancel();
-    }
-  };
-
+  // Escape is handled globally (via useShortcuts -> App's onEscape) so it
+  // works even when focus is on static text / document.body.
   const handleBackdropClick = (event: ReactMouseEvent<HTMLDivElement>) => {
     if (event.target === event.currentTarget) onCancel();
   };
@@ -53,7 +46,6 @@ export function BranchNameDialog({ open, onConfirm, onCancel }: BranchNameDialog
         role="dialog"
         aria-modal="true"
         aria-labelledby="new-branch-title"
-        onKeyDown={handleKeyDown}
       >
         <h2 id="new-branch-title" className="modal-title">New branch</h2>
         <form onSubmit={handleSubmit}>
