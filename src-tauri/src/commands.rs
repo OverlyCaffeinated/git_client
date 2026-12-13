@@ -1,4 +1,9 @@
 //! Thin Tauri command adapters over `git-core`.
+//!
+//! Every command here does blocking filesystem / `git` subprocess work, so its
+//! body is executed on the async runtime's blocking pool rather than on the
+//! IPC event loop (GIT-30). Command names and argument order are unchanged so
+//! the TypeScript UI keeps working as-is.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -8,8 +13,8 @@ use std::time::{Duration, Instant};
 use tauri::State;
 
 use git_core::{
-    BranchOptions, CommitOptions, FileDiff, GitError, GitRepo, RepoSnapshot, RepoValidation,
-    RepoWatcher, Result,
+    BranchOptions, CommitOptions, FileDiff, GitError, GitErrorKind, GitRepo, RepoSnapshot,
+    RepoValidation, RepoWatcher, Result,
 };
 
 fn repo(path: &str) -> Result<GitRepo> {
@@ -30,7 +35,7 @@ struct WatcherEntry {
 /// One poll-based watcher per repository, held in Tauri-managed state so the
 /// UI can cheaply ask whether an external `git` process changed the repository
 /// (GIT-9). The lock is held only for short bookkeeping: fingerprinting spawns
-/// `git` and is always done before taking it.
+/// `git` and is always done on the blocking pool before taking it.
 pub struct WatcherState {
     entries: Mutex<HashMap<PathBuf, WatcherEntry>>,
 }
@@ -87,156 +92,233 @@ impl WatcherState {
     }
 }
 
-/// Establish or refresh a watcher baseline after loading or mutating a repo,
-/// so the next poll does not mistake our own work for an external change.
-/// Best effort: watcher bookkeeping must never fail a successful command.
-fn mark_clean(state: &WatcherState, root: &Path) {
-    if let Ok(current) = RepoWatcher::new(root).fingerprint() {
-        state.observe(root, current);
+/// Translate a panicked or cancelled blocking task into the unified error model.
+fn join_error(err: tauri::Error) -> GitError {
+    GitError::new(
+        GitErrorKind::Other,
+        format!("A background Git task failed: {err}"),
+    )
+}
+
+/// Run a blocking `git-core` operation off the event loop, translating a failed
+/// join into a regular `GitError` the UI already knows how to display.
+async fn blocking<T, F>(func: F) -> Result<T>
+where
+    F: FnOnce() -> Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(func)
+        .await
+        .map_err(join_error)?
+}
+
+/// Run a blocking repo operation off the event loop, then record a fresh
+/// watcher baseline in `WatcherState` (best effort) so the next poll does not
+/// mistake our own load or mutation for an external change.
+async fn blocking_with_clean<T, F>(state: &WatcherState, func: F) -> Result<T>
+where
+    F: FnOnce() -> Result<(PathBuf, T)> + Send + 'static,
+    T: Send + 'static,
+{
+    let (root, value, fingerprint) = blocking(move || {
+        let (root, value) = func()?;
+        let fingerprint = RepoWatcher::new(&root).fingerprint().ok();
+        Ok((root, value, fingerprint))
+    })
+    .await?;
+    if let Some(current) = fingerprint {
+        state.observe(&root, current);
+    }
+    Ok(value)
+}
+
+#[tauri::command]
+pub async fn check_external_changes(
+    path: String,
+    state: State<'_, WatcherState>,
+) -> Result<bool> {
+    let (root, current) = blocking(move || {
+        let r = repo(&path)?;
+        let root = r.root().to_path_buf();
+        // Fingerprint once on the blocking pool, outside the state lock.
+        let current = RepoWatcher::new(&root).fingerprint()?;
+        Ok((root, current))
+    })
+    .await?;
+    Ok(state.observe(&root, current))
+}
+
+#[tauri::command]
+pub async fn validate_path(path: String) -> RepoValidation {
+    // `validate_path` returns a value rather than a `Result`, so a failed join
+    // is reported as an invalid validation with a user-facing reason instead of
+    // changing the command's response shape.
+    let validation_path = path.clone();
+    match tauri::async_runtime::spawn_blocking(move || GitRepo::validate(&path)).await {
+        Ok(validation) => validation,
+        Err(err) => RepoValidation {
+            valid: false,
+            path: validation_path,
+            root: None,
+            reason: Some(join_error(err).friendly()),
+            is_empty: false,
+        },
     }
 }
 
 #[tauri::command]
-pub fn check_external_changes(path: String, state: State<'_, WatcherState>) -> Result<bool> {
-    let r = repo(&path)?;
-    let root = r.root();
-    // Fingerprint once, outside the state lock: `rev-parse` is blocking I/O.
-    let current = RepoWatcher::new(root).fingerprint()?;
-    Ok(state.observe(root, current))
+pub async fn open_repository(
+    path: String,
+    state: State<'_, WatcherState>,
+) -> Result<RepoSnapshot> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        let snap = r.snapshot()?;
+        Ok((r.root().to_path_buf(), snap))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn validate_path(path: String) -> RepoValidation {
-    GitRepo::validate(&path)
+pub async fn get_snapshot(
+    path: String,
+    state: State<'_, WatcherState>,
+) -> Result<RepoSnapshot> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        let snap = r.snapshot()?;
+        Ok((r.root().to_path_buf(), snap))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn open_repository(path: String, state: State<'_, WatcherState>) -> Result<RepoSnapshot> {
-    let r = repo(&path)?;
-    let snap = r.snapshot()?;
-    mark_clean(&state, r.root());
-    Ok(snap)
+pub async fn get_commit_diff(path: String, hash: String) -> Result<Vec<FileDiff>> {
+    blocking(move || repo(&path)?.commit_diff(&hash)).await
 }
 
 #[tauri::command]
-pub fn get_snapshot(path: String, state: State<'_, WatcherState>) -> Result<RepoSnapshot> {
-    let r = repo(&path)?;
-    let snap = r.snapshot()?;
-    mark_clean(&state, r.root());
-    Ok(snap)
+pub async fn get_working_diff(path: String, staged: bool) -> Result<Vec<FileDiff>> {
+    blocking(move || repo(&path)?.working_diff(staged)).await
 }
 
 #[tauri::command]
-pub fn get_commit_diff(path: String, hash: String) -> Result<Vec<FileDiff>> {
-    repo(&path)?.commit_diff(&hash)
-}
-
-#[tauri::command]
-pub fn get_working_diff(path: String, staged: bool) -> Result<Vec<FileDiff>> {
-    repo(&path)?.working_diff(staged)
-}
-
-#[tauri::command]
-pub fn checkout_branch(
+pub async fn checkout_branch(
     path: String,
     name: String,
     state: State<'_, WatcherState>,
 ) -> Result<RepoSnapshot> {
-    let r = repo(&path)?;
-    r.checkout_branch(&name)?;
-    let snap = r.snapshot()?;
-    mark_clean(&state, r.root());
-    Ok(snap)
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.checkout_branch(&name)?;
+        let snap = r.snapshot()?;
+        Ok((r.root().to_path_buf(), snap))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn create_branch(
+pub async fn create_branch(
     path: String,
     opts: BranchOptions,
     state: State<'_, WatcherState>,
 ) -> Result<RepoSnapshot> {
-    let r = repo(&path)?;
-    r.create_branch(&opts)?;
-    let snap = r.snapshot()?;
-    mark_clean(&state, r.root());
-    Ok(snap)
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.create_branch(&opts)?;
+        let snap = r.snapshot()?;
+        Ok((r.root().to_path_buf(), snap))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn delete_branch(
+pub async fn delete_branch(
     path: String,
     name: String,
     force: bool,
     delete_remote: bool,
     state: State<'_, WatcherState>,
 ) -> Result<RepoSnapshot> {
-    let r = repo(&path)?;
-    r.delete_branch(&name, force, delete_remote)?;
-    let snap = r.snapshot()?;
-    mark_clean(&state, r.root());
-    Ok(snap)
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.delete_branch(&name, force, delete_remote)?;
+        let snap = r.snapshot()?;
+        Ok((r.root().to_path_buf(), snap))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn stage_files(
+pub async fn stage_files(
     path: String,
     paths: Vec<String>,
     state: State<'_, WatcherState>,
 ) -> Result<RepoSnapshot> {
-    let r = repo(&path)?;
-    r.stage_files(&paths)?;
-    let snap = r.snapshot()?;
-    mark_clean(&state, r.root());
-    Ok(snap)
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.stage_files(&paths)?;
+        let snap = r.snapshot()?;
+        Ok((r.root().to_path_buf(), snap))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn unstage_files(
+pub async fn unstage_files(
     path: String,
     paths: Vec<String>,
     state: State<'_, WatcherState>,
 ) -> Result<RepoSnapshot> {
-    let r = repo(&path)?;
-    r.unstage_files(&paths)?;
-    let snap = r.snapshot()?;
-    mark_clean(&state, r.root());
-    Ok(snap)
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.unstage_files(&paths)?;
+        let snap = r.snapshot()?;
+        Ok((r.root().to_path_buf(), snap))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn stage_all(path: String, state: State<'_, WatcherState>) -> Result<RepoSnapshot> {
-    let r = repo(&path)?;
-    r.stage_all()?;
-    let snap = r.snapshot()?;
-    mark_clean(&state, r.root());
-    Ok(snap)
+pub async fn stage_all(path: String, state: State<'_, WatcherState>) -> Result<RepoSnapshot> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.stage_all()?;
+        let snap = r.snapshot()?;
+        Ok((r.root().to_path_buf(), snap))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn unstage_all(path: String, state: State<'_, WatcherState>) -> Result<RepoSnapshot> {
-    let r = repo(&path)?;
-    r.unstage_all()?;
-    let snap = r.snapshot()?;
-    mark_clean(&state, r.root());
-    Ok(snap)
+pub async fn unstage_all(path: String, state: State<'_, WatcherState>) -> Result<RepoSnapshot> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.unstage_all()?;
+        let snap = r.snapshot()?;
+        Ok((r.root().to_path_buf(), snap))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn commit(
+pub async fn commit(
     path: String,
     opts: CommitOptions,
     state: State<'_, WatcherState>,
 ) -> Result<RepoSnapshot> {
-    let r = repo(&path)?;
-    r.commit(&opts)?;
-    let snap = r.snapshot()?;
-    mark_clean(&state, r.root());
-    Ok(snap)
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.commit(&opts)?;
+        let snap = r.snapshot()?;
+        Ok((r.root().to_path_buf(), snap))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn head_label(path: String) -> Result<String> {
-    repo(&path)?.head_label()
+pub async fn head_label(path: String) -> Result<String> {
+    blocking(move || repo(&path)?.head_label()).await
 }
 
 // Ensure GitError is part of the public command surface's error type.
