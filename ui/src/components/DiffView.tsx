@@ -4,6 +4,12 @@ import type { DiffLine, DiffHunk, FileDiff } from '../types';
 export interface DiffViewProps {
   files: FileDiff[];
   loading: boolean;
+  /** Stable DOM id per file section, used by the full-diff modal to scroll. */
+  fileId?: (file: FileDiff, index: number) => string;
+  /** Files whose patch body is collapsed (full-diff modal). */
+  collapsedPaths?: ReadonlySet<string>;
+  /** Shows a collapse toggle and sticky header when provided. */
+  onToggleCollapse?: (path: string) => void;
 }
 
 type ChangeKind = 'add' | 'del' | 'ctx';
@@ -217,7 +223,7 @@ function HunkView({ hunk }: { hunk: DiffHunk }): React.ReactElement {
  * We show an honest notice pointing users to `git diff` instead.
  */
 export const DiffView = (props: DiffViewProps): React.ReactElement => {
-  const { files, loading } = props;
+  const { files, loading, fileId, collapsedPaths, onToggleCollapse } = props;
 
   if (loading) return <LoadingSkeleton />;
 
@@ -254,10 +260,14 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
         return (
           <section
             key={key}
+            id={fileId?.(file, fileIndex)}
             className="diff-file"
             style={{ borderBottom: '1px solid var(--border, #30363d)', padding: '10px 12px' }}
           >
-            <header style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <header
+              className={onToggleCollapse ? 'diff-file-header--sticky' : undefined}
+              style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}
+            >
               <span
                 className="diff-status-badge"
                 title={String(file.status ?? '')}
@@ -289,6 +299,16 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
                 <span style={{ color: 'var(--text-faint, #6e7681)' }}> </span>
                 <span style={{ color: '#ff7b72' }}>−{deletions}</span>
               </span>
+              {onToggleCollapse && (
+                <button
+                  type="button"
+                  className="diff-collapse-toggle"
+                  title={collapsedPaths?.has(file.path) ? 'Expand file' : 'Collapse file'}
+                  onClick={() => onToggleCollapse(file.path)}
+                >
+                  {collapsedPaths?.has(file.path) ? '▸' : '▾'}
+                </button>
+              )}
             </header>
 
             {notices.length > 0 && (
@@ -312,9 +332,10 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
               </div>
             )}
 
-            {(file.hunks ?? []).map((hunk, hunkIndex) => (
-              <HunkView key={hunkIndex} hunk={hunk} />
-            ))}
+            {!collapsedPaths?.has(file.path) &&
+              (file.hunks ?? []).map((hunk, hunkIndex) => (
+                <HunkView key={hunkIndex} hunk={hunk} />
+              ))}
           </section>
         );
       })}
