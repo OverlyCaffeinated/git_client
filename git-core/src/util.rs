@@ -1,5 +1,6 @@
 //! Shared helpers for invoking the installed `git` binary.
 
+use std::env;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -10,24 +11,41 @@ use crate::error::{GitError, Result};
 /// every invocation needs.
 ///
 /// `GitError::from_command` matches English phrases in git's stderr, so the
-/// child is pinned to the C locale regardless of the user's settings. On
-/// Windows, release GUI builds (`windows_subsystem = "windows"`) would otherwise
-/// flash a console window on every command, including background polls.
+/// child's message locale is pinned to C regardless of the user's settings
+/// while their character classification locale is preserved. On Windows,
+/// release GUI builds (`windows_subsystem = "windows"`) would otherwise flash
+/// a console window on every command, including background polls.
 fn git_command<I, S>(repo: &Path, args: I) -> Command
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
     let mut command = Command::new("git");
+
+    // `LC_ALL` overrides every locale category, so pinning it to `C` would
+    // force an ASCII `LC_CTYPE` (breaking UTF-8 filenames, messages and hook
+    // tools). Remove it instead and let the lower-priority `LC_MESSAGES` /
+    // `LANGUAGE` values below produce English errors. When `LC_CTYPE` was not
+    // configured by the caller, reuse the old `LC_ALL` value so the character
+    // classification the user chose is not lost along with `LC_ALL`.
+    let lctype_from_lc_all = if env::var_os("LC_CTYPE").is_none() {
+        env::var_os("LC_ALL")
+    } else {
+        None
+    };
+
     command
         .arg("-C")
         .arg(repo)
         .args(args)
         .env("LC_MESSAGES", "C")
         .env("LANGUAGE", "C")
-        // `LC_ALL` overrides `LC_MESSAGES` where present, so neutralise it too.
-        .env("LC_ALL", "C")
+        .env_remove("LC_ALL")
         .stdin(Stdio::null());
+
+    if let Some(lctype) = lctype_from_lc_all {
+        command.env("LC_CTYPE", lctype);
+    }
 
     #[cfg(windows)]
     {
@@ -118,13 +136,16 @@ pub fn short_hash(hash: &str) -> String {
 mod tests {
     use super::*;
 
-    /// Every git child must pin the C locale so `GitError::from_command`'s
-    /// English phrase matching works under non-English system locales.
+    /// Every git child must produce English messages so
+    /// `GitError::from_command`'s phrase matching works under non-English
+    /// system locales, but must do so without pinning `LC_ALL=C` (which would
+    /// silently force an ASCII `LC_CTYPE` and break UTF-8 handling).
     #[test]
     fn git_command_forces_c_locale() {
         let command = git_command(Path::new("/tmp"), ["status", "--short"]);
         let envs: Vec<_> = command.get_envs().collect();
-        for key in ["LC_MESSAGES", "LANGUAGE", "LC_ALL"] {
+
+        for key in ["LC_MESSAGES", "LANGUAGE"] {
             assert!(
                 envs.iter()
                     .any(|(k, v)| *k == OsStr::new(key) && *v == Some(OsStr::new("C"))),
@@ -132,6 +153,43 @@ mod tests {
                 key,
                 envs
             );
+        }
+
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == OsStr::new("LC_ALL") && v.is_none()),
+            "git command must remove LC_ALL so it cannot override LC_MESSAGES \
+             or clobber LC_CTYPE, got {:?}",
+            envs
+        );
+    }
+
+    /// Once `LC_ALL` is removed, the caller's character classification must be
+    /// preserved: an existing `LC_CTYPE` stays inherited, and only when it is
+    /// unset is the previous `LC_ALL` value copied into `LC_CTYPE`.
+    #[test]
+    fn git_command_preserves_lctype_when_lc_all_is_removed() {
+        let command = git_command(Path::new("/tmp"), ["status", "--short"]);
+        let envs: Vec<_> = command.get_envs().collect();
+
+        let expected = if env::var_os("LC_CTYPE").is_none() {
+            env::var_os("LC_ALL")
+        } else {
+            None
+        };
+
+        match expected {
+            Some(value) => assert!(
+                envs.iter()
+                    .any(|(k, v)| *k == OsStr::new("LC_CTYPE") && *v == Some(value.as_os_str())),
+                "git command must copy LC_ALL into an unset LC_CTYPE, got {:?}",
+                envs
+            ),
+            None => assert!(
+                envs.iter().all(|(k, _)| *k != OsStr::new("LC_CTYPE")),
+                "git command must leave LC_CTYPE inherited when no fallback is needed, got {:?}",
+                envs
+            ),
         }
     }
 
