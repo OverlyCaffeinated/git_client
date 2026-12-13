@@ -8,7 +8,7 @@ export interface InspectorProps {
   hash: string | null;
   onSelect(hash: string): void;
   /** Opens the spacious full-diff modal for this commit (GIT-47). */
-  onExpandDiff?: (hash: string, selectedPath: string | null) => void;
+  onExpandDiff?: (hash: string, selectedPath: string | null, files: FileDiff[]) => void;
 }
 
 const BADGE_COLORS: Record<string, { background: string; text: string }> = {
@@ -304,7 +304,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
             <button
               type="button"
               disabled={files.length === 0}
-              onClick={() => onExpandDiff(hash, selectedFile)}
+              onClick={() => onExpandDiff(hash, selectedFile, files)}
               title="Open the full-size changed files diff view"
               style={{
                 background: 'var(--button-bg, #21262d)',

@@ -41,24 +41,31 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
   const modalRef = React.useRef<HTMLDivElement | null>(null);
   const closeRef = React.useRef<HTMLButtonElement | null>(null);
   const previousFocus = React.useRef<HTMLElement | null>(null);
+  const initialAppliedRef = React.useRef(false);
 
   const safeFiles = React.useMemo(() => (Array.isArray(files) ? files : []), [files]);
 
   React.useEffect(() => {
     if (!open) return;
     previousFocus.current = document.activeElement as HTMLElement | null;
+    initialAppliedRef.current = false;
     setFilter('');
     setCollapsed(new Set());
-    setSelectedPath(
-      initialPath && safeFiles.some((file) => file.path === initialPath) ? initialPath : null,
-    );
     closeRef.current?.focus();
     return () => {
       previousFocus.current?.focus?.();
     };
-    // Initialise once per opening, not on every diff refresh.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+
+  // Apply the requested file once, when the diff is actually available. This
+  // also covers working-tree diffs that finish loading after the modal opens.
+  React.useEffect(() => {
+    if (!open || initialAppliedRef.current || loading) return;
+    initialAppliedRef.current = true;
+    setSelectedPath(
+      initialPath && safeFiles.some((file) => file.path === initialPath) ? initialPath : null,
+    );
+  }, [open, loading, initialPath, safeFiles]);
 
   const matchingFiles = React.useMemo(() => {
     const needle = filter.trim().toLowerCase();
@@ -112,10 +119,16 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
     const first = focusable[0];
     const last = focusable[focusable.length - 1];
     const active = document.activeElement;
-    if (event.shiftKey && (active === first || active === modalRef.current)) {
+    if (
+      event.shiftKey &&
+      (active === first || active === modalRef.current || !modalRef.current.contains(active))
+    ) {
       event.preventDefault();
       last.focus();
-    } else if (!event.shiftKey && active === last) {
+    } else if (
+      !event.shiftKey &&
+      (active === last || active === modalRef.current || !modalRef.current.contains(active))
+    ) {
       event.preventDefault();
       first.focus();
     }
@@ -139,6 +152,7 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
         className="full-diff-modal"
         role="dialog"
         aria-modal="true"
+        tabIndex={-1}
         aria-label="Changed files full diff"
         onMouseDown={(event) => event.stopPropagation()}
         onKeyDown={trapFocus}
@@ -149,7 +163,9 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
             {subtitle && <div className="full-diff-subtitle">{subtitle}</div>}
           </div>
           <div className="full-diff-stats" aria-label="Diff summary">
-            <span title="Changed files">{safeFiles.length} files</span>
+            <span title="Changed files">
+              {safeFiles.length} {safeFiles.length === 1 ? 'file' : 'files'}
+            </span>
             <span className="diff-additions">+{stats.additions}</span>
             <span className="diff-deletions">−{stats.deletions}</span>
           </div>
@@ -173,7 +189,7 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
             />
             <button
               type="button"
-              className={`full-diff-file-row${selectedPath === null ? ' is-active' : ''}`}
+              className={`full-diff-file-row full-diff-all-row${selectedPath === null ? ' is-active' : ''}`}
               onClick={() => setSelectedPath(null)}
             >
               <span className="full-diff-badge full-diff-badge--all">Σ</span>

@@ -1044,6 +1044,7 @@ body.is-resizing * {
   width: calc(100% - 20px);
   font-size: 12px;
 }
+.full-diff-all-row { margin: 0 6px 6px; width: calc(100% - 12px); }
 .full-diff-file-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 0 6px 10px; }
 .full-diff-file-row {
   display: flex;

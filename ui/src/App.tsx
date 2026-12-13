@@ -623,35 +623,24 @@ export default function App() {
     setShowAllWorkingFiles(false);
   }, []);
 
+  // Inspector has already loaded this commit's diff — reuse it instead of a
+  // second IPC round trip, so the modal opens focused with no loading flash.
   const openCommitDiff = useCallback(
-    async (hash: string, selectedPath: string | null) => {
-      if (!repoPath) return;
-      const requestId = ++fullDiffRequestRef.current;
+    (hash: string, selectedPath: string | null, files: FileDiff[]) => {
+      fullDiffRequestRef.current += 1;
       setFullDiff({ kind: 'commit', hash });
+      setFullDiffFiles(files ?? []);
       setFullDiffInitialPath(selectedPath);
-      setFullDiffFiles([]);
-      setFullDiffLoading(true);
-      try {
-        const result = await api.getCommitDiff(repoPath, hash);
-        if (requestId !== fullDiffRequestRef.current) return;
-        setFullDiffFiles(result ?? []);
-      } catch (error) {
-        if (requestId !== fullDiffRequestRef.current) return;
-        setFullDiffFiles([]);
-        pushToast('error', errorMessage(error), errorDetails(error));
-      } finally {
-        if (requestId === fullDiffRequestRef.current) setFullDiffLoading(false);
-      }
+      setFullDiffLoading(false);
     },
-    [repoPath, pushToast],
+    [],
   );
 
   const openWorkingDiff = useCallback(() => {
     setFullDiff({ kind: 'working' });
-    setFullDiffFiles(workingDiff);
+    setFullDiffFiles([]);
     setFullDiffInitialPath(effectiveSelection?.path ?? null);
-    setFullDiffLoading(diffLoading);
-  }, [workingDiff, effectiveSelection?.path, diffLoading]);
+  }, [effectiveSelection?.path]);
 
   const closeFullDiff = useCallback(() => {
     fullDiffRequestRef.current += 1;
@@ -896,8 +885,8 @@ export default function App() {
           open
           title={fullDiffTitle}
           subtitle={fullDiffSubtitle}
-          files={fullDiffFiles}
-          loading={fullDiffLoading}
+          files={fullDiff.kind === 'working' ? workingDiff : fullDiffFiles}
+          loading={fullDiff.kind === 'working' ? diffLoading : fullDiffLoading}
           initialPath={fullDiffInitialPath}
           onClose={closeFullDiff}
         />
