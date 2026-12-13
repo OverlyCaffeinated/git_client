@@ -90,8 +90,8 @@ automatically when they are set.
 
 - **`tag does not match version files`** — run `./scripts/bump-version.sh`
   with the tag version and commit before tagging.
-- **`npm run build --prefix ui` fails in CI** — the workflow runs
-  `cargo tauri` from the repository root so this relative path resolves; check
-  that `ui/package-lock.json` is committed.
+- **UI build hook fails in CI** — Tauri runs `beforeBuildCommand` from the
+  frontend directory (`ui/`), which is why the configured command is plain
+  `npm run build`; check that `ui/package-lock.json` is committed.
 - **macOS Intel build fails** — it cross-compiles on `macos-latest`; confirm
   the `x86_64-apple-darwin` target was installed by the toolchain step.
