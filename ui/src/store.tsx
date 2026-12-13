@@ -37,6 +37,8 @@ export interface AppState {
   selectedHash: string | null;
   detailTab: DetailTab;
   refresh(): Promise<void>;
+  /** Refresh a specific tab — mutations must reload the tab they started in. */
+  refreshTab(id: string): Promise<void>;
   openRepo(path: string): Promise<void>;
   newTab(): string;
   closeTab(id: string): void;
@@ -218,66 +220,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (tab?.repoPath) await load(tab.id, tab.repoPath);
   }, [load]);
 
+  // A mutation must refresh the tab it started in, not whichever tab happens
+  // to be active when the async git command finally resolves.
+  const refreshTab = useCallback(
+    async (id: string) => {
+      const tab = tabsRef.current.find((item) => item.id === id);
+      if (tab?.repoPath) await load(id, tab.repoPath);
+    },
+    [load],
+  );
+
   const selectTab = useCallback(
     (id: string) => {
-      if (!tabExists(id)) return;
+      if (id === activeTabIdRef.current || !tabExists(id)) return;
       setActiveTabId(id);
       const tab = tabsRef.current.find((item) => item.id === id);
       if (tab?.repoPath && !tab.loading) void load(id, tab.repoPath);
     },
     [load, tabExists],
   );
-
-  const openRepo = useCallback(
-    async (path: string) => {
-      const target = path.trim();
-      if (!target) {
-        pushToast('error', 'Enter a path to a Git repository.');
-        return;
-      }
-      // Nice-to-have: activating an existing tab avoids duplicate watchers.
-      const existing = tabsRef.current.find(
-        (tab) => tab.repoPath === target || tab.snapshot?.path === target,
-      );
-      if (existing && existing.id !== activeTabIdRef.current) {
-        selectTab(existing.id);
-        return;
-      }
-
-      const tabId = activeTabIdRef.current;
-      const requestId = (requestIdRef.current[tabId] ?? 0) + 1;
-      requestIdRef.current[tabId] = requestId;
-      beginRequest(tabId);
-      try {
-        const result = await api.openRepository(target);
-        if (requestId !== requestIdRef.current[tabId] || !tabExists(tabId)) return;
-        const snap = snapshotFrom(result);
-        if (snap) {
-          updateTab(tabId, {
-            snapshot: snap,
-            repoPath: snap.path || target,
-            selectedHash: defaultHash(snap, null),
-            detailTab: 'inspector',
-          });
-        } else {
-          updateTab(tabId, { repoPath: target });
-        }
-      } catch (error) {
-        if (requestId !== requestIdRef.current[tabId]) return;
-        reportError(error);
-      } finally {
-        if (tabExists(tabId)) endRequest(tabId);
-      }
-    },
-    [beginRequest, endRequest, pushToast, reportError, selectTab, tabExists, updateTab],
-  );
-
-  const newTab = useCallback(() => {
-    const tab = makeTab();
-    setTabs((prev) => [...prev, tab]);
-    setActiveTabId(tab.id);
-    return tab.id;
-  }, []);
 
   const closeTab = useCallback(
     (id: string) => {
@@ -306,6 +267,75 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  const newTab = useCallback(() => {
+    const tab = makeTab();
+    setTabs((prev) => [...prev, tab]);
+    setActiveTabId(tab.id);
+    return tab.id;
+  }, []);
+
+  const openRepo = useCallback(
+    async (path: string) => {
+      const target = path.trim();
+      if (!target) {
+        pushToast('error', 'Enter a path to a Git repository.');
+        return;
+      }
+      const tabId = activeTabIdRef.current;
+      const wasEmpty = !tabsRef.current.find((tab) => tab.id === tabId)?.repoPath;
+      const requestId = (requestIdRef.current[tabId] ?? 0) + 1;
+      requestIdRef.current[tabId] = requestId;
+      beginRequest(tabId);
+      try {
+        const result = await api.openRepository(target);
+        if (requestId !== requestIdRef.current[tabId] || !tabExists(tabId)) return;
+        const snap = snapshotFrom(result);
+        // Compare only AFTER the backend resolves the canonical root: a
+        // subdirectory, symlink or trailing slash must not create a duplicate
+        // tab (two tabs would fight over the same Tauri watcher).
+        const canonical = snap?.path || target;
+        const duplicate = tabsRef.current.find(
+          (tab) =>
+            tab.id !== tabId &&
+            (tab.repoPath === canonical || tab.snapshot?.path === canonical),
+        );
+        if (duplicate) {
+          // A freshly created "+" tab must not be left dangling behind.
+          if (wasEmpty) closeTab(tabId);
+          selectTab(duplicate.id);
+          return;
+        }
+        if (snap) {
+          updateTab(tabId, {
+            snapshot: snap,
+            repoPath: canonical,
+            selectedHash: defaultHash(snap, null),
+            detailTab: 'inspector',
+          });
+        } else {
+          updateTab(tabId, { repoPath: target });
+          void load(tabId, target);
+        }
+      } catch (error) {
+        if (requestId !== requestIdRef.current[tabId]) return;
+        reportError(error);
+      } finally {
+        if (tabExists(tabId)) endRequest(tabId);
+      }
+    },
+    [
+      beginRequest,
+      closeTab,
+      endRequest,
+      load,
+      pushToast,
+      reportError,
+      selectTab,
+      tabExists,
+      updateTab,
+    ],
+  );
+
   // Poll every tab with a repository so inactive tabs stay reasonably fresh.
   // Each tab has its own in-flight and request-order guards.
   useEffect(() => {
@@ -331,7 +361,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
             // A transient watcher error must never break the UI.
           })
           .finally(() => {
-            pollInFlightRef.current[tab.id] = false;
+            // A tab closed mid-poll must not reappear in the bookkeeping map.
+            if (tabExists(tab.id)) pollInFlightRef.current[tab.id] = false;
+            else delete pollInFlightRef.current[tab.id];
           });
       }
     }, 2500);
@@ -350,6 +382,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       selectedHash: activeTab.selectedHash,
       detailTab: activeTab.detailTab,
       refresh,
+      refreshTab,
       openRepo,
       newTab,
       closeTab,
@@ -365,6 +398,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       activeTab,
       toasts,
       refresh,
+      refreshTab,
       openRepo,
       newTab,
       closeTab,

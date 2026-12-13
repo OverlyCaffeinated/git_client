@@ -27,35 +27,30 @@ export function TabBar({ tabs, activeTabId, onSelect, onClose, onNew }: TabBarPr
           const active = tab.id === activeTabId;
           const tooltip = tab.snapshot?.path ?? tab.repoPath ?? title;
           return (
-            <div
-              key={tab.id}
-              role="tab"
-              tabIndex={0}
-              aria-selected={active}
-              className={`repo-tab${active ? ' repo-tab--active' : ''}`}
-              title={tooltip}
-              onClick={() => onSelect(tab.id)}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter' || event.key === ' ') {
-                  event.preventDefault();
-                  onSelect(tab.id);
-                }
-              }}
-            >
-              <span className="repo-tab-index" aria-hidden="true">
-                {index + 1}
-              </span>
-              <span className="repo-tab-title">{title}</span>
-              {tab.loading && <span className="repo-tab-busy" aria-label="Loading" />}
+            // Keep the close button a SIBLING of the tab: nesting a focusable
+            // button inside role="tab" breaks tablist semantics and lets the
+            // close button's keydown bubble into tab selection.
+            <div className="repo-tab-wrap" key={tab.id}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={active}
+                className={`repo-tab${active ? ' repo-tab--active' : ''}`}
+                title={tooltip}
+                onClick={() => onSelect(tab.id)}
+              >
+                <span className="repo-tab-index" aria-hidden="true">
+                  {index + 1}
+                </span>
+                <span className="repo-tab-title">{title}</span>
+                {tab.loading && <span className="repo-tab-busy" aria-label="Loading" />}
+              </button>
               <button
                 type="button"
                 className="repo-tab-close"
                 title={`Close ${title}`}
                 aria-label={`Close ${title}`}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onClose(tab.id);
-                }}
+                onClick={() => onClose(tab.id)}
               >
                 ×
               </button>
