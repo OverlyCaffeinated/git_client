@@ -776,6 +776,11 @@ body.is-resizing * {
 .modal-title, .shortcuts-title { margin: 0 0 14px; font-size: 17px; font-weight: 650; }
 .modal-field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
 .modal-field label { color: var(--text-muted); font-size: 11px; font-weight: 600; }
+.modal-field input { width: 100%; font-family: var(--mono); }
+.modal-message { margin: 0; color: var(--text-muted); font-size: 12px; line-height: 1.5; }
+.modal-message p { margin: 0 0 8px; }
+.modal-message p:last-child { margin-bottom: 0; }
+.modal-message strong { color: var(--text); font-family: var(--mono); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
 .shortcuts-list { display: grid; grid-template-columns: auto 1fr; gap: 8px 18px; font-size: 12px; }
 .shortcut-key {

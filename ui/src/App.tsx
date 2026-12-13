@@ -21,6 +21,8 @@ import { CommitComposer } from './components/CommitComposer';
 import { EmptyState } from './components/EmptyState';
 import { ErrorToasts } from './components/ErrorToasts';
 import { ShortcutsOverlay } from './components/ShortcutsOverlay';
+import { BranchNameDialog } from './components/BranchNameDialog';
+import { ConfirmDialog } from './components/ConfirmDialog';
 import { useShortcuts } from './hooks/useShortcuts';
 
 interface ErrorLike {
@@ -49,6 +51,18 @@ function errorMessage(error: unknown): string {
 
 function errorDetails(error: unknown): string | undefined {
   return errorText(asError(error).details);
+}
+
+/* ---------- Branch dialogs (GIT-37) ---------- */
+type DeleteStep = 'confirm' | 'force' | 'remote';
+
+interface DeleteDialogState {
+  /** Always the local branch name, never a remote-qualified name. */
+  target: string;
+  unmerged: number;
+  hasRemote: boolean;
+  force: boolean;
+  step: DeleteStep;
 }
 
 /* ---------- Resizable panes (GIT-28) ---------- */
@@ -208,6 +222,9 @@ export default function App() {
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const [rightTab, setRightTab] = useState<'inspector' | 'changes'>('inspector');
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [branchDialogOpen, setBranchDialogOpen] = useState(false);
+  const [branchStartPoint, setBranchStartPoint] = useState<string | null | undefined>(undefined);
+  const [deleteDialog, setDeleteDialog] = useState<DeleteDialogState | null>(null);
   const [workingDiff, setWorkingDiff] = useState<FileDiff[]>([]);
   const [diffLoading, setDiffLoading] = useState(false);
   const [selectedWorkingFile, setSelectedWorkingFile] = useState<{
@@ -415,8 +432,19 @@ export default function App() {
   const handleNewBranch = useCallback(
     (startPoint?: string | null) => {
       if (!repoPath) return;
-      const answer = window.prompt('New branch name');
-      const name = answer?.trim();
+      // Capture the ref supplied by a Sidebar row/menu action (or undefined for
+      // Cmd/Ctrl+B) so the in-app name dialog can create from that start point.
+      setBranchStartPoint(startPoint);
+      setBranchDialogOpen(true);
+    },
+    [repoPath],
+  );
+
+  const handleCreateBranch = useCallback(
+    (value: string) => {
+      setBranchDialogOpen(false);
+      if (!repoPath) return;
+      const name = value.trim();
       if (!name) return;
       // Sidebar row/menu actions provide the clicked ref; Cmd/Ctrl+B calls
       // this with no arguments and falls back to the selected timeline commit.
@@ -424,13 +452,13 @@ export default function App() {
         (path) =>
           api.createBranch(path, {
             name,
-            startPoint: startPoint ?? selectedHash ?? null,
+            startPoint: branchStartPoint ?? selectedHash ?? null,
             checkout: true,
           }),
         `Created branch ${name}.`,
       );
     },
-    [repoPath, runMutation, selectedHash],
+    [repoPath, runMutation, selectedHash, branchStartPoint],
   );
 
   const handleDelete = useCallback(
@@ -440,29 +468,61 @@ export default function App() {
       const remote = snapshot?.remoteBranches.find(
         (branch) => branch.fullName === name || branch.name === name,
       );
-      const target = remote?.fullName ?? local?.name ?? name;
-      const unmerged = local?.unmergedCount ?? 0;
+      // The backend deletes refs/heads/<name>: a remote-qualified name such as
+      // "origin/feature" would target a non-existent local branch.
+      const target = local?.name ?? name;
+      setDeleteDialog({
+        target,
+        unmerged: local?.unmergedCount ?? 0,
+        hasRemote: !!remote,
+        force: false,
+        step: 'confirm',
+      });
+    },
+    [repoPath, snapshot],
+  );
 
-      const confirmed = window.confirm(
-        `Delete ${target}?\n\n` +
-          (unmerged > 0
-            ? `This branch has ${unmerged} unmerged commit(s) that would be discarded.\n\n`
-            : '') +
-          'This cannot be undone.',
-      );
-      if (!confirmed) return;
-
-      const force =
-        unmerged > 0 &&
-        window.confirm('This branch is not fully merged. Permanently discard its commits?');
-      const deleteRemote = !!remote && window.confirm('Also delete this branch from the remote?');
+  const finishDelete = useCallback(
+    (force: boolean, deleteRemote: boolean) => {
+      const dialog = deleteDialog;
+      setDeleteDialog(null);
+      if (!dialog || !repoPath) return;
       void runMutation(
-        (path) => api.deleteBranch(path, target, force, deleteRemote),
-        `Deleted ${target}.`,
+        (path) => api.deleteBranch(path, dialog.target, force, deleteRemote),
+        `Deleted ${dialog.target}.`,
       );
     },
-    [repoPath, snapshot, runMutation],
+    [deleteDialog, repoPath, runMutation],
   );
+
+  const handleDeleteConfirm = useCallback(() => {
+    const dialog = deleteDialog;
+    if (!dialog) return;
+    const force = dialog.force || dialog.step === 'force';
+
+    if (dialog.step === 'confirm' && dialog.unmerged > 0) {
+      setDeleteDialog({ ...dialog, step: 'force' });
+      return;
+    }
+    if (dialog.step !== 'remote' && dialog.hasRemote) {
+      setDeleteDialog({ ...dialog, step: 'remote', force });
+      return;
+    }
+    finishDelete(force, dialog.step === 'remote');
+  }, [deleteDialog, finishDelete]);
+
+  // Declining any step (including the force-delete prompt) aborts the whole
+  // deletion: no remote prompt and no backend call is made.
+  const handleDeleteCancel = useCallback(() => setDeleteDialog(null), []);
+
+  // On the remote prompt, "Delete local only" is the explicit path to finish
+  // the deletion without touching the remote. Plain Cancel still aborts all.
+  const handleDeleteLocalOnly = useCallback(() => {
+    const dialog = deleteDialog;
+    if (!dialog) return;
+    const force = dialog.force || dialog.step === 'force';
+    finishDelete(force, false);
+  }, [deleteDialog, finishDelete]);
 
   const handleSelectFile = useCallback((path: string, staged: boolean) => {
     setSelectedWorkingFile({ path, staged });
@@ -482,16 +542,35 @@ export default function App() {
 
   const closeShortcuts = useCallback(() => setShortcutsOpen(false), []);
 
-  useShortcuts({
-    onOpen: handleOpen,
-    onRefresh: handleRefresh,
-    onNewBranch: handleNewBranch,
-    onCommit: () => setRightTab('changes'),
-    onJumpHead: handleJumpHead,
-    onToggleShortcuts: () => setShortcutsOpen((open) => !open),
-    onEscape: closeShortcuts,
-    onNavigate: moveSelection,
-  });
+  // Escape is handled globally (not just on .modal-card) so it closes the
+  // active dialog/overlay even when focus is on static text or document.body.
+  const handleEscape = useCallback(() => {
+    if (deleteDialog) {
+      setDeleteDialog(null);
+    } else if (branchDialogOpen) {
+      setBranchDialogOpen(false);
+    } else {
+      setShortcutsOpen(false);
+    }
+  }, [deleteDialog, branchDialogOpen]);
+
+  // Background shortcuts must not fire behind an open branch/delete dialog.
+  // Esc stays active via handleEscape so the dialog can always be dismissed.
+  const modalsOpen = branchDialogOpen || deleteDialog !== null;
+
+  useShortcuts(
+    {
+      onOpen: handleOpen,
+      onRefresh: handleRefresh,
+      onNewBranch: handleNewBranch,
+      onCommit: () => setRightTab('changes'),
+      onJumpHead: handleJumpHead,
+      onToggleShortcuts: () => setShortcutsOpen((open) => !open),
+      onEscape: handleEscape,
+      onNavigate: moveSelection,
+    },
+    !modalsOpen,
+  );
 
   return (
     <div className="app-shell">
@@ -608,6 +687,67 @@ export default function App() {
 
       <ErrorToasts toasts={toasts} onDismiss={dismissToast} />
       {shortcutsOpen && <ShortcutsOverlay open onClose={closeShortcuts} />}
+
+      {branchDialogOpen && (
+        <BranchNameDialog
+          open
+          onConfirm={handleCreateBranch}
+          onCancel={() => setBranchDialogOpen(false)}
+        />
+      )}
+
+      {deleteDialog && (
+        <ConfirmDialog
+          // Remount on every step so Cancel is refocused (autoFocus runs again);
+          // the destructive button must never retain focus across steps.
+          key={deleteDialog.step}
+          open
+          danger
+          title={
+            deleteDialog.step === 'force'
+              ? 'Discard unmerged commits?'
+              : deleteDialog.step === 'remote'
+                ? 'Delete remote branch?'
+                : 'Delete branch?'
+          }
+          confirmLabel={
+            deleteDialog.step === 'force'
+              ? 'Force delete'
+              : deleteDialog.step === 'remote'
+                ? 'Delete remote branch'
+                : 'Delete'
+          }
+          onConfirm={handleDeleteConfirm}
+          onCancel={handleDeleteCancel}
+          extraAction={
+            deleteDialog.step === 'remote'
+              ? { label: 'Delete local only', onClick: handleDeleteLocalOnly }
+              : undefined
+          }
+        >
+          {deleteDialog.step === 'confirm' && (
+            <>
+              <p>Delete local branch <strong>{deleteDialog.target}</strong>?</p>
+              {deleteDialog.unmerged > 0 && (
+                <p>
+                  This branch has {deleteDialog.unmerged} unmerged commit(s) that would be
+                  discarded.
+                </p>
+              )}
+              <p>This cannot be undone.</p>
+            </>
+          )}
+          {deleteDialog.step === 'force' && (
+            <>
+              <p>Branch <strong>{deleteDialog.target}</strong> is not fully merged.</p>
+              <p>Permanently discard its {deleteDialog.unmerged} unmerged commit(s)?</p>
+            </>
+          )}
+          {deleteDialog.step === 'remote' && (
+            <p>Also delete <strong>{deleteDialog.target}</strong> from the remote?</p>
+          )}
+        </ConfirmDialog>
+      )}
     </div>
   );
 }
