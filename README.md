@@ -99,6 +99,10 @@ the UI calls native Tauri commands, so it must run inside the desktop window.
 or the `taurify` initializer). The UI build output must be the `frontendDist`
 configured in `src-tauri/tauri.conf.json`.
 
+The root `package.json` is intentionally dependency-free: it only delegates
+`npm run dev/build/test` to `ui/`, so Tauri's hook commands work whether
+`cargo tauri` is launched from the repository root or from `src-tauri/`.
+
 ## Releases
 
 Pushing a version tag (`vX.Y.Z`) runs the `Release` GitHub Actions workflow,
