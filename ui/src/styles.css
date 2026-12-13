@@ -27,6 +27,14 @@
   --muted: var(--text-muted);
   --button-bg: var(--bg-row);
   --button-active-bg: var(--accent-strong);
+  /* Toast surfaces must be dark: otherwise --muted/--accent text renders as
+     light-grey-on-white against the #ffffff fallback in ErrorToasts. */
+  --toast-bg: var(--bg-elevated);
+  --toast-fg: var(--text);
+  /* Inputs, warning copy, and disabled buttons used by CommitComposer. */
+  --input-bg: var(--bg-input);
+  --warn-text: var(--amber);
+  --button-disabled: #334155;
 
   --accent: #58a6ff;
   --accent-strong: #2f7fd4;
