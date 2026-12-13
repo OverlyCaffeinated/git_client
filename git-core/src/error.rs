@@ -177,7 +177,6 @@ impl GitError {
             )
         } else if lower.contains("no remote")
             || lower.contains("no such remote")
-            || lower.contains("does not appear to be a git repository")
         {
             (
                 GitErrorKind::Network,
@@ -207,7 +206,9 @@ impl GitError {
             || lower.contains("ssl")
             || lower.contains("unreachable")
             || lower.contains("could not read username")
-            || lower.contains("terminal prompt disabled")
+            || lower.contains("could not read password")
+            || lower.contains("terminal prompts disabled")
+            || lower.contains("does not appear to be a git repository")
             || lower.contains("timed out")
             || lower.contains("connection refused")
         {
@@ -362,6 +363,10 @@ mod tests {
             (
                 "fatal: could not read Username for 'https://example.invalid': terminal prompts disabled",
                 "credentials",
+            ),
+            (
+                "fatal: could not read Password for 'https://user@example.invalid': terminal prompts disabled",
+                "password prompt",
             ),
         ];
         for (stderr, label) in cases {
