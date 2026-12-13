@@ -1,4 +1,10 @@
-import type { CSSProperties, MouseEvent as ReactMouseEvent } from 'react';
+import {
+  useEffect,
+  useRef,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+} from 'react';
 
 export interface ShortcutsOverlayProps {
   open: boolean;
@@ -45,7 +51,7 @@ function groupsFor(mod: string): ShortcutGroup[] {
     },
     {
       title: 'Commit',
-      items: [{ keys: [mod, 'Enter'], label: 'Commit staged changes' }],
+      items: [{ keys: [mod, 'Enter'], label: 'Open Changes and focus summary' }],
     },
     {
       title: 'General',
@@ -173,6 +179,23 @@ const styles: Record<string, CSSProperties> = {
 };
 
 export function ShortcutsOverlay({ open, onClose }: ShortcutsOverlayProps) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const closeRef = useRef<HTMLButtonElement | null>(null);
+  const restoreFocusRef = useRef<HTMLElement | null>(null);
+
+  // Move focus into the dialog when it opens and give it back on close so the
+  // previously focused control keeps its place in the keyboard flow.
+  useEffect(() => {
+    if (!open) return;
+    restoreFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeRef.current?.focus();
+    return () => {
+      restoreFocusRef.current?.focus();
+      restoreFocusRef.current = null;
+    };
+  }, [open]);
+
   if (!open) return null;
 
   const mod = detectMac() ? '⌘' : 'Ctrl';
@@ -182,10 +205,53 @@ export function ShortcutsOverlay({ open, onClose }: ShortcutsOverlayProps) {
     if (event.target === event.currentTarget) onClose();
   };
 
+  // Keep Tab (and Shift+Tab) inside the modal while it is open.
+  const trapFocus = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'Tab') return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const focusable = Array.from(
+      dialog.querySelectorAll<HTMLElement>(
+        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ),
+    ).filter((element) => element.getClientRects().length > 0);
+
+    if (focusable.length === 0) {
+      event.preventDefault();
+      dialog.focus();
+      return;
+    }
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    const active = document.activeElement;
+    if (event.shiftKey && (active === first || active === dialog || !dialog.contains(active))) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && (active === last || active === dialog || !dialog.contains(active))) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+
   return (
     <div style={styles.backdrop} onClick={handleBackdropClick}>
-      <div style={styles.dialog} role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
-        <button type="button" style={styles.close} onClick={onClose} aria-label="Close keyboard shortcuts" title="Close">
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        onKeyDown={trapFocus}
+        style={styles.dialog}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Keyboard shortcuts"
+      >
+        <button
+          ref={closeRef}
+          type="button"
+          style={styles.close}
+          onClick={onClose}
+          aria-label="Close keyboard shortcuts"
+          title="Close"
+        >
           ×
         </button>
         <h2 style={styles.title}>Keyboard shortcuts</h2>
@@ -214,7 +280,10 @@ export function ShortcutsOverlay({ open, onClose }: ShortcutsOverlayProps) {
           ))}
         </div>
 
-        <div style={styles.footer}>Press Esc or click outside to close. Shortcuts are paused while you type in a field.</div>
+        <div style={styles.footer}>
+          Press Esc or click outside to close. Shortcuts are paused while this dialog is open or
+          while you type in a field.
+        </div>
       </div>
     </div>
   );

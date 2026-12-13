@@ -209,10 +209,15 @@ function HunkView({ hunk }: { hunk: DiffHunk }): React.ReactElement {
 /**
  * Reusable unified diff viewer. Renders file headers with status badges and
  * +/- counts, notices, and color-tinted hunks with dual line-number gutters.
+ *
+ * Truncation happens in git-core (MAX_DIFF_LINES): the omitted lines are never
+ * generated, so there is nothing for a "Load full diff" button to fetch. A real
+ * untruncated view would require threading a new option through git-core,
+ * commands.rs and api.ts while dropping the memory guard the cap provides.
+ * We show an honest notice pointing users to `git diff` instead.
  */
 export const DiffView = (props: DiffViewProps): React.ReactElement => {
   const { files, loading } = props;
-  const [expandedNotices, setExpandedNotices] = React.useState<Record<string, boolean>>({});
 
   if (loading) return <LoadingSkeleton />;
 
@@ -236,8 +241,14 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
         }
         if (file.notice) notices.push(file.notice);
         if (file.truncated) {
-          const totalLines = (file as { totalLines?: number }).totalLines;
-          notices.push(`Diff truncated by the backend — showing ${file.hunks?.length ?? 0} hunks of ${totalLines ?? '?'} lines.`);
+          const shown = (file.hunks ?? []).reduce(
+            (count, hunk) => count + (hunk.lines?.length ?? 0),
+            0,
+          );
+          notices.push(
+            `Diff truncated — showing the first ${shown} of ${file.totalLines} lines. ` +
+              'The backend did not generate the remaining lines; use git diff in the repository for the complete patch.',
+          );
         }
 
         return (
@@ -304,35 +315,6 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
             {(file.hunks ?? []).map((hunk, hunkIndex) => (
               <HunkView key={hunkIndex} hunk={hunk} />
             ))}
-
-            {file.truncated && (
-              <div style={{ marginTop: 8 }}>
-                <button
-                  type="button"
-                  className="diff-load-full"
-                  onClick={() =>
-                    setExpandedNotices((previous) => ({ ...previous, [key]: !previous[key] }))
-                  }
-                  style={{
-                    background: 'var(--button-bg, #21262d)',
-                    color: 'var(--text, #c9d1d9)',
-                    border: '1px solid var(--border, #30363d)',
-                    borderRadius: 5,
-                    padding: '4px 10px',
-                    fontSize: 11,
-                    cursor: 'pointer',
-                  }}
-                >
-                  {expandedNotices[key] ? 'Hide notice' : 'Load full diff'}
-                </button>
-                {expandedNotices[key] && (
-                  <p style={{ fontSize: 11, color: 'var(--text-muted, #8b949e)', margin: '6px 0 0' }}>
-                    The patch was already shortened in the Git core, so no additional lines are
-                    available locally. Reopen this diff from the Changes pane to request it again.
-                  </p>
-                )}
-              </div>
-            )}
           </section>
         );
       })}

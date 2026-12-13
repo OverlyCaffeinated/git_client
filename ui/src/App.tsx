@@ -222,6 +222,7 @@ export default function App() {
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const [rightTab, setRightTab] = useState<'inspector' | 'changes'>('inspector');
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [focusCommitSummary, setFocusCommitSummary] = useState(false);
   const [branchDialogOpen, setBranchDialogOpen] = useState(false);
   const [branchStartPoint, setBranchStartPoint] = useState<string | null | undefined>(undefined);
   const [deleteDialog, setDeleteDialog] = useState<DeleteDialogState | null>(null);
@@ -592,6 +593,21 @@ export default function App() {
 
   const closeShortcuts = useCallback(() => setShortcutsOpen(false), []);
 
+  // Cmd/Ctrl+Enter from anywhere reveals the composer and puts the caret in the
+  // summary field. The field only exists once the Changes tab is mounted, so
+  // focus it in an effect after that render instead of querying too early.
+  const handleCommitShortcut = useCallback(() => {
+    setRightTab('changes');
+    setFocusCommitSummary(true);
+  }, []);
+
+  useEffect(() => {
+    if (!focusCommitSummary || rightTab !== 'changes') return;
+    const summary = document.getElementById('commit-summary');
+    if (summary instanceof HTMLInputElement) summary.focus();
+    setFocusCommitSummary(false);
+  }, [focusCommitSummary, rightTab]);
+
   // Escape is handled globally (not just on .modal-card) so it closes the
   // active dialog/overlay even when focus is on static text or document.body.
   const handleEscape = useCallback(() => {
@@ -604,16 +620,17 @@ export default function App() {
     }
   }, [deleteDialog, branchDialogOpen]);
 
-  // Background shortcuts must not fire behind an open branch/delete dialog.
+  // Background shortcuts must not fire behind an open modal or shortcuts overlay.
   // Esc stays active via handleEscape so the dialog can always be dismissed.
-  const modalsOpen = branchDialogOpen || deleteDialog !== null;
+  const modalsOpen = shortcutsOpen || branchDialogOpen || deleteDialog !== null;
 
   useShortcuts(
     {
+      enabled: !modalsOpen,
       onOpen: handleOpen,
       onRefresh: handleRefresh,
       onNewBranch: handleNewBranch,
-      onCommit: () => setRightTab('changes'),
+      onCommit: handleCommitShortcut,
       onJumpHead: handleJumpHead,
       onToggleShortcuts: () => setShortcutsOpen((open) => !open),
       onEscape: handleEscape,
@@ -752,7 +769,7 @@ export default function App() {
       )}
 
       <ErrorToasts toasts={toasts} onDismiss={dismissToast} />
-      {shortcutsOpen && <ShortcutsOverlay open onClose={closeShortcuts} />}
+      <ShortcutsOverlay open={shortcutsOpen} onClose={closeShortcuts} />
 
       {branchDialogOpen && (
         <BranchNameDialog
