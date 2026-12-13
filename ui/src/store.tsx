@@ -54,12 +54,16 @@ function toastFromError(error: unknown): Toast {
     typeof value === 'string' && value.trim() ? value : undefined;
 
   const friendly = text(err.friendly);
-  const toast = makeToast('error', friendly ?? text(err.message) ?? 'Something went wrong.');
+  const message = text(err.message);
   const hint = text(err.hint);
   const details = text(err.details);
-  if (hint) toast.hint = hint;
+
+  // Rust's `friendly` already is `message + hint`. Show it once as the toast
+  // message, and only fall back to a separate hint when there was no friendly
+  // text — otherwise ErrorToasts would render the same words two or three times.
+  const toast = makeToast('error', friendly ?? message ?? hint ?? 'Something went wrong.');
+  if (!friendly && hint && hint !== toast.message) toast.hint = hint;
   if (details) toast.details = details;
-  if (friendly) toast.friendly = friendly;
   return toast;
 }
 
@@ -92,6 +96,28 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [selectedHash, setSelectedHash] = useState<string | null>(null);
 
+  // Only the newest load/openRepo request may commit its result: a slow request
+  // for an older repository must not overwrite a newer one.
+  const requestIdRef = useRef(0);
+  // Track concurrent requests so finishing one does not clear `loading` while
+  // another is still in flight.
+  const inFlightRef = useRef(0);
+  // The auto-load effect reads the latest snapshot from a ref, so it can depend
+  // on `[repoPath, load]` only. A failed load then cannot retrigger itself by
+  // clearing `snapshot` while `repoPath` stays set.
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+
+  const beginRequest = useCallback(() => {
+    inFlightRef.current += 1;
+    setLoading(true);
+  }, []);
+
+  const endRequest = useCallback(() => {
+    inFlightRef.current = Math.max(0, inFlightRef.current - 1);
+    setLoading(inFlightRef.current > 0);
+  }, []);
+
   const pushToast = useCallback((kind: string, message: string, details?: string) => {
     setToasts((prev) => [...prev, makeToast(kind, message, details)].slice(-8));
   }, []);
@@ -110,9 +136,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const load = useCallback(
     async (path: string) => {
-      setLoading(true);
+      const requestId = ++requestIdRef.current;
+      beginRequest();
       try {
         const snap = await api.getSnapshot(path);
+        if (requestId !== requestIdRef.current) return;
         setSnapshot(snap);
         setRepoPath(snap.path || path);
         setSelectedHash((prev) =>
@@ -121,13 +149,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
             : snap.head?.commitHash ?? snap.commits[0]?.hash ?? null,
         );
       } catch (error) {
+        if (requestId !== requestIdRef.current) return;
         reportError(error);
-        setSnapshot(null);
+        // Keep the last good snapshot. Clearing it while `repoPath` remains set
+        // flips the workspace to EmptyState and makes auto-load fail in a loop.
       } finally {
-        setLoading(false);
+        endRequest();
       }
     },
-    [reportError],
+    [beginRequest, endRequest, reportError],
   );
 
   const refresh = useCallback(async () => {
@@ -142,9 +172,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
         pushToast('error', 'Enter a path to a Git repository.');
         return;
       }
-      setLoading(true);
+      const requestId = ++requestIdRef.current;
+      beginRequest();
       try {
         const result = await api.openRepository(target);
+        if (requestId !== requestIdRef.current) return;
         const snap = snapshotFrom(result);
         if (snap) {
           setRepoPath(snap.path || target);
@@ -155,20 +187,23 @@ export function AppProvider({ children }: { children: ReactNode }) {
           setRepoPath(target);
         }
       } catch (error) {
+        if (requestId !== requestIdRef.current) return;
         reportError(error);
       } finally {
-        setLoading(false);
+        endRequest();
       }
     },
-    [pushToast, reportError],
+    [beginRequest, endRequest, pushToast, reportError],
   );
 
-  // Whenever the repository path is set, ensure a snapshot is loaded.
+  // Whenever the repository path changes, ensure a snapshot is loaded. The
+  // snapshot is read from a ref so a failed load does not re-run this effect.
   useEffect(() => {
     if (!repoPath) return;
-    if (snapshot && snapshot.path === repoPath) return;
+    const current = snapshotRef.current;
+    if (current && current.path === repoPath) return;
     void load(repoPath);
-  }, [repoPath, snapshot, load]);
+  }, [repoPath, load]);
 
   // Poll the Rust-side fingerprint watcher so commits/branch changes made by an
   // external `git` process appear automatically (GIT-9). Keep a ref to the
@@ -178,16 +213,29 @@ export function AppProvider({ children }: { children: ReactNode }) {
     refreshRef.current = refresh;
   }, [refresh]);
 
+  // A slow poll must not overlap with the next 2.5s tick or with a load.
+  const pollInFlightRef = useRef(false);
   useEffect(() => {
     if (!repoPath) return;
     let cancelled = false;
     const poll = async () => {
+      if (pollInFlightRef.current || inFlightRef.current > 0) return;
+      pollInFlightRef.current = true;
+      const requestIdAtStart = requestIdRef.current;
       try {
         const changed = await api.checkExternalChanges(repoPath);
-        if (changed && !cancelled) await refreshRef.current();
+        if (
+          changed &&
+          !cancelled &&
+          inFlightRef.current === 0 &&
+          requestIdRef.current === requestIdAtStart
+        )
+          await refreshRef.current();
       } catch {
         // A transient watcher failure must never break the UI; manual refresh
         // and the next poll will recover.
+      } finally {
+        pollInFlightRef.current = false;
       }
     };
     const timer = window.setInterval(() => void poll(), 2500);

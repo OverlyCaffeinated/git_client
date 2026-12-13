@@ -24,7 +24,16 @@ impl GitRepo {
             ));
         }
 
-        if self.worktree_status()?.staged.is_empty() {
+        let status = self.worktree_status()?;
+        // Conflicted entries are pushed into `staged`, so check them before
+        // treating the staged bucket as committable changes.
+        if status.has_conflicts {
+            return Err(GitError::new(
+                GitErrorKind::Conflict,
+                "Resolve the merge conflicts before committing. Stage the resolved files first.",
+            ));
+        }
+        if status.staged.is_empty() {
             return Err(GitError::new(
                 GitErrorKind::NothingToCommit,
                 "There are no staged changes to commit. Stage at least one file first.",
@@ -125,6 +134,10 @@ mod tests {
                 fs::create_dir_all(parent).expect("create parent");
             }
             fs::write(target, content).expect("write");
+        }
+
+        fn default_branch(&self) -> String {
+            self.git(&["symbolic-ref", "--short", "HEAD"])
         }
 
         fn options(summary: &str, description: &str) -> CommitOptions {
@@ -276,5 +289,45 @@ mod tests {
         assert!(!t.repo.head_info().expect("head").unborn);
         assert_eq!(commit.parents.len(), 0);
         assert_eq!(commit.subject, "initial commit");
+    }
+
+    #[test]
+    fn commit_rejects_conflicted_index_before_creating_a_commit() {
+        let t = TestRepo::new();
+        t.write("file.txt", b"base\n");
+        t.repo.stage_all().expect("stage");
+        t.repo.commit(&TestRepo::options("base", "")).expect("base");
+
+        let original = t.default_branch();
+        t.git(&["checkout", "-q", "-b", "other"]);
+        t.write("file.txt", b"other branch\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "other"]);
+        t.git(&["checkout", "-q", &original]);
+        t.write("file.txt", b"original branch\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "original"]);
+
+        let merge = Command::new("git")
+            .arg("-C")
+            .arg(&t.dir)
+            .env("GIT_AUTHOR_NAME", "Test User")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test User")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .env("GIT_CONFIG_GLOBAL", &t.config_file)
+            .env("GIT_CONFIG_SYSTEM", &t.config_file)
+            .args(["merge", "other"])
+            .output()
+            .expect("merge");
+        assert!(!merge.status.success(), "merge should conflict");
+        assert!(t.repo.worktree_status().expect("status").has_conflicts);
+
+        let err = t
+            .repo
+            .commit(&TestRepo::options("resolve", ""))
+            .expect_err("conflicts must block the commit");
+        assert_eq!(err.kind, GitErrorKind::Conflict);
+        assert_eq!(t.git(&["log", "-1", "--format=%s"]), "original");
     }
 }

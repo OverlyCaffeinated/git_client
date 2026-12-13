@@ -393,9 +393,9 @@ export function StagingPanel({
       {status?.hasConflicts && (
         <div
           style={{
-            border: '1px solid #fecaca',
-            background: 'rgba(220,38,38,0.08)',
-            color: '#b91c1c',
+            border: '1px solid rgba(248,81,73,0.5)',
+            background: 'var(--red-soft, rgba(248,81,73,0.13))',
+            color: '#ff9b95',
             borderRadius: 8,
             padding: '8px 10px',
             fontSize: 12,

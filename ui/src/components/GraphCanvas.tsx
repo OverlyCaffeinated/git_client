@@ -1,5 +1,13 @@
 import * as React from 'react';
 import type { CommitSummary, Decoration, GraphLayout, GraphRow } from '../types';
+import {
+  edgeTargetY,
+  fitPillLabel,
+  indexRowsByHash,
+  rowCenterY,
+  visibleEdges,
+  windowRowTop,
+} from './graphWindow';
 
 /** Row height shared with the virtualized Timeline list. */
 export const GRAPH_ROW_HEIGHT = 28;
@@ -8,6 +16,7 @@ const LANE_WIDTH = 22;
 const NODE_RADIUS = 5;
 const DECORATION_AREA = 240;
 const PILL_GAP = 4;
+const PILL_MAX_WIDTH = 150;
 
 /** Eight-lane palette, chosen to stay legible on a dark surface. */
 const LANE_COLORS = [
@@ -46,11 +55,18 @@ interface Pill {
 }
 
 export interface GraphCanvasProps {
+  /** Full layout, so edges can resolve their real parent rows. */
   layout: GraphLayout;
   commits: CommitSummary[];
   decorations: Record<string, Decoration[]>;
   selectedHash: string | null;
   maxLane: number;
+  /** Global index of the first rendered row (virtualized window start). */
+  startIndex?: number;
+  /** Global index one past the last rendered row. Defaults to all rows. */
+  endIndex?: number;
+  /** Hovering a pill keeps its `<title>`; clicking it selects the commit. */
+  onSelect?(hash: string): void;
 }
 
 /** Pixel width of a graph row, including the reservation for ref pills. */
@@ -92,7 +108,11 @@ function pillKind(dec: Decoration): PillKind {
   }
 }
 
-function buildPills(refs: Decoration[], startX: number): Pill[] {
+/**
+ * Build pills for one row. `rowTop` is the row's offset inside the visible
+ * window, so clip paths and rendered pill geometry share the same absolute Y.
+ */
+function buildPills(refs: Decoration[], startX: number, rowTop = 0): Pill[] {
   const pills: Pill[] = [];
   let x = startX;
   let line = 0;
@@ -130,15 +150,24 @@ function buildPills(refs: Decoration[], startX: number): Pill[] {
       }
     }
 
-    const width = Math.min(150, Math.max(34, label.length * 6.3 + 14));
-    if (x + width > startX + DECORATION_AREA - 6) {
+    // Truncate first, then advance by the actual (bounded) width so pills on
+    // the same line can never overlap or spill past the decoration area.
+    const fitted = fitPillLabel(label, PILL_MAX_WIDTH);
+    if (x + fitted.width > startX + DECORATION_AREA - 6) {
       line += 1;
       x = startX;
     }
     if (line > 1) break; // two compact lines fit inside a 28px row
 
-    pills.push({ kind, label, title, x, y: line === 0 ? 3 : 15, width });
-    x += width + PILL_GAP;
+    pills.push({
+      kind,
+      label: fitted.label,
+      title, // full name stays in the tooltip even when the label is clipped
+      x,
+      y: rowTop + (line === 0 ? 3 : 15),
+      width: fitted.width,
+    });
+    x += fitted.width + PILL_GAP;
   }
 
   return pills;
@@ -148,43 +177,66 @@ function isMerge(kind: unknown): boolean {
   return String(kind ?? '').toLowerCase() === 'merge';
 }
 
+/** Lane palette colour of the row an edge leaves (shared by rails and nodes). */
+function laneColor(row: GraphRow): string {
+  const colorIndex = Number(row.colorIndex ?? row.lane);
+  const normalized =
+    ((Number.isFinite(colorIndex) ? colorIndex : 0) % LANE_COLORS.length + LANE_COLORS.length) %
+    LANE_COLORS.length;
+  return LANE_COLORS[normalized] ?? LANE_COLORS[0];
+}
+
 /**
- * Commit graph. Renders exactly one 28px row per entry in `layout.rows`, with
- * bezier parent edges, eight-lane colors, distinct merge edges, ref pills and
- * a highlighted selection. An empty layout renders a small graceful notice.
+ * Commit graph for a virtualized row window. Renders one row per entry between
+ * `startIndex` and `endIndex`, but resolves edges and incoming rails against
+ * the FULL layout so multi-row connections and pass-through lanes stay intact.
  */
 export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
-  const { commits, decorations, selectedHash } = props;
+  const { decorations, selectedHash, onSelect } = props;
   const layout = props.layout;
   const maxLaneProp = props.maxLane;
 
-  const rows: GraphRow[] = layout && Array.isArray(layout.rows) ? layout.rows : [];
+  const allRows: GraphRow[] = layout && Array.isArray(layout.rows) ? layout.rows : [];
+  const total = allRows.length;
+  const start = Math.max(0, Math.min(total, Math.floor(Number(props.startIndex) || 0)));
+  const end = Math.max(
+    start,
+    Math.min(
+      total,
+      props.endIndex === undefined ? total : Math.floor(Number(props.endIndex) || 0),
+    ),
+  );
+  const rows = allRows.slice(start, end);
 
-  const commitByHash = React.useMemo(() => {
-    const map = new Map<string, CommitSummary>();
-    for (const commit of commits ?? []) map.set(commit.hash, commit);
-    return map;
-  }, [commits]);
+  // Lookups are built from the full layout once per layout change, never once
+  // per virtualized row.
+  const rowIndexByHash = React.useMemo(() => indexRowsByHash(allRows), [allRows]);
 
-  const rowIndexByHash = React.useMemo(() => {
-    const map = new Map<string, number>();
-    rows.forEach((row, index) => map.set(row.hash, index));
-    return map;
-  }, [rows]);
+  // Every rail crossing this window, including pass-through lanes and rails
+  // entering from above. Each one is drawn from its true source row so its
+  // curve is independent of where the window happens to start.
+  const drawnEdges = React.useMemo(
+    () => visibleEdges(allRows, start, end, rowIndexByHash),
+    [allRows, start, end, rowIndexByHash],
+  );
+
+  const clipPrefix = React.useId().replace(/:/g, '');
+  const pillClipId = (rowNumber: number, pillNumber: number): string =>
+    `${clipPrefix}-pill-${rowNumber}-${pillNumber}`;
 
   const maxLane = React.useMemo(() => {
     let widest = Math.max(
       Number(maxLaneProp) || 0,
       Number(layout && layout.maxLane) || 0,
     );
-    for (const row of rows) widest = Math.max(widest, Number(row.lane) + 1);
-    for (const row of rows) {
+    for (const row of allRows) widest = Math.max(widest, Number(row.lane) + 1);
+    for (const row of allRows) {
       for (const connection of row.connections ?? []) {
         widest = Math.max(widest, Number(connection.toLane) + 1);
       }
     }
     return widest;
-  }, [maxLaneProp, layout, rows]);
+  }, [maxLaneProp, layout, allRows]);
 
   const width = graphContentWidth(maxLane);
   const height = Math.max(GRAPH_ROW_HEIGHT, rows.length * GRAPH_ROW_HEIGHT);
@@ -206,6 +258,17 @@ export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
     );
   }
 
+  const decorationStart = maxLane * LANE_WIDTH + 8;
+  const decoratedRows = rows.map((row, offset) => {
+    const rowTop = windowRowTop(start + offset, start, GRAPH_ROW_HEIGHT);
+    return {
+      row,
+      globalIndex: start + offset,
+      rowTop,
+      pills: buildPills((decorations && decorations[row.hash]) || [], decorationStart, rowTop),
+    };
+  });
+
   return (
     <svg
       className="graph-canvas"
@@ -215,8 +278,27 @@ export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
       preserveAspectRatio="xMinYMin meet"
       role="img"
       aria-label="Commit history graph"
-      style={{ display: 'block', minWidth: width, overflow: 'visible' }}
+      style={{ display: 'block', minWidth: width, overflow: 'hidden' }}
     >
+      <defs>
+        {decoratedRows.flatMap(({ globalIndex, pills }) =>
+          pills.map((pill, pillIndex) => (
+            <clipPath
+              key={`clip-${globalIndex}-${pillIndex}`}
+              id={pillClipId(globalIndex, pillIndex)}
+            >
+              <rect
+                x={pill.x + 2}
+                y={pill.y + 1}
+                width={Math.max(0, pill.width - 4)}
+                height={9}
+                rx={4}
+              />
+            </clipPath>
+          )),
+        )}
+      </defs>
+
       {/* Faint lane backbones keep columns readable across many rows. */}
       {Array.from({ length: maxLane }, (_unused, lane) => (
         <line
@@ -230,58 +312,39 @@ export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
         />
       ))}
 
-      {rows.map((row, rowIndex) => {
-        const y = rowIndex * GRAPH_ROW_HEIGHT + GRAPH_ROW_HEIGHT / 2;
+      {/* Draw every rail crossing the window first, behind the nodes. Real
+       * source/target positions keep curves stable while scrolling; anything
+       * outside [0, height] is clipped by the SVG. */}
+      {drawnEdges.map(({ sourceIndex, edgeIndex, toHash, toLane, kind, targetIndex }) => {
+        const sourceRow = allRows[sourceIndex];
+        const y1 = rowCenterY(sourceIndex, start, GRAPH_ROW_HEIGHT);
+        const y2 = edgeTargetY(targetIndex, start, GRAPH_ROW_HEIGHT, y1 + GRAPH_ROW_HEIGHT);
+        const sourceX = laneX(sourceRow.lane);
+        const targetX = laneX(toLane);
+        const bend = (y2 - y1) / 2;
+        const merge = isMerge(kind);
+        return (
+          <path
+            key={`edge-${sourceIndex}-${edgeIndex}-${toHash}`}
+            d={`M ${sourceX} ${y1} C ${sourceX} ${y1 + bend}, ${targetX} ${y2 - bend}, ${targetX} ${y2}`}
+            fill="none"
+            stroke={laneColor(sourceRow)}
+            strokeWidth={merge ? 1.6 : 2}
+            strokeDasharray={merge ? '5 3' : undefined}
+            strokeLinecap="round"
+            opacity={merge ? 0.8 : 1}
+          />
+        );
+      })}
+
+      {decoratedRows.map(({ row, globalIndex, rowTop, pills }) => {
+        const y = rowTop + GRAPH_ROW_HEIGHT / 2;
         const x = laneX(row.lane);
-        const colorIndex = Number(row.colorIndex ?? row.lane);
-        const color =
-          LANE_COLORS[((Number.isFinite(colorIndex) ? colorIndex : 0) % LANE_COLORS.length + LANE_COLORS.length) % LANE_COLORS.length] ??
-          LANE_COLORS[0];
-        const parents: string[] = commitByHash.get(row.hash)?.parents ?? [];
-        const hasParentInLayout = parents.some((parent) => rowIndexByHash.has(parent));
+        const color = laneColor(row);
         const selected = selectedHash === row.hash;
-        const refs = decorations && decorations[row.hash] ? decorations[row.hash] : [];
-        const pills = buildPills(refs, maxLane * LANE_WIDTH + 8);
 
         return (
           <g key={row.hash}>
-            {/* A single-row slice has no parent row to draw the edge from, so
-             * add an incoming stub from the top edge to meet the child above. */}
-            {!hasParentInLayout && parents.length > 0 && (
-              <line
-                x1={x}
-                y1={y - GRAPH_ROW_HEIGHT / 2}
-                x2={x}
-                y2={y}
-                stroke={color}
-                strokeWidth={2}
-                opacity={0.85}
-              />
-            )}
-
-            {(row.connections ?? []).map((connection, edgeIndex) => {
-              const targetIndex = rowIndexByHash.get(connection.toHash);
-              const targetY =
-                targetIndex === undefined
-                  ? y + GRAPH_ROW_HEIGHT
-                  : targetIndex * GRAPH_ROW_HEIGHT + GRAPH_ROW_HEIGHT / 2;
-              const targetX = laneX(connection.toLane);
-              const bend = (targetY - y) / 2;
-              const merge = isMerge(connection.kind);
-              return (
-                <path
-                  key={`${row.hash}-edge-${edgeIndex}-${connection.toHash}`}
-                  d={`M ${x} ${y} C ${x} ${y + bend}, ${targetX} ${targetY - bend}, ${targetX} ${targetY}`}
-                  fill="none"
-                  stroke={color}
-                  strokeWidth={merge ? 1.6 : 2}
-                  strokeDasharray={merge ? '5 3' : undefined}
-                  strokeLinecap="round"
-                  opacity={merge ? 0.8 : 1}
-                />
-              );
-            })}
-
             {selected && (
               <circle
                 cx={x}
@@ -302,10 +365,17 @@ export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
               strokeWidth={selected ? 2 : 1.5}
             />
 
-            {pills.map((pill) => {
+            {pills.map((pill, pillIndex) => {
               const style = PILL_STYLES[pill.kind] ?? PILL_STYLES.localBranch;
+              const clipPath = `url(#${pillClipId(globalIndex, pillIndex)})`;
               return (
-                <g key={`${row.hash}-pill-${pill.label}-${pill.x}`}>
+                <g
+                  key={`${row.hash}-pill-${pill.label}-${pill.x}`}
+                  // The timeline suppresses pointer events on the graph so
+                  // rows stay clickable; pills opt back in for `<title>` hovers.
+                  style={{ pointerEvents: 'auto', cursor: onSelect ? 'pointer' : undefined }}
+                  onClick={onSelect ? () => onSelect(row.hash) : undefined}
+                >
                   <title>{pill.title}</title>
                   <rect
                     x={pill.x}
@@ -325,6 +395,7 @@ export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
                     fontSize={9}
                     fontFamily="var(--font-ui, system-ui, sans-serif)"
                     fill={style.text}
+                    clipPath={clipPath}
                   >
                     {pill.label}
                   </text>

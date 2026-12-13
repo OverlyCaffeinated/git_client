@@ -35,9 +35,15 @@ impl RepoWatcher {
     /// under `refs/`. mtime (nanosecond precision where available) and size
     /// are hashed; the tiny HEAD and ref files are hashed by content too, so
     /// same-size rewrites in the same second are still detected.
+    ///
+    /// The shared `--git-common-dir` is hashed as well: in a linked worktree
+    /// most refs live in the main repository's git dir, so watching only the
+    /// worktree's private git dir would miss ref changes made elsewhere.
     pub fn fingerprint(&self) -> Result<String> {
         let git_dir_text = run_git_text(&self.path, ["rev-parse", "--absolute-git-dir"])?;
         let git_dir = PathBuf::from(git_dir_text);
+        let common_dir_text = run_git_text(&self.path, ["rev-parse", "--git-common-dir"])?;
+        let common_dir = resolve_git_path(&self.path, &common_dir_text);
 
         let mut hasher = DefaultHasher::new();
         // Keep watches on distinct git dirs (including separate worktrees)
@@ -49,7 +55,32 @@ impl RepoWatcher {
         hash_file(&mut hasher, &git_dir.join("packed-refs"), false);
         hash_ref_tree(&mut hasher, &git_dir, &git_dir.join("refs"));
 
+        // For an ordinary repository the common dir *is* the git dir (git
+        // reports it as a relative `.git`), so avoid hashing it twice.
+        if !same_dir(&git_dir, &common_dir) {
+            "shared-common-dir".hash(&mut hasher);
+            common_dir.to_string_lossy().hash(&mut hasher);
+            hash_file(&mut hasher, &common_dir.join("packed-refs"), false);
+            hash_ref_tree(&mut hasher, &common_dir, &common_dir.join("refs"));
+        }
+
         Ok(format!("{:016x}", hasher.finish()))
+    }
+
+    /// Baseline recorded by the last successful `mark_clean()`, if any.
+    pub fn baseline(&self) -> Option<&str> {
+        self.last_fingerprint.as_deref()
+    }
+
+    /// Compare an already-computed fingerprint with the stored baseline and
+    /// advance the baseline in the same step. Callers that own the watcher
+    /// across blocking filesystem work can compute the fingerprint themselves
+    /// (outside any lock) and use this to avoid a `changed()`/`mark_clean()`
+    /// double computation and the race window between them.
+    pub fn observe(&mut self, fingerprint: String) -> bool {
+        let changed = self.baseline() != Some(fingerprint.as_str());
+        self.last_fingerprint = Some(fingerprint);
+        changed
     }
 
     /// True when the repository fingerprint differs from the recorded
@@ -68,6 +99,26 @@ impl RepoWatcher {
     pub fn mark_clean(&mut self) -> Result<()> {
         self.last_fingerprint = Some(self.fingerprint()?);
         Ok(())
+    }
+}
+
+/// `git rev-parse --git-common-dir` reports a path relative to the repository
+/// (typically `.git`) for a normal repo, but an absolute path in a linked
+/// worktree. Resolve the relative form against the repo path so both can be
+/// compared with `--absolute-git-dir` and used for filesystem access.
+fn resolve_git_path(repo: &Path, raw: &str) -> PathBuf {
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        path
+    } else {
+        repo.join(path)
+    }
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
     }
 }
 
@@ -245,6 +296,53 @@ mod tests {
 
         commit(&worktree, "linked.txt", "linked\n");
         assert!(watcher.changed().expect("worktree commit detected"));
+
+        git(
+            &main,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                worktree.to_str().expect("path"),
+            ],
+        );
+        fs::remove_dir_all(&main).ok();
+        fs::remove_dir_all(&worktree).ok();
+    }
+
+    #[test]
+    fn fingerprint_detects_shared_ref_changes_in_linked_worktrees() {
+        let main = temp_dir("shared-main");
+        git(&main, &["init", "-q", "-b", "main"]);
+        commit(&main, "a.txt", "a\n");
+        let worktree = temp_dir("shared-worktree");
+        fs::remove_dir_all(&worktree).ok();
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                worktree.to_str().expect("path"),
+                "-b",
+                "linked",
+            ],
+        );
+
+        let mut watcher = RepoWatcher::new(worktree.clone());
+        watcher.mark_clean().expect("mark clean");
+        assert!(!watcher.changed().expect("no change"));
+
+        // Creating a branch in the main worktree writes refs/ in the shared
+        // common git dir, not in the linked worktree's private git dir.
+        git(&main, &["branch", "external-branch"]);
+        assert!(
+            watcher.changed().expect("shared ref change detected"),
+            "linked worktree watcher should see refs written via the common dir"
+        );
+
+        watcher.mark_clean().expect("mark clean again");
+        assert!(!watcher.changed().expect("unchanged again"));
 
         git(
             &main,

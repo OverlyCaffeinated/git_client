@@ -3,9 +3,74 @@
 
 mod commands;
 
+/// Apps launched from Finder/Dock inherit launchd's minimal `PATH`, not the
+/// login shell's. Homebrew-installed `git` (plus git-lfs, GPG, credential
+/// helpers and hook tools) would otherwise be invisible to the child processes
+/// spawned by `git-core`.
+///
+/// The user's own entries (Nix, MacPorts, `~/.local/bin`, `~/.cargo/bin`,
+/// version managers, ...) keep their original precedence. Installed Homebrew
+/// directories are inserted ahead of the system directories, and Apple's
+/// `/usr/bin`, `/bin`, `/usr/sbin` and `/sbin` are appended only as fallbacks,
+/// so they can never shadow a tool the user deliberately put first.
+#[cfg(target_os = "macos")]
+fn augmented_path(existing: Option<&std::ffi::OsStr>) -> Option<std::ffi::OsString> {
+    use std::path::PathBuf;
+
+    const HOMEBREW: [&str; 4] = [
+        "/opt/homebrew/bin", // Apple Silicon Homebrew
+        "/opt/homebrew/sbin",
+        "/usr/local/bin", // Intel Homebrew
+        "/usr/local/sbin",
+    ];
+    const SYSTEM: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+    let is_system = |dir: &PathBuf| SYSTEM.iter().any(|sys| PathBuf::from(sys) == *dir);
+    let mut dirs: Vec<PathBuf> = Vec::new();
+
+    // 1. Preserve existing non-system entries first, in their original order.
+    if let Some(existing) = existing {
+        for dir in std::env::split_paths(existing) {
+            if !is_system(&dir) && !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+
+    // 2. Insert installed Homebrew dirs ahead of the system fallbacks.
+    for brew in HOMEBREW {
+        let dir = PathBuf::from(brew);
+        if dir.is_dir() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+
+    // 3. Append system dirs as fallbacks only when they are not present yet.
+    for sys in SYSTEM {
+        let dir = PathBuf::from(sys);
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+
+    std::env::join_paths(dirs).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn augment_macos_path() {
+    use std::env;
+    if let Some(path) = augmented_path(env::var_os("PATH").as_deref()) {
+        env::set_var("PATH", path);
+    }
+}
+
 pub fn run() {
+    #[cfg(target_os = "macos")]
+    augment_macos_path();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .manage(commands::WatcherState::new())
         .invoke_handler(tauri::generate_handler![
             commands::open_repository,
             commands::validate_path,

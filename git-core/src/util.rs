@@ -1,10 +1,61 @@
 //! Shared helpers for invoking the installed `git` binary.
 
+use std::env;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use crate::error::{GitError, Result};
+
+/// Build a `git` command in `repo` with the environment and platform settings
+/// every invocation needs.
+///
+/// `GitError::from_command` matches English phrases in git's stderr, so the
+/// child's message locale is pinned to C regardless of the user's settings
+/// while their character classification locale is preserved. On Windows,
+/// release GUI builds (`windows_subsystem = "windows"`) would otherwise flash
+/// a console window on every command, including background polls.
+fn git_command<I, S>(repo: &Path, args: I) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut command = Command::new("git");
+
+    // `LC_ALL` overrides every locale category, so pinning it to `C` would
+    // force an ASCII `LC_CTYPE` (breaking UTF-8 filenames, messages and hook
+    // tools). Remove it instead and let the lower-priority `LC_MESSAGES` /
+    // `LANGUAGE` values below produce English errors. When `LC_CTYPE` was not
+    // configured by the caller, reuse the old `LC_ALL` value so the character
+    // classification the user chose is not lost along with `LC_ALL`.
+    let lctype_from_lc_all = if env::var_os("LC_CTYPE").is_none() {
+        env::var_os("LC_ALL")
+    } else {
+        None
+    };
+
+    command
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("LC_MESSAGES", "C")
+        .env("LANGUAGE", "C")
+        .env_remove("LC_ALL")
+        .stdin(Stdio::null());
+
+    if let Some(lctype) = lctype_from_lc_all {
+        command.env("LC_CTYPE", lctype);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    command
+}
 
 /// Run git in `repo` and fail with a translated [`GitError`] on non-zero exit.
 pub fn run_git<I, S>(repo: &Path, args: I) -> Result<Output>
@@ -13,13 +64,7 @@ where
     S: AsRef<OsStr>,
 {
     let args: Vec<S> = args.into_iter().collect();
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(&args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(GitError::io)?;
+    let output = git_command(repo, &args).output().map_err(GitError::io)?;
 
     if !output.status.success() {
         let strs: Vec<&str> = args
@@ -50,13 +95,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(GitError::io)
+    git_command(repo, args).output().map_err(GitError::io)
 }
 
 /// True when `git -C repo rev-parse --git-dir` succeeds.
@@ -85,10 +124,104 @@ pub fn parse_git_timestamp(raw: &str) -> i64 {
         .next()
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
-    secs * 1000
+    secs.saturating_mul(1000)
 }
 
 /// Shorten a full hash to the standard 7 characters.
 pub fn short_hash(hash: &str) -> String {
     hash.chars().take(7).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every git child must produce English messages so
+    /// `GitError::from_command`'s phrase matching works under non-English
+    /// system locales, but must do so without pinning `LC_ALL=C` (which would
+    /// silently force an ASCII `LC_CTYPE` and break UTF-8 handling).
+    #[test]
+    fn git_command_forces_c_locale() {
+        let command = git_command(Path::new("/tmp"), ["status", "--short"]);
+        let envs: Vec<_> = command.get_envs().collect();
+
+        for key in ["LC_MESSAGES", "LANGUAGE"] {
+            assert!(
+                envs.iter()
+                    .any(|(k, v)| *k == OsStr::new(key) && *v == Some(OsStr::new("C"))),
+                "git command must set {}=C, got {:?}",
+                key,
+                envs
+            );
+        }
+
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == OsStr::new("LC_ALL") && v.is_none()),
+            "git command must remove LC_ALL so it cannot override LC_MESSAGES \
+             or clobber LC_CTYPE, got {:?}",
+            envs
+        );
+    }
+
+    /// Once `LC_ALL` is removed, the caller's character classification must be
+    /// preserved: an existing `LC_CTYPE` stays inherited, and only when it is
+    /// unset is the previous `LC_ALL` value copied into `LC_CTYPE`.
+    #[test]
+    fn git_command_preserves_lctype_when_lc_all_is_removed() {
+        let command = git_command(Path::new("/tmp"), ["status", "--short"]);
+        let envs: Vec<_> = command.get_envs().collect();
+
+        let expected = if env::var_os("LC_CTYPE").is_none() {
+            env::var_os("LC_ALL")
+        } else {
+            None
+        };
+
+        match expected {
+            Some(value) => assert!(
+                envs.iter()
+                    .any(|(k, v)| *k == OsStr::new("LC_CTYPE") && *v == Some(value.as_os_str())),
+                "git command must copy LC_ALL into an unset LC_CTYPE, got {:?}",
+                envs
+            ),
+            None => assert!(
+                envs.iter().all(|(k, _)| *k != OsStr::new("LC_CTYPE")),
+                "git command must leave LC_CTYPE inherited when no fallback is needed, got {:?}",
+                envs
+            ),
+        }
+    }
+
+    /// The shared builder must still target the requested repository and pass
+    /// arguments through unchanged.
+    #[test]
+    fn git_command_targets_repo_and_forwards_args() {
+        let command = git_command(Path::new("/repo"), ["rev-parse", "--git-dir"]);
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                OsStr::new("-C"),
+                OsStr::new("/repo"),
+                OsStr::new("rev-parse"),
+                OsStr::new("--git-dir"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_git_timestamp_converts_seconds_to_millis() {
+        assert_eq!(parse_git_timestamp("1712345678 +0200"), 1_712_345_678_000);
+        assert_eq!(parse_git_timestamp("0 +0000"), 0);
+    }
+
+    #[test]
+    fn parse_git_timestamp_saturates_on_oversized_values() {
+        // Debug builds panic on integer overflow; clamp to i64::MAX instead.
+        let huge = format!("{} +0000", i64::MAX);
+        assert_eq!(parse_git_timestamp(&huge), i64::MAX);
+        let very_negative = format!("{} +0000", i64::MIN);
+        assert_eq!(parse_git_timestamp(&very_negative), i64::MIN);
+    }
 }
