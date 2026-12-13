@@ -101,15 +101,117 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 .app-shell {
   position: relative;
   display: grid;
-  grid-template-rows: 56px minmax(0, 1fr);
+  grid-template-rows: 34px 56px minmax(0, 1fr);
   height: 100vh;
   min-width: 860px;
   background: var(--bg);
 }
 
+/* ---------- Repository tabs (GIT-45) ---------- */
+.tabbar {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+  background: #0a0e13;
+  border-bottom: 1px solid var(--border);
+}
+.tabbar-scroll {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  /* Size to content so the + button sits next to the last tab, but shrink and
+     scroll once the strip overflows the window. */
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: calc(100% - 34px);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+.repo-tab-wrap {
+  display: inline-flex;
+  align-items: stretch;
+  flex: 0 0 auto;
+  max-width: 220px;
+  background: var(--bg-panel);
+  border-right: 1px solid var(--border);
+}
+.repo-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0 2px 0 10px;
+  border: 0;
+  border-top: 2px solid transparent;
+  color: var(--text-muted);
+  background: transparent;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.repo-tab:hover { background: var(--bg-row-hover); color: var(--text); }
+.repo-tab--active {
+  border-top-color: var(--accent);
+  background: var(--bg-elevated);
+  color: var(--text);
+}
+.repo-tab-index {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--text-dim);
+}
+.repo-tab-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  font-weight: 550;
+}
+@keyframes tab-pulse {
+  0%, 100% { opacity: .3; }
+  50% { opacity: 1; }
+}
+.repo-tab-busy {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: tab-pulse 1s ease-in-out infinite;
+}
+.repo-tab-close {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 auto;
+  align-self: center;
+  width: 17px;
+  height: 17px;
+  margin-right: 5px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 15px;
+  line-height: 1;
+}
+.repo-tab-close:hover { background: var(--red-soft); color: var(--red); }
+.tabbar-new {
+  flex: 0 0 auto;
+  width: 34px;
+  border: 0;
+  border-left: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 18px;
+  line-height: 1;
+}
+.tabbar-new:hover { background: var(--bg-row-hover); color: var(--accent); }
+
 .loading-bar {
   position: absolute;
-  top: 54px;
+  top: 88px;
   left: 0;
   right: 0;
   height: 2px;

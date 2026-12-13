@@ -19,6 +19,7 @@ import { DiffView } from './components/DiffView';
 import { StagingPanel } from './components/StagingPanel';
 import { CommitComposer } from './components/CommitComposer';
 import { EmptyState } from './components/EmptyState';
+import { TabBar } from './components/TabBar';
 import { ErrorToasts } from './components/ErrorToasts';
 import { ShortcutsOverlay } from './components/ShortcutsOverlay';
 import { BranchNameDialog } from './components/BranchNameDialog';
@@ -202,16 +203,29 @@ export function computeGraphLayout(snapshot: RepoSnapshot | null): GraphLayout {
 
 export default function App() {
   const {
-    snapshot,
+    tabs,
+    activeTabId,
+    activeTab,
     loading,
     toasts,
     selectedHash,
+    detailTab: rightTab,
     refresh,
+    refreshTab,
     openRepo,
+    newTab,
+    closeTab,
+    selectTab,
+    setDetailTab: setRightTab,
     pushToast,
     dismissToast,
     selectCommit,
   } = useApp();
+
+  // Everything the workspace renders belongs to the active tab. Per-tab UI
+  // state that is not stored in the provider is reset when switching tabs.
+  const snapshot = activeTab.snapshot;
+  const repoPath = activeTab.repoPath;
 
   const [leftWidth, setLeftWidth] = useState(() =>
     storedWidth(LEFT_WIDTH_KEY, 246, LEFT_MIN, LEFT_MAX),
@@ -220,7 +234,6 @@ export default function App() {
     storedWidth(RIGHT_WIDTH_KEY, 380, RIGHT_MIN, RIGHT_MAX),
   );
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
-  const [rightTab, setRightTab] = useState<'inspector' | 'changes'>('inspector');
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [focusCommitSummary, setFocusCommitSummary] = useState(false);
   const [branchDialogOpen, setBranchDialogOpen] = useState(false);
@@ -233,10 +246,11 @@ export default function App() {
     staged: boolean;
   } | null>(null);
   const [showAllWorkingFiles, setShowAllWorkingFiles] = useState(false);
-  const [committing, setCommitting] = useState(false);
-  // Synchronous guard: state updates are not visible until the next render, so
-  // two submissions in the same tick must be rejected by a ref.
-  const commitInFlight = useRef(false);
+  // Commit progress and the synchronous double-submit guard are per tab so a
+  // slow hook in one tab cannot be reset by switching to another tab.
+  const [committingTabs, setCommittingTabs] = useState<Record<string, boolean>>({});
+  const commitInFlight = useRef<Record<string, boolean>>({});
+  const committing = !!committingTabs[activeTabId];
 
   // Track the window so the panes can shrink (and later grow back) without
   // ever pushing the detail pane outside a narrow window.
@@ -252,7 +266,6 @@ export default function App() {
   );
 
   const layout = useMemo(() => computeGraphLayout(snapshot), [snapshot]);
-  const repoPath = snapshot?.path ?? null;
   const stagedCount = snapshot?.status.staged.length ?? 0;
   const hasConflicts = snapshot?.status.hasConflicts ?? false;
   const stagedSignature =
@@ -332,7 +345,11 @@ export default function App() {
     setSelectedWorkingFile(null);
     setShowAllWorkingFiles(false);
     setWorkingDiff([]);
-  }, [repoPath]);
+    setBranchDialogOpen(false);
+    setBranchStartPoint(undefined);
+    setDeleteDialog(null);
+    setFocusCommitSummary(false);
+  }, [activeTabId, repoPath]);
 
   useEffect(() => {
     if (selectedWorkingFile && !effectiveSelection) {
@@ -383,9 +400,13 @@ export default function App() {
   const runMutation = useCallback(
     async (action: (path: string) => Promise<unknown>, success?: string): Promise<boolean> => {
       if (!repoPath) return false;
+      // Capture where the mutation started: the user may switch tabs while a
+      // commit hook or remote delete is still running.
+      const originTabId = activeTabId;
+      const originPath = repoPath;
       try {
-        await action(repoPath);
-        await refresh();
+        await action(originPath);
+        await refreshTab(originTabId);
         if (success) pushToast('success', success);
         return true;
       } catch (error) {
@@ -393,12 +414,20 @@ export default function App() {
         return false;
       }
     },
-    [repoPath, refresh, pushToast],
+    [repoPath, activeTabId, refreshTab, pushToast],
   );
 
   const handleRefresh = useCallback(() => {
     void refresh();
   }, [refresh]);
+
+  const handleNewTab = useCallback(() => {
+    newTab();
+  }, [newTab]);
+
+  const handleCloseActiveTab = useCallback(() => {
+    closeTab(activeTabId);
+  }, [closeTab, activeTabId]);
 
   const handleOpen = useCallback(async () => {
     try {
@@ -407,9 +436,9 @@ export default function App() {
         multiple: false,
         title: 'Open Git repository',
       });
-      // `null` means the user cancelled: leave everything untouched.
+      // `null` means the user cancelled: leave everything untouched. The store
+      // resets detailTab only after a successful open.
       if (typeof selection !== 'string' || !selection.trim()) return;
-      setRightTab('inspector');
       await openRepo(selection.trim());
     } catch (error) {
       pushToast('error', errorMessage(error), errorDetails(error));
@@ -456,20 +485,21 @@ export default function App() {
       // Block duplicate submissions and commits during conflict resolution.
       // The composer disables its button for these cases too; this guard keeps
       // the invariant even if the handler is invoked another way.
-      if (commitInFlight.current || !repoPath || hasConflicts) return false;
-      commitInFlight.current = true;
-      setCommitting(true);
+      const tabId = activeTabId;
+      if (commitInFlight.current[tabId] || !repoPath || hasConflicts) return false;
+      commitInFlight.current[tabId] = true;
+      setCommittingTabs((prev) => ({ ...prev, [tabId]: true }));
       try {
         return await runMutation(
           (path) => api.commitChanges(path, { summary, description }),
           'Commit created.',
         );
       } finally {
-        commitInFlight.current = false;
-        setCommitting(false);
+        commitInFlight.current[tabId] = false;
+        setCommittingTabs((prev) => ({ ...prev, [tabId]: false }));
       }
     },
-    [repoPath, hasConflicts, runMutation],
+    [repoPath, activeTabId, hasConflicts, runMutation],
   );
 
   const handleCheckout = useCallback(
@@ -632,6 +662,8 @@ export default function App() {
       onNewBranch: handleNewBranch,
       onCommit: handleCommitShortcut,
       onJumpHead: handleJumpHead,
+      onNewTab: handleNewTab,
+      onCloseTab: handleCloseActiveTab,
       onToggleShortcuts: () => setShortcutsOpen((open) => !open),
       onEscape: handleEscape,
       onNavigate: moveSelection,
@@ -641,6 +673,14 @@ export default function App() {
 
   return (
     <div className="app-shell">
+      <TabBar
+        tabs={tabs}
+        activeTabId={activeTabId}
+        onSelect={selectTab}
+        onClose={closeTab}
+        onNew={handleNewTab}
+      />
+
       {loading && <div className="loading-bar" role="progressbar" aria-label="Loading" />}
 
       <TopBar
@@ -660,6 +700,7 @@ export default function App() {
         >
           <aside className="pane sidebar-pane">
             <Sidebar
+              key={activeTabId}
               snapshot={snapshot}
               selectedHash={selectedHash}
               onSelect={handleSelect}
@@ -736,6 +777,7 @@ export default function App() {
                     onSelectFile={handleSelectFile}
                   />
                   <CommitComposer
+                    key={activeTabId}
                     stagedCount={stagedCount}
                     hasConflicts={hasConflicts}
                     submitting={committing}
