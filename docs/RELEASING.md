@@ -67,10 +67,14 @@ before cutting a version.
 
 ## Unsigned builds and future signing
 
-Today the bundles are **unsigned**:
+Today the bundles are **ad-hoc signed, not notarized**:
 
-- **macOS**: the app may need **System Settings → Privacy & Security → Open
-  Anyway**, or `xattr -d com.apple.quarantine <app>` after download.
+- **macOS**: `bundle.macOS.signingIdentity` is `"-"`, so Tauri signs the whole
+  `.app` (including `_CodeSignature/CodeResources`) before making the DMG. This
+  avoids macOS reporting the app as *damaged*. Gatekeeper still does not
+  recognize an ad-hoc signature as a Developer ID, so on first launch choose
+  **System Settings → Privacy & Security → Open Anyway**, or remove quarantine
+  with `xattr -d com.apple.quarantine <app>`.
 - **Windows**: SmartScreen will warn until the installer gains reputation.
 - **Linux**: install with the distribution package manager; AppImage may need
   the FUSE runtime.
