@@ -7,6 +7,8 @@ export interface InspectorProps {
   snapshot: RepoSnapshot;
   hash: string | null;
   onSelect(hash: string): void;
+  /** Opens the spacious full-diff modal for this commit (GIT-47). */
+  onExpandDiff?: (hash: string, selectedPath: string | null, files: FileDiff[]) => void;
 }
 
 const BADGE_COLORS: Record<string, { background: string; text: string }> = {
@@ -70,7 +72,7 @@ const SECTION_TITLE_STYLE: React.CSSProperties = {
  * existing getCommitDiff command.
  */
 export const Inspector = (props: InspectorProps): React.ReactElement => {
-  const { snapshot, hash, onSelect } = props;
+  const { snapshot, hash, onSelect, onExpandDiff } = props;
 
   const commit = React.useMemo(
     () => (hash ? (snapshot?.commits ?? []).find((entry) => entry.hash === hash) ?? null : null),
@@ -298,6 +300,27 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
           >
             All files
           </button>
+          {onExpandDiff && (
+            <button
+              type="button"
+              disabled={files.length === 0}
+              onClick={() => onExpandDiff(hash, selectedFile, files)}
+              title="Open the full-size changed files diff view"
+              style={{
+                background: 'var(--button-bg, #21262d)',
+                color: 'var(--text, #c9d1d9)',
+                border: '1px solid var(--border-strong, #324054)',
+                borderRadius: 5,
+                padding: '2px 8px',
+                fontSize: 11,
+                cursor: files.length === 0 ? 'not-allowed' : 'pointer',
+                opacity: files.length === 0 ? 0.45 : 1,
+                whiteSpace: 'nowrap',
+              }}
+            >
+              ⤢ Full diff
+            </button>
+          )}
         </div>
 
         {loading && (

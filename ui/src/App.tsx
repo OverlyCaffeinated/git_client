@@ -24,6 +24,7 @@ import { ErrorToasts } from './components/ErrorToasts';
 import { ShortcutsOverlay } from './components/ShortcutsOverlay';
 import { BranchNameDialog } from './components/BranchNameDialog';
 import { ConfirmDialog } from './components/ConfirmDialog';
+import { FullDiffModal } from './components/FullDiffModal';
 import { useShortcuts } from './hooks/useShortcuts';
 
 interface ErrorLike {
@@ -246,6 +247,14 @@ export default function App() {
     staged: boolean;
   } | null>(null);
   const [showAllWorkingFiles, setShowAllWorkingFiles] = useState(false);
+
+  // Full-size changed-files diff modal (GIT-47), scoped to the active tab.
+  type FullDiffTarget = { kind: 'commit'; hash: string } | { kind: 'working' };
+  const [fullDiff, setFullDiff] = useState<FullDiffTarget | null>(null);
+  const [fullDiffFiles, setFullDiffFiles] = useState<FileDiff[]>([]);
+  const [fullDiffLoading, setFullDiffLoading] = useState(false);
+  const [fullDiffInitialPath, setFullDiffInitialPath] = useState<string | null>(null);
+  const fullDiffRequestRef = useRef(0);
   // Commit progress and the synchronous double-submit guard are per tab so a
   // slow hook in one tab cannot be reset by switching to another tab.
   const [committingTabs, setCommittingTabs] = useState<Record<string, boolean>>({});
@@ -349,6 +358,11 @@ export default function App() {
     setBranchStartPoint(undefined);
     setDeleteDialog(null);
     setFocusCommitSummary(false);
+    fullDiffRequestRef.current += 1;
+    setFullDiff(null);
+    setFullDiffFiles([]);
+    setFullDiffLoading(false);
+    setFullDiffInitialPath(null);
   }, [activeTabId, repoPath]);
 
   useEffect(() => {
@@ -609,6 +623,32 @@ export default function App() {
     setShowAllWorkingFiles(false);
   }, []);
 
+  // Inspector has already loaded this commit's diff — reuse it instead of a
+  // second IPC round trip, so the modal opens focused with no loading flash.
+  const openCommitDiff = useCallback(
+    (hash: string, selectedPath: string | null, files: FileDiff[]) => {
+      fullDiffRequestRef.current += 1;
+      setFullDiff({ kind: 'commit', hash });
+      setFullDiffFiles(files ?? []);
+      setFullDiffInitialPath(selectedPath);
+      setFullDiffLoading(false);
+    },
+    [],
+  );
+
+  const openWorkingDiff = useCallback(() => {
+    setFullDiff({ kind: 'working' });
+    setFullDiffFiles([]);
+    setFullDiffInitialPath(effectiveSelection?.path ?? null);
+  }, [effectiveSelection?.path]);
+
+  const closeFullDiff = useCallback(() => {
+    fullDiffRequestRef.current += 1;
+    setFullDiff(null);
+    setFullDiffFiles([]);
+    setFullDiffLoading(false);
+  }, []);
+
   const moveSelection = useCallback(
     (delta: number) => {
       const commits = snapshot?.commits ?? [];
@@ -641,18 +681,30 @@ export default function App() {
   // Escape is handled globally (not just on .modal-card) so it closes the
   // active dialog/overlay even when focus is on static text or document.body.
   const handleEscape = useCallback(() => {
-    if (deleteDialog) {
+    if (fullDiff) {
+      closeFullDiff();
+    } else if (deleteDialog) {
       setDeleteDialog(null);
     } else if (branchDialogOpen) {
       setBranchDialogOpen(false);
     } else {
       setShortcutsOpen(false);
     }
-  }, [deleteDialog, branchDialogOpen]);
+  }, [fullDiff, closeFullDiff, deleteDialog, branchDialogOpen]);
 
   // Background shortcuts must not fire behind an open modal or shortcuts overlay.
   // Esc stays active via handleEscape so the dialog can always be dismissed.
-  const modalsOpen = shortcutsOpen || branchDialogOpen || deleteDialog !== null;
+  const modalsOpen = shortcutsOpen || branchDialogOpen || deleteDialog !== null || fullDiff !== null;
+
+  const fullDiffTitle =
+    fullDiff?.kind === 'commit'
+      ? (() => {
+          const commit = snapshot?.commits.find((entry) => entry.hash === fullDiff.hash);
+          return `${commit?.shortHash ?? fullDiff.hash.slice(0, 7)} — ${commit?.subject ?? 'Commit'}`;
+        })()
+      : 'Working tree changes';
+  const fullDiffSubtitle =
+    fullDiff?.kind === 'commit' ? `Commit ${fullDiff.hash}` : (repoPath ?? undefined);
 
   useShortcuts(
     {
@@ -764,9 +816,25 @@ export default function App() {
             <div className="pane-body">
               {rightTab === 'inspector' ? (
                 // Inspector already loads and renders the selected commit's diff.
-                <Inspector snapshot={snapshot} hash={selectedHash} onSelect={handleSelect} />
+                <Inspector
+                  snapshot={snapshot}
+                  hash={selectedHash}
+                  onSelect={handleSelect}
+                  onExpandDiff={openCommitDiff}
+                />
               ) : (
                 <div className="changes-stack">
+                  <div className="changes-full-diff-bar">
+                    <button
+                      type="button"
+                      className="btn btn--ghost btn--small"
+                      disabled={workingDiff.length === 0}
+                      onClick={openWorkingDiff}
+                      title="Open working-tree diffs in the full-size viewer"
+                    >
+                      ⤢ Full diff
+                    </button>
+                  </div>
                   <StagingPanel
                     key={snapshot.path}
                     snapshot={snapshot}
@@ -812,6 +880,17 @@ export default function App() {
 
       <ErrorToasts toasts={toasts} onDismiss={dismissToast} />
       <ShortcutsOverlay open={shortcutsOpen} onClose={closeShortcuts} />
+      {fullDiff && (
+        <FullDiffModal
+          open
+          title={fullDiffTitle}
+          subtitle={fullDiffSubtitle}
+          files={fullDiff.kind === 'working' ? workingDiff : fullDiffFiles}
+          loading={fullDiff.kind === 'working' ? diffLoading : fullDiffLoading}
+          initialPath={fullDiffInitialPath}
+          onClose={closeFullDiff}
+        />
+      )}
 
       {branchDialogOpen && (
         <BranchNameDialog
