@@ -73,7 +73,7 @@ export function useShortcuts(handlers: ShortcutHandlers): void {
 
       // Requiring !shiftKey keeps browser/OS chords (Cmd+Shift+R, Cmd+Shift+O,
       // ...) out of the single-key mod actions.
-      if (mod && !event.shiftKey && !event.altKey) {
+      if (mod && !event.shiftKey && !event.altKey && !(isMac ? event.ctrlKey : event.metaKey)) {
         switch (event.key.toLowerCase()) {
           case 'o':
             event.preventDefault();
@@ -100,7 +100,7 @@ export function useShortcuts(handlers: ShortcutHandlers): void {
         }
       }
 
-      if (event.key === '?' || (event.key === '/' && event.shiftKey)) {
+      if (!event.ctrlKey && !event.metaKey && !event.altKey && (event.key === '?' || (event.key === '/' && event.shiftKey))) {
         event.preventDefault();
         current.onToggleShortcuts?.();
         return;
@@ -108,7 +108,7 @@ export function useShortcuts(handlers: ShortcutHandlers): void {
 
       // On macOS `mod` is Cmd only; check Ctrl explicitly as well so Ctrl+J /
       // Ctrl+K (browser downloads / search) never move the commit selection.
-      if (!event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
         if (event.key === 'ArrowDown' || event.key.toLowerCase() === 'j') {
           event.preventDefault();
           current.onNavigate?.(1);
