@@ -38,7 +38,9 @@ impl GitRepo {
             let path = String::from_utf8_lossy(&record[3..]).into_owned();
 
             let mut old_path = None;
-            if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            // `git status --porcelain=v1 -z` emits the original path only when
+            // X (the index status) is R or C. Y never carries a second path.
+            if matches!(x, 'R' | 'C') {
                 if let Some(original) = records.get(index) {
                     old_path = Some(String::from_utf8_lossy(original).into_owned());
                     index += 1;
@@ -62,7 +64,7 @@ impl GitRepo {
             if x != ' ' && x != '?' {
                 result.staged.push(FileChange {
                     path: path.clone(),
-                    old_path: old_path.clone(),
+                    old_path,
                     status: if conflict {
                         FileStatus::Conflict
                     } else {
@@ -73,7 +75,9 @@ impl GitRepo {
             if y != ' ' && y != '?' {
                 result.unstaged.push(FileChange {
                     path,
-                    old_path,
+                    // The rename source belongs to the index (staged) entry;
+                    // a later work-tree edit does not rename the file again.
+                    old_path: None,
                     status: if conflict {
                         FileStatus::Conflict
                     } else {
@@ -245,6 +249,44 @@ mod tests {
         assert_eq!(status.staged[0].path, "after.txt");
         assert_eq!(status.staged[0].old_path.as_deref(), Some("before.txt"));
         assert_eq!(status.staged[0].status, FileStatus::Renamed);
+    }
+
+    #[test]
+    fn staged_rename_with_unstaged_edit_has_no_old_path_on_unstaged_entry() {
+        let t = TestRepo::new();
+        t.write("before.txt", b"content\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "base"]);
+
+        // `RM`: the rename is staged, then the renamed file is edited again.
+        // -z emits `RM after.txt\0before.txt\0`, so only the staged entry
+        // owns the original path. The next record must still be parsed.
+        fs::rename(t.dir.join("before.txt"), t.dir.join("after.txt")).expect("rename");
+        t.git(&["add", "-A"]);
+        t.write("after.txt", b"edited after rename\n");
+        t.write("extra.txt", b"extra\n");
+        t.git(&["add", "extra.txt"]);
+
+        let status = t.repo.worktree_status().expect("status");
+        assert!(!status.has_conflicts);
+
+        assert_eq!(status.staged.len(), 2);
+        let renamed = status
+            .staged
+            .iter()
+            .find(|change| change.path == "after.txt")
+            .expect("staged rename");
+        assert_eq!(renamed.old_path.as_deref(), Some("before.txt"));
+        assert_eq!(renamed.status, FileStatus::Renamed);
+        assert!(status
+            .staged
+            .iter()
+            .any(|change| change.path == "extra.txt" && change.old_path.is_none()));
+
+        assert_eq!(status.unstaged.len(), 1);
+        assert_eq!(status.unstaged[0].path, "after.txt");
+        assert_eq!(status.unstaged[0].old_path, None);
+        assert_eq!(status.unstaged[0].status, FileStatus::Modified);
     }
 
     #[test]
