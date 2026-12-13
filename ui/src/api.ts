@@ -45,7 +45,7 @@ export const deleteBranch = (
 ): Promise<RepoSnapshot> =>
   invoke('delete_branch', { path, name, force, deleteRemote });
 
-/** Remote sync (GIT-50): each command returns a fresh snapshot. */
+/** Remote sync (GIT-49/50/51): each command returns a fresh snapshot. */
 export const fetchRemote = (path: string): Promise<RepoSnapshot> =>
   invoke('fetch_remote', { path });
 
