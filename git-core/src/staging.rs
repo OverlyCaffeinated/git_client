@@ -89,11 +89,17 @@ impl GitRepo {
     /// because Git does not include them in a normal `git diff`.
     pub fn working_diff(&self, staged: bool) -> Result<Vec<FileDiff>> {
         let mut args: Vec<&str> = vec![
+            // Keep paths and prefixes predictable regardless of the user's
+            // diff.mnemonicPrefix / diff.noprefix / core.quotePath settings.
+            "-c",
+            "core.quotePath=false",
             "diff",
             "--no-color",
             "--no-ext-diff",
             "--find-renames",
             "--full-index",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
         ];
         if staged {
             args.push("--cached");
@@ -764,5 +770,37 @@ mod tests {
             .lines
             .iter()
             .all(|l| l.content.len() == line_bytes));
+    }
+
+    #[test]
+    fn working_diff_ignores_user_prefix_and_quoting_config() {
+        let t = TestRepo::new();
+        t.git(&["config", "diff.mnemonicPrefix", "true"]);
+        t.git(&["config", "diff.noprefix", "true"]);
+        t.git(&["config", "core.quotePath", "true"]);
+        t.write("file.txt", b"base\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "base"]);
+
+        t.write("file.txt", b"working\n");
+        let diff = t.repo.working_diff(false).expect("working diff");
+        assert_eq!(diff.len(), 1);
+        assert_eq!(diff[0].path, "file.txt");
+        let text: String = diff[0]
+            .hunks
+            .iter()
+            .flat_map(|h| h.lines.iter())
+            .map(|l| {
+                let marker = match l.origin {
+                    LineOrigin::Context => ' ',
+                    LineOrigin::Deletion => '-',
+                    LineOrigin::Addition => '+',
+                };
+                format!("{marker}{}", l.content)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("+working"), "{text}");
+        assert!(text.contains("-base"), "{text}");
     }
 }

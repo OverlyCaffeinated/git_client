@@ -85,10 +85,30 @@ pub fn parse_git_timestamp(raw: &str) -> i64 {
         .next()
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
-    secs * 1000
+    secs.saturating_mul(1000)
 }
 
 /// Shorten a full hash to the standard 7 characters.
 pub fn short_hash(hash: &str) -> String {
     hash.chars().take(7).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_git_timestamp_converts_seconds_to_millis() {
+        assert_eq!(parse_git_timestamp("1712345678 +0200"), 1_712_345_678_000);
+        assert_eq!(parse_git_timestamp("0 +0000"), 0);
+    }
+
+    #[test]
+    fn parse_git_timestamp_saturates_on_oversized_values() {
+        // Debug builds panic on integer overflow; clamp to i64::MAX instead.
+        let huge = format!("{} +0000", i64::MAX);
+        assert_eq!(parse_git_timestamp(&huge), i64::MAX);
+        let very_negative = format!("{} +0000", i64::MIN);
+        assert_eq!(parse_git_timestamp(&very_negative), i64::MIN);
+    }
 }
