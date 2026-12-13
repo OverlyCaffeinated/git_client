@@ -1,6 +1,7 @@
 import * as React from 'react';
 import type { CommitSummary, GraphLayout, RepoSnapshot } from '../types';
 import { GraphCanvas, GRAPH_ROW_HEIGHT, graphContentWidth } from './GraphCanvas';
+import { computeWindowBounds } from './graphWindow';
 
 export interface TimelineProps {
   snapshot: RepoSnapshot;
@@ -70,7 +71,14 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
     return widest;
   }, [layout, rows]);
 
+  const total = rows.length;
+  const repoKey = snapshot?.path || snapshot?.root || '';
+
+  // The empty state does not mount `scrollRef`, so this must re-run when rows
+  // appear (first commit) or when another repo is opened. Otherwise the
+  // viewport stays at its 600px default and the lower timeline never renders.
   React.useEffect(() => {
+    if (total === 0) return;
     const element = scrollRef.current;
     if (!element) return;
     const measure = () => setViewportHeight(element.clientHeight || 600);
@@ -82,7 +90,14 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
     }
     window.addEventListener('resize', measure);
     return () => window.removeEventListener('resize', measure);
-  }, []);
+  }, [total, repoKey]);
+
+  // A different repository starts at the top of its history.
+  React.useEffect(() => {
+    const element = scrollRef.current;
+    if (element) element.scrollTop = 0;
+    setScrollTop(0);
+  }, [repoKey]);
 
   // Keep the selected row visible without relying on browser-level
   // scrollIntoView, which would also scroll ancestors of this pane.
@@ -101,9 +116,6 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
     }
   }, [selectedHash, indexByHash]);
 
-  const total = rows.length;
-  const graphWidth = graphContentWidth(graphMaxLane);
-
   if (total === 0) {
     return (
       <div
@@ -115,9 +127,16 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
     );
   }
 
-  const start = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
-  const end = Math.min(total, Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT) + OVERSCAN);
+  const { start, end } = computeWindowBounds(
+    total,
+    scrollTop,
+    viewportHeight,
+    OVERSCAN,
+    ROW_HEIGHT,
+  );
   const visible = rows.slice(start, end);
+  const graphWidth = graphContentWidth(graphMaxLane);
+  const windowHeight = (end - start) * ROW_HEIGHT;
 
   return (
     <div
@@ -167,31 +186,13 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
                   alignItems: 'center',
                   boxSizing: 'border-box',
                   cursor: 'pointer',
+                  paddingLeft: graphWidth,
                   background: selected
                     ? 'var(--row-selected-bg, rgba(88, 166, 255, 0.14))'
                     : undefined,
                   borderBottom: '1px solid var(--row-border, rgba(139, 148, 158, 0.1))',
                 }}
               >
-                <div
-                  className="timeline-graph"
-                  style={{
-                    flex: `0 0 ${graphWidth}px`,
-                    width: graphWidth,
-                    height: ROW_HEIGHT,
-                    overflow: 'visible',
-                    pointerEvents: 'none',
-                  }}
-                >
-                  <GraphCanvas
-                    layout={{ rows: [row], maxLane: graphMaxLane }}
-                    commits={snapshot.commits}
-                    decorations={snapshot.decorations}
-                    selectedHash={selectedHash}
-                    maxLane={graphMaxLane}
-                  />
-                </div>
-
                 <div
                   className="timeline-meta"
                   style={{
@@ -255,6 +256,33 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
               </div>
             );
           })}
+
+          {/* ONE graph over the whole window: parent indices and pass-through
+           * rails stay correct across rows. Rows remain clickable through the
+           * SVG; ref pills opt back in so their `<title>` tooltips work. */}
+          <div
+            className="timeline-graph"
+            style={{
+              position: 'absolute',
+              top: 0,
+              left: 0,
+              width: graphWidth,
+              height: windowHeight,
+              pointerEvents: 'none',
+              zIndex: 1,
+            }}
+          >
+            <GraphCanvas
+              layout={layout}
+              commits={snapshot.commits}
+              decorations={snapshot.decorations}
+              selectedHash={selectedHash}
+              maxLane={graphMaxLane}
+              startIndex={start}
+              endIndex={end}
+              onSelect={onSelect}
+            />
+          </div>
         </div>
       </div>
     </div>

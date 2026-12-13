@@ -417,8 +417,8 @@ body.is-resizing * {
 .context-item--danger:hover { background: var(--red-soft); }
 
 /* ---------- Center: timeline + graph ---------- */
-/* Timeline owns its own scrolling and renders one small GraphCanvas per row;
-   do not restyle those SVGs as a sticky full-height column. */
+/* Timeline owns its own scrolling and renders one GraphCanvas over the visible
+   row window; do not restyle that SVG as a sticky full-height column. */
 .timeline-scroll { min-height: 0; }
 .graph-canvas { display: block; flex: 0 0 auto; }
 .graph-canvas-empty { fill: var(--text-dim); font-family: var(--mono); font-size: 11px; }
