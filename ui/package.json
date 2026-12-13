@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test": "node tests/graphWindow.test.ts"
+    "test": "esbuild tests/graphWindow.test.ts --bundle --platform=node --format=cjs --outfile=tests/.graphWindow.test.cjs --log-level=error && node tests/.graphWindow.test.cjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",
@@ -19,6 +19,7 @@
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.4",
+    "esbuild": "^0.21.5",
     "typescript": "^5.7.3",
     "vite": "^5.4.11"
   }
