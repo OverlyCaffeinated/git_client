@@ -344,21 +344,26 @@ export default function App() {
     [runMutation],
   );
 
-  const handleNewBranch = useCallback(() => {
-    if (!repoPath) return;
-    const answer = window.prompt('New branch name');
-    const name = answer?.trim();
-    if (!name) return;
-    void runMutation(
-      (path) =>
-        api.createBranch(path, {
-          name,
-          startPoint: selectedHash ?? null,
-          checkout: true,
-        }),
-      `Created branch ${name}.`,
-    );
-  }, [repoPath, runMutation, selectedHash]);
+  const handleNewBranch = useCallback(
+    (startPoint?: string | null) => {
+      if (!repoPath) return;
+      const answer = window.prompt('New branch name');
+      const name = answer?.trim();
+      if (!name) return;
+      // Sidebar row/menu actions provide the clicked ref; Cmd/Ctrl+B calls
+      // this with no arguments and falls back to the selected timeline commit.
+      void runMutation(
+        (path) =>
+          api.createBranch(path, {
+            name,
+            startPoint: startPoint ?? selectedHash ?? null,
+            checkout: true,
+          }),
+        `Created branch ${name}.`,
+      );
+    },
+    [repoPath, runMutation, selectedHash],
+  );
 
   const handleDelete = useCallback(
     (name: string) => {
