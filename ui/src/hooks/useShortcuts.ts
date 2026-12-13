@@ -47,8 +47,13 @@ function isEditableTarget(target: EventTarget | null): boolean {
  * Mod shortcuts require the exact Mod (no Shift/Alt) combination, and plain
  * navigation keys require no modifier at all, so browser/OS chords such as
  * Cmd+Shift+R or Ctrl+J are never hijacked.
+ *
+ * When `enabled` is false (either via the second argument or `handlers.enabled`,
+ * e.g. when a modal or shortcuts overlay is open) every shortcut except Esc is
+ * suppressed so background actions cannot fire behind a dialog. Esc remains
+ * active so the active dialog can still be dismissed.
  */
-export function useShortcuts(handlers: ShortcutHandlers): void {
+export function useShortcuts(handlers: ShortcutHandlers, enabled = true): void {
   const handlersRef = useRef(handlers);
   handlersRef.current = handlers;
   const isMac = useRef(detectMac()).current;
@@ -57,14 +62,15 @@ export function useShortcuts(handlers: ShortcutHandlers): void {
     const handleKeyDown = (event: KeyboardEvent) => {
       const current = handlersRef.current;
 
-      // Esc works everywhere, including inside fields and with a modal open.
+      // Esc works everywhere, including inside fields and while shortcuts
+      // are otherwise disabled, so a modal can always be dismissed.
       if (event.key === 'Escape') {
         current.onEscape?.();
         return;
       }
 
-      // A modal (e.g. the shortcuts cheat sheet) owns the keyboard while open.
-      if (current.enabled === false) return;
+      // A modal (e.g. shortcuts cheat sheet or branch dialog) owns the keyboard while open.
+      if (!enabled || current.enabled === false) return;
 
       // Never hijack typing. Navigation and '?' must reach the field normally.
       if (isEditableTarget(event.target)) return;
@@ -124,7 +130,7 @@ export function useShortcuts(handlers: ShortcutHandlers): void {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isMac]);
+  }, [isMac, enabled]);
 }
 
 export default useShortcuts;

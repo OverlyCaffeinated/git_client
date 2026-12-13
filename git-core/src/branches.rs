@@ -9,7 +9,7 @@ use std::path::Path;
 
 use crate::error::{GitError, GitErrorKind, Result};
 use crate::model::{BranchInfo, BranchOptions, RemoteBranchInfo, TagInfo};
-use crate::util::{run_git, run_git_checked, run_git_text};
+use crate::util::{run_git, run_git_checked, run_git_text, run_git_text_c_locale};
 use crate::GitRepo;
 
 /// Unit separator used in `for-each-ref` formats. Branch, tag and remote names
@@ -17,22 +17,28 @@ use crate::GitRepo;
 const UNIT: char = '\u{1f}';
 
 /// Short name of the checked-out branch, or `None` for a detached/unborn HEAD.
+/// Strip `refs/heads/` ourselves: `--short` returns `heads/<name>` when a tag
+/// shares the branch name, which would break every name-keyed operation.
 fn current_branch(root: &Path) -> Option<String> {
-    run_git_checked(root, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+    let full = run_git_checked(root, ["symbolic-ref", "--quiet", "HEAD"])
         .ok()
         .filter(|out| out.status.success())
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|name| !name.is_empty())?;
+    full.strip_prefix("refs/heads/")
         .filter(|name| !name.is_empty())
+        .map(str::to_string)
 }
 
-/// Configured upstream (`origin/main`) of a local branch, if any.
+/// Full ref name of the configured upstream
+/// (`refs/remotes/origin/main`), if any. Keeping the full ref avoids
+/// branch/tag ambiguity in downstream `rev-list` calls.
 fn upstream_of(root: &Path, branch: &str) -> Option<String> {
     let spec = format!("{}@{{upstream}}", branch);
     run_git_checked(
         root,
         [
             "rev-parse",
-            "--abbrev-ref",
             "--quiet",
             "--symbolic-full-name",
             spec.as_str(),
@@ -42,6 +48,14 @@ fn upstream_of(root: &Path, branch: &str) -> Option<String> {
     .filter(|out| out.status.success())
     .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
     .filter(|name| !name.is_empty())
+}
+
+/// Short display name for a full ref (`refs/remotes/origin/main` ->
+/// `origin/main`).
+fn short_ref_name(full: &str) -> &str {
+    full.strip_prefix("refs/remotes/")
+        .or_else(|| full.strip_prefix("refs/heads/"))
+        .unwrap_or(full)
 }
 
 /// Resolve a rev to a full object id without raising an error.
@@ -68,20 +82,26 @@ fn is_ancestor(root: &Path, ancestor: &str, descendant: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Count commits selected by a rev range; malformed/failing ranges count as 0.
-fn count_commits(root: &Path, range: &str) -> usize {
-    run_git_text(root, ["rev-list", "--count", range])
+/// Count commits selected by a rev range; a malformed/failing range (e.g. an
+/// unborn/orphan `HEAD`) is `None` and must never be mistaken for "merged".
+///
+/// Callers pass full refnames (e.g. `HEAD..refs/heads/foo`) and the trailing
+/// `--` keeps a same-named worktree path from being interpreted as a pathspec.
+fn count_commits(root: &Path, range: &str) -> Option<usize> {
+    run_git_text(root, ["rev-list", "--count", range, "--"])
+        .ok()?
+        .trim()
+        .parse::<usize>()
         .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or(0)
 }
 
 /// (ahead, behind) between any two revs: left-only commits, right-only commits.
+/// Both revs should be full refnames; `--` closes the revision list.
 fn ahead_behind_between(root: &Path, left: &str, right: &str) -> (usize, usize) {
     let range = format!("{}...{}", left, right);
     let raw = match run_git_text(
         root,
-        ["rev-list", "--left-right", "--count", range.as_str()],
+        ["rev-list", "--left-right", "--count", range.as_str(), "--"],
     ) {
         Ok(raw) => raw,
         Err(_) => return (0, 0),
@@ -96,6 +116,24 @@ fn ahead_behind_between(root: &Path, left: &str, right: &str) -> (usize, usize) 
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
     (ahead, behind)
+}
+
+/// Parse `%(upstream:track)` output such as `[ahead 2, behind 1]` (or the
+/// single-sided / `[gone]` variants) into (ahead, behind).
+fn parse_track_counts(raw: &str) -> (usize, usize) {
+    fn count_for(raw: &str, label: &str) -> usize {
+        let Some(start) = raw.find(label) else {
+            return 0;
+        };
+        raw[start + label.len()..]
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .unwrap_or(0)
+    }
+    (count_for(raw, "ahead"), count_for(raw, "behind"))
 }
 
 /// Reject blank names, leading dashes (option injection) and anything git's
@@ -159,19 +197,25 @@ fn split_remote_short(short: &str, remotes: &[String]) -> Option<(String, String
 fn matching_remote_ref(root: &Path, branch: &str) -> Option<(String, String)> {
     let remotes = remote_names(root);
     if let Some(upstream) = upstream_of(root, branch) {
-        if let Some((remote, remote_branch)) = split_remote_short(&upstream, &remotes) {
+        if let Some((remote, remote_branch)) =
+            split_remote_short(short_ref_name(&upstream), &remotes)
+        {
             if !remote.is_empty() && !remote_branch.is_empty() {
                 return Some((remote, remote_branch));
             }
         }
     }
+    // `%(refname:short)` may return `remotes/<remote>/<branch>` when a tag or
+    // branch shares the name. Use the full refname and strip the prefix here.
     let raw = run_git_text(
         root,
-        ["for-each-ref", "--format=%(refname:short)", "refs/remotes/"],
+        ["for-each-ref", "--format=%(refname)", "refs/remotes/"],
     )
     .ok()?;
     for line in raw.lines() {
-        let short = line.trim();
+        let Some(short) = line.trim().strip_prefix("refs/remotes/") else {
+            continue;
+        };
         if short.is_empty() || short.ends_with("/HEAD") {
             continue;
         }
@@ -188,18 +232,31 @@ impl GitRepo {
     /// Local branches with tracking status and merge/ahead information.
     pub fn list_branches(&self) -> Result<Vec<BranchInfo>> {
         let root = self.root();
-        let format =
-            format!("--format=%(refname:short)%1f%(objectname)%1f%(upstream:short)%1f%(HEAD)");
-        let raw = run_git_text(root, ["for-each-ref", format.as_str(), "refs/heads/"])?;
+        // `%(refname:short)` returns `heads/<name>` when a branch and a tag
+        // share a name, which breaks every operation keyed by that name. Use
+        // the full refname and strip the known prefix ourselves.
+        // `%(upstream:track)` supplies ahead/behind directly, removing one
+        // `rev-list` subprocess per tracked branch. Git localizes that text,
+        // so this call forces a C locale (see `run_git_text_c_locale`).
+        // `%(upstream)` keeps the full ref; `%(upstream:short)` would emit
+        // `remotes/<remote>/<branch>` on a name collision with a tag.
+        let format = format!(
+            "--format=%(refname)%1f%(objectname)%1f%(upstream)%1f%(upstream:track)%1f%(HEAD)"
+        );
+        let raw =
+            run_git_text_c_locale(root, ["for-each-ref", format.as_str(), "refs/heads/"])?;
 
         let mut branches = Vec::new();
         for line in raw.lines() {
             let fields: Vec<&str> = line.split(UNIT).collect();
-            if fields.len() < 4 {
+            if fields.len() < 5 {
                 // Never let a malformed record invent a branch in the UI.
                 continue;
             }
-            let name = fields[0].trim();
+            let full_ref = fields[0].trim();
+            let Some(name) = full_ref.strip_prefix("refs/heads/") else {
+                continue;
+            };
             if name.is_empty() {
                 continue;
             }
@@ -211,21 +268,20 @@ impl GitRepo {
             let upstream = if fields[2].is_empty() {
                 None
             } else {
-                Some(fields[2].trim().to_string())
+                Some(short_ref_name(fields[2].trim()).to_string())
             };
-            let is_active = fields[3].trim() == "*";
+            let (ahead, behind) = parse_track_counts(fields[3]);
+            let is_active = fields[4].trim() == "*";
 
-            let (ahead, behind) = match upstream.as_deref() {
-                Some(upstream) => ahead_behind_between(root, name, upstream),
-                None => (0, 0),
-            };
-            let is_merged = tip
-                .as_deref()
-                .map(|tip| is_ancestor(root, tip, "HEAD"))
-                .unwrap_or(false);
-            let unmerged_count = match tip {
-                Some(_) => count_commits(root, &format!("HEAD..{}", name)),
-                None => 0,
+            // `HEAD..<branch>` is empty exactly when the branch tip is an
+            // ancestor of HEAD. A failed range (unborn/orphan HEAD or any
+            // rev-list error) is *not* merged; only Some(0) proves ancestry.
+            let (is_merged, unmerged_count) = match tip {
+                Some(_) => match count_commits(root, &format!("HEAD..{}", full_ref)) {
+                    Some(count) => (count == 0, count),
+                    None => (false, 0),
+                },
+                None => (false, 0),
             };
 
             branches.push(BranchInfo {
@@ -287,12 +343,11 @@ impl GitRepo {
     /// Tags with their peeled commit. `annotated` is decided by the object type
     /// of the tag ref (`tag` vs `commit`).
     pub fn list_tags(&self) -> Result<Vec<TagInfo>> {
-        let root = self.root();
         let raw = run_git_text(
-            root,
+            self.root(),
             [
                 "for-each-ref",
-                "--format=%(refname:short)%1f%(objectname)%1f%(*objectname)",
+                "--format=%(refname)%1f%(objectname)%1f%(*objectname)%1f%(objecttype)",
                 "refs/tags/",
             ],
         )?;
@@ -300,28 +355,30 @@ impl GitRepo {
         let mut tags = Vec::new();
         for line in raw.lines() {
             let fields: Vec<&str> = line.split(UNIT).collect();
-            if fields.len() < 2 {
+            if fields.len() < 4 {
                 continue;
             }
-            let name = fields[0].trim();
+            // Full refnames avoid `tags/<name>` when a tag and branch collide.
+            let Some(name) = fields[0].trim().strip_prefix("refs/tags/") else {
+                continue;
+            };
             if name.is_empty() {
                 continue;
             }
             let object = fields[1].trim();
             // Annotated tags peel to a commit; lightweight tags have no peeled
             // entry and already point at the object we want.
-            let target = if fields.len() > 2 && !fields[2].trim().is_empty() {
-                fields[2].trim()
-            } else {
+            let target = if fields[2].trim().is_empty() {
                 object
+            } else {
+                fields[2].trim()
             };
-            let ref_name = format!("refs/tags/{}", name);
-            let object_type =
-                run_git_text(root, ["cat-file", "-t", ref_name.as_str()]).unwrap_or_default();
             tags.push(TagInfo {
                 name: name.to_string(),
                 target_hash: target.to_string(),
-                annotated: object_type == "tag",
+                // `%(objecttype)` comes from the same for-each-ref call, so no
+                // `cat-file -t` subprocess is needed per tag.
+                annotated: fields[3].trim() == "tag",
             });
         }
         Ok(tags)
@@ -337,7 +394,8 @@ impl GitRepo {
         let Some(upstream) = upstream_of(root, &branch) else {
             return Ok((0, 0));
         };
-        Ok(ahead_behind_between(root, &branch, &upstream))
+        let full_branch = format!("refs/heads/{}", branch);
+        Ok(ahead_behind_between(root, &full_branch, &upstream))
     }
 
     /// Switch to a local branch. Checkout conflicts are translated by
@@ -349,7 +407,20 @@ impl GitRepo {
                 "Choose a branch to switch to.",
             ));
         }
-        run_git(self.root(), ["checkout", name])?;
+        let root = self.root();
+        let full_ref = format!("refs/heads/{}", name);
+        // Verify an actual local branch exists *before* touching the worktree.
+        // `git checkout <name>` otherwise treats a same-named worktree file as
+        // a path and silently overwrites uncommitted edits to it.
+        if !ref_exists(root, &full_ref) {
+            return Err(GitError::new(
+                GitErrorKind::BranchNotFound,
+                format!("Branch '{}' no longer exists.", name),
+            ));
+        }
+        // `switch` only accepts branches, so a same-named file/directory can
+        // never be mistaken for a pathspec; `--` makes that intent explicit.
+        run_git(root, ["switch", "--", name])?;
         Ok(())
     }
 
@@ -384,9 +455,16 @@ impl GitRepo {
             ));
         }
 
-        run_git(root, ["branch", opts.name.as_str(), start_point])?;
         if opts.checkout {
-            run_git(root, ["checkout", opts.name.as_str()])?;
+            // Atomic: the branch is created only if the checkout succeeds, so
+            // a conflicting worktree never leaves a stray branch behind. The
+            // trailing `--` disambiguates a branch from a same-named path.
+            run_git(
+                root,
+                ["checkout", "-b", opts.name.as_str(), start_point, "--"],
+            )?;
+        } else {
+            run_git(root, ["branch", opts.name.as_str(), start_point])?;
         }
         Ok(())
     }
@@ -426,7 +504,8 @@ impl GitRepo {
 
         let merged = is_ancestor(root, &tip, "HEAD");
         if !merged && !force {
-            let unmerged_count = count_commits(root, &format!("HEAD..{}", full_ref));
+            let unmerged_count = count_commits(root, &format!("HEAD..{}", full_ref))
+                .unwrap_or(0);
             return Err(GitError::with_details(
                 GitErrorKind::Unmerged,
                 format!(
@@ -620,6 +699,43 @@ mod tests {
     }
 
     #[test]
+    fn count_commits_distinguishes_empty_range_from_failure() {
+        let tmp = TempRepo::new();
+        let base = tmp.commit("a.txt", "a\n", "base");
+        let root = tmp.path.as_path();
+
+        assert_eq!(count_commits(root, "HEAD..refs/heads/main"), Some(0));
+        assert_eq!(count_commits(root, &format!("{}..HEAD", base)), Some(0));
+        assert_eq!(count_commits(root, "HEAD..refs/heads/missing"), None);
+        assert_eq!(count_commits(root, "no-such-rev..HEAD"), None);
+    }
+
+    #[test]
+    fn unborn_orphan_head_never_marks_existing_branches_merged() {
+        let tmp = TempRepo::new();
+        tmp.commit("a.txt", "a\n", "base");
+        // An orphan checkout has an unborn HEAD while other branches remain.
+        tmp.git(&["checkout", "-q", "--orphan", "orphan"]);
+        tmp.git(&["rm", "-q", "-rf", "."]);
+        assert_eq!(tmp.git(&["symbolic-ref", "HEAD"]), "refs/heads/orphan");
+
+        let branches = tmp
+            .repo()
+            .list_branches()
+            .expect("list branches with an unborn HEAD");
+        let main = branches
+            .iter()
+            .find(|b| b.name == "main")
+            .expect("existing main branch");
+        assert!(
+            !main.is_merged,
+            "a failing rev-list must not be reported as merged: {main:?}"
+        );
+        assert_eq!(main.unmerged_count, 0);
+        assert!(branches.iter().all(|b| !b.is_merged));
+    }
+
+    #[test]
     fn unmerged_branch_is_blocked_until_force() {
         let tmp = TempRepo::new();
         tmp.commit("base.txt", "base\n", "base");
@@ -722,6 +838,201 @@ mod tests {
 
         let err = repo.checkout_branch("missing").expect_err("missing branch");
         assert_eq!(err.kind, GitErrorKind::BranchNotFound);
+    }
+
+    #[test]
+    fn checkout_branch_missing_ref_preserves_worktree_edits() {
+        let tmp = TempRepo::new();
+        tmp.commit("docs", "tracked\n", "base");
+        let repo = tmp.repo();
+
+        // A worktree file named like the requested branch must never be
+        // treated as a checkout path (which would discard local edits).
+        fs::write(tmp.path.join("docs"), "uncommitted\n").expect("dirty file");
+        let err = repo
+            .checkout_branch("docs")
+            .expect_err("a worktree file is not a branch");
+        assert_eq!(err.kind, GitErrorKind::BranchNotFound);
+        assert_eq!(
+            fs::read_to_string(tmp.path.join("docs")).expect("read file"),
+            "uncommitted\n",
+            "uncommitted edits must never be overwritten"
+        );
+    }
+
+    #[test]
+    fn checkout_branch_disambiguates_branch_from_worktree_file() {
+        let tmp = TempRepo::new();
+        tmp.commit("docs", "tracked\n", "base");
+        tmp.git(&["checkout", "-q", "-b", "docs"]);
+        tmp.git(&["checkout", "-q", "main"]);
+        let repo = tmp.repo();
+
+        // A branch and a tracked file share the name; the branch must win.
+        repo.checkout_branch("docs")
+            .expect("switch to the docs branch");
+        assert_eq!(tmp.git(&["rev-parse", "--abbrev-ref", "HEAD"]), "docs");
+    }
+
+    #[test]
+    fn create_branch_checkout_is_atomic() {
+        let tmp = TempRepo::new();
+        let first = tmp.commit("a.txt", "one\n", "first");
+        tmp.commit("a.txt", "two\n", "second");
+        fs::write(tmp.path.join("a.txt"), "dirty\n").expect("dirty file");
+        let repo = tmp.repo();
+
+        let err = repo
+            .create_branch(&BranchOptions {
+                name: "atomic".into(),
+                start_point: Some(first),
+                checkout: true,
+            })
+            .expect_err("conflicting local edits must block checkout");
+        assert!(
+            err.details.is_some(),
+            "raw git output should be retained: {err:?}"
+        );
+        assert!(
+            !tmp.has_ref("refs/heads/atomic"),
+            "a failed checkout must not leave a stray branch"
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path.join("a.txt")).expect("read file"),
+            "dirty\n"
+        );
+
+        // The successful path still creates and checks out the branch.
+        repo.create_branch(&BranchOptions {
+            name: "atomic-ok".into(),
+            start_point: None,
+            checkout: true,
+        })
+        .expect("create and checkout at HEAD");
+        assert_eq!(tmp.git(&["rev-parse", "--abbrev-ref", "HEAD"]), "atomic-ok");
+        assert_eq!(
+            tmp.git(&["rev-parse", "HEAD"]),
+            tmp.git(&["rev-parse", "refs/heads/main"])
+        );
+    }
+
+    #[test]
+    fn branch_and_tag_name_collision_are_listed_with_plain_names() {
+        let tmp = TempRepo::new();
+        let first = tmp.commit("a.txt", "a\n", "base");
+        tmp.git(&["branch", "docs"]);
+        tmp.git(&["tag", "docs"]);
+        tmp.commit("b.txt", "b\n", "second");
+        let repo = tmp.repo();
+
+        let branches = repo.list_branches().expect("list branches");
+        let docs = branches
+            .iter()
+            .find(|b| b.name == "docs")
+            .expect("docs branch");
+        assert!(
+            !branches.iter().any(|b| b.name == "heads/docs"),
+            "refname:short leaked into branch names: {branches:?}"
+        );
+        assert_eq!(docs.tip_hash.as_deref(), Some(first.as_str()));
+        assert_eq!(docs.unmerged_count, 0);
+        assert!(docs.is_merged);
+
+        let tags = repo.list_tags().expect("list tags");
+        let tag = tags.iter().find(|t| t.name == "docs").expect("docs tag");
+        assert!(
+            !tags.iter().any(|t| t.name == "tags/docs"),
+            "refname:short leaked into tag names: {tags:?}"
+        );
+        assert_eq!(tag.target_hash, first);
+        assert!(!tag.annotated);
+
+        // Operations keyed by the plain name still work with both refs around.
+        repo.checkout_branch("docs")
+            .expect("checkout colliding branch");
+        // `--short`/`--abbrev-ref` would itself disambiguate to `heads/docs`.
+        assert_eq!(tmp.git(&["symbolic-ref", "HEAD"]), "refs/heads/docs");
+        let active = repo
+            .delete_branch("docs", false, false)
+            .expect_err("checked-out branch");
+        assert_eq!(active.kind, GitErrorKind::ActiveBranch);
+        repo.checkout_branch("main").expect("checkout main");
+        repo.delete_branch("docs", false, false)
+            .expect("delete colliding branch");
+        assert!(!tmp.has_ref("refs/heads/docs"));
+        assert!(tmp.has_ref("refs/tags/docs"), "the tag must survive");
+    }
+
+    #[test]
+    fn list_tags_reports_annotated_flag_from_for_each_ref() {
+        let tmp = TempRepo::new();
+        let first = tmp.commit("a.txt", "a\n", "base");
+        tmp.git(&["branch", "rel"]);
+        tmp.git(&["tag", "-a", "rel", "-m", "release", &first]);
+        let tags = tmp.repo().list_tags().expect("list tags");
+
+        let rel = tags.iter().find(|t| t.name == "rel").expect("rel tag");
+        assert!(rel.annotated);
+        assert_eq!(rel.target_hash, first);
+        assert!(!tags.iter().any(|t| t.name == "tags/rel"));
+    }
+
+    #[test]
+    fn ahead_behind_counts_under_branch_tag_collision() {
+        let tmp = TempRepo::new();
+        tmp.commit("base.txt", "b\n", "base");
+        tmp.git(&["checkout", "-q", "-b", "docs"]);
+        tmp.commit("f.txt", "f\n", "feature");
+        tmp.git(&["checkout", "-q", "main"]);
+        tmp.commit("m.txt", "m\n", "main");
+        tmp.git(&["checkout", "-q", "docs"]);
+        tmp.git(&["branch", "--set-upstream-to=main", "docs"]);
+        tmp.git(&["tag", "docs"]);
+        let repo = tmp.repo();
+
+        assert_eq!(repo.ahead_behind().expect("counts under collision"), (1, 1));
+    }
+
+    #[test]
+    fn upstream_short_collision_does_not_leak_into_branch_list() {
+        let tmp = TempRepo::new();
+        tmp.commit("a.txt", "a\n", "base");
+        tmp.git(&["remote", "add", "origin", "/tmp/git-core-dummy-origin.git"]);
+        tmp.git(&["update-ref", "refs/remotes/origin/docs", "HEAD"]);
+        tmp.git(&["branch", "--set-upstream-to=origin/docs", "main"]);
+        // A tag named like the remote ref makes `%(upstream:short)` return
+        // `remotes/origin/docs` instead of `origin/docs`.
+        tmp.git(&["tag", "origin/docs"]);
+
+        let branches = tmp.repo().list_branches().expect("list branches");
+        let main = branches
+            .iter()
+            .find(|b| b.name == "main")
+            .expect("main branch");
+        assert_eq!(main.upstream.as_deref(), Some("origin/docs"));
+        assert!(
+            !branches
+                .iter()
+                .any(|b| b.upstream.as_deref() == Some("remotes/origin/docs")),
+            "upstream:short leaked into branch listing: {branches:?}"
+        );
+    }
+
+    #[test]
+    fn remote_ref_short_collision_does_not_hide_matching_remote() {
+        let tmp = TempRepo::new();
+        tmp.commit("a.txt", "a\n", "base");
+        tmp.git(&["remote", "add", "origin", "/tmp/git-core-dummy-origin.git"]);
+        tmp.git(&["update-ref", "refs/remotes/origin/docs", "HEAD"]);
+        tmp.git(&["branch", "docs"]);
+        // `%(refname:short)` would report `remotes/origin/docs` under this
+        // collision, so the fallback remote lookup would miss it entirely.
+        tmp.git(&["tag", "origin/docs"]);
+
+        assert_eq!(
+            matching_remote_ref(tmp.path.as_path(), "docs"),
+            Some(("origin".into(), "docs".into()))
+        );
     }
 
     #[test]

@@ -5,9 +5,9 @@
 
 use std::fs;
 
-use crate::error::Result;
+use crate::error::{GitError, GitErrorKind, Result};
 use crate::model::{DiffHunk, DiffLine, FileDiff, FileStatus, LineOrigin};
-use crate::util::{run_git, run_git_text};
+use crate::util::{run_git, run_git_checked, run_git_text};
 use crate::GitRepo;
 
 /// Diffs larger than this are cut short; the UI offers to load the full text.
@@ -18,8 +18,15 @@ impl GitRepo {
     /// compared against the empty tree; merge commits against their first
     /// parent. The same parser used for working-tree diffs is reused here.
     pub fn commit_diff(&self, hash: &str) -> Result<Vec<FileDiff>> {
+        // Resolve before touching `rev-list`: a raw user string such as
+        // `--all` must never be interpreted as an option, and a name that
+        // collides with a worktree path must not be ambiguous.
+        let hash = resolve_commit(self, hash)?;
         // "<commit> [<parent> ...]" — a root commit prints only its own hash.
-        let parents_line = run_git_text(self.root(), ["rev-list", "--parents", "-n", "1", hash])?;
+        let parents_line = run_git_text(
+            self.root(),
+            ["rev-list", "--parents", "-n", "1", hash.as_str()],
+        )?;
         let mut fields = parents_line.split_whitespace();
         let _commit = fields.next();
         let base = match fields.next() {
@@ -31,21 +38,46 @@ impl GitRepo {
                 run_git_text(self.root(), ["hash-object", "-t", "tree", "--stdin"])?
             }
         };
-        self.diff_between(&base, hash)
+        self.diff_between_resolved(&base, &hash)
     }
 
     /// Diff between two tree-ish expressions. The special tokens `INDEX` and
     /// `WORKTREE` are accepted so callers can describe the three-way state
     /// without needing plumbing commands.
     pub fn diff_between(&self, from: &str, to: &str) -> Result<Vec<FileDiff>> {
+        let from = resolve_revision(self, from)?;
+        let to = resolve_revision(self, to)?;
+        self.diff_between_resolved(&from, &to)
+    }
+
+    /// Run a diff between already-verified tokens. A root commit's base is the
+    /// empty *tree*, not a commit, so this path must not peel it with
+    /// `^{commit}` again.
+    fn diff_between_resolved(&self, from: &str, to: &str) -> Result<Vec<FileDiff>> {
+        // Identical states produce no diff. Short-circuit before running
+        // `git diff` — with no revisions that command would compare the index
+        // to the worktree instead.
+        if from == to || (is_special_token(&from) && from.eq_ignore_ascii_case(&to)) {
+            return Ok(Vec::new());
+        }
+
         let mut args: Vec<String> = vec![
+            // Neutralise user config that would change the prefixes or the
+            // quoting of paths and break the shared parser.
+            "-c".into(),
+            "core.quotePath=false".into(),
             "diff".into(),
             "--no-color".into(),
             "--no-ext-diff".into(),
             "--find-renames".into(),
             "--full-index".into(),
+            "--src-prefix=a/".into(),
+            "--dst-prefix=b/".into(),
         ];
-        args.extend(diff_revisions(from, to));
+        args.extend(diff_revisions(&from, &to)?);
+        // Terminate the revision list so no value can be read as an option or
+        // as a pathspec that happens to look like a revision.
+        args.push("--".into());
 
         let output = run_git(self.root(), &args)?;
         // Lossy conversion guarantees no invalid UTF-8 ever reaches the UI.
@@ -54,39 +86,86 @@ impl GitRepo {
     }
 }
 
-/// Translate the public `from`/`to` tokens into `git diff` arguments.
-fn diff_revisions(from: &str, to: &str) -> Vec<String> {
+fn is_special_token(value: &str) -> bool {
+    value.eq_ignore_ascii_case("index") || value.eq_ignore_ascii_case("worktree")
+}
+
+/// Peel a user-supplied revision to a full commit OID. Leading dashes are
+/// rejected and `--end-of-options` keeps the value from being parsed as a git
+/// option; resolving the OID also avoids ref/path ambiguity in `git diff`.
+fn resolve_commit(repo: &GitRepo, revision: &str) -> Result<String> {
+    let revision = revision.trim();
+    if revision.is_empty() || revision.starts_with('-') {
+        return Err(GitError::new(
+            GitErrorKind::Other,
+            "Enter a revision that does not start with a dash.",
+        ));
+    }
+    let spec = format!("{revision}^{{commit}}");
+    let output = run_git_checked(
+        repo.root(),
+        ["rev-parse", "--verify", "--end-of-options", spec.as_str()],
+    )?;
+    if !output.status.success() {
+        return Err(GitError::with_details(
+            GitErrorKind::BranchNotFound,
+            "The branch, tag or commit could not be found. It may have been deleted or renamed.",
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Resolve one side of a diff: special tokens pass through, everything else
+/// becomes a verified commit OID.
+fn resolve_revision(repo: &GitRepo, token: &str) -> Result<String> {
+    if is_special_token(token) {
+        Ok(token.to_string())
+    } else {
+        resolve_commit(repo, token)
+    }
+}
+
+/// Translate the resolved `from`/`to` tokens into `git diff` arguments.
+fn diff_revisions(from: &str, to: &str) -> Result<Vec<String>> {
     let is_worktree = |s: &str| s.eq_ignore_ascii_case("worktree");
     let is_index = |s: &str| s.eq_ignore_ascii_case("index");
 
+    if from == to || (is_special_token(from) && from.eq_ignore_ascii_case(to)) {
+        return Ok(Vec::new());
+    }
+
+    let mut args = Vec::new();
     if is_worktree(to) {
         if is_index(from) {
-            // index -> worktree: plain `git diff`.
-            Vec::new()
+            // index -> worktree: plain `git diff` needs no revisions.
         } else {
-            vec![from.to_string()]
+            // commit -> worktree.
+            args.push(from.to_string());
         }
     } else if is_index(to) {
-        if is_index(from) {
-            // No difference; a pathspec that cannot match keeps the call cheap.
-            vec![
-                "--cached".into(),
-                "--".into(),
-                "__gitcore_no_such_path__".into(),
-            ]
+        if is_worktree(from) {
+            // worktree -> index: reverse the plain comparison.
+            args.push("-R".into());
         } else {
-            // commit -> index.
-            vec!["--cached".into(), to.to_string()]
+            // commit -> index: compare the index against the commit.
+            args.push("--cached".into());
+            args.push(from.to_string());
         }
     } else if is_worktree(from) {
         // worktree -> commit: reverse the ordinary commit/worktree comparison.
-        vec!["-R".into(), to.to_string()]
+        args.push("-R".into());
+        args.push(to.to_string());
     } else if is_index(from) {
         // index -> commit: reverse the cached comparison.
-        vec!["-R".into(), "--cached".into(), to.to_string()]
+        args.push("-R".into());
+        args.push("--cached".into());
+        args.push(to.to_string());
     } else {
-        vec![from.to_string(), to.to_string()]
+        args.push(from.to_string());
+        args.push(to.to_string());
     }
+    Ok(args)
 }
 
 /// Builder for one hunk while its lines are being read.
@@ -97,6 +176,10 @@ struct HunkBuilder {
     old_lines: usize,
     new_start: usize,
     new_lines: usize,
+    /// Body lines still expected by the hunk header. While either is non-zero
+    /// a `--- `/`+++ ` line is hunk content, not a file header.
+    old_remaining: usize,
+    new_remaining: usize,
     lines: Vec<DiffLine>,
     old_cursor: usize,
     new_cursor: usize,
@@ -160,6 +243,8 @@ impl FileBuilder {
                 });
                 hunk.old_cursor += 1;
                 hunk.new_cursor += 1;
+                hunk.old_remaining = hunk.old_remaining.saturating_sub(1);
+                hunk.new_remaining = hunk.new_remaining.saturating_sub(1);
             }
             LineOrigin::Deletion => {
                 hunk.lines.push(DiffLine {
@@ -169,6 +254,7 @@ impl FileBuilder {
                     content: content.to_string(),
                 });
                 hunk.old_cursor += 1;
+                hunk.old_remaining = hunk.old_remaining.saturating_sub(1);
             }
             LineOrigin::Addition => {
                 hunk.lines.push(DiffLine {
@@ -178,6 +264,7 @@ impl FileBuilder {
                     content: content.to_string(),
                 });
                 hunk.new_cursor += 1;
+                hunk.new_remaining = hunk.new_remaining.saturating_sub(1);
             }
         }
     }
@@ -223,9 +310,11 @@ impl FileBuilder {
         } else {
             None
         };
-        if self.is_binary && new_size.is_none() {
+        if self.is_binary && status != FileStatus::Deleted && new_size.is_none() {
             // Working-tree blobs are not in the object database; fall back to
-            // the file on disk for a useful size in the notice.
+            // the file on disk for a useful size in the notice. A deleted file
+            // has no new side — reading a file that happens to exist at that
+            // path now would report a bogus size.
             new_size = worktree_size(repo, &self.path);
         }
 
@@ -318,7 +407,29 @@ pub(crate) fn parse_unified_diff(repo: &GitRepo, text: &str) -> Result<Vec<FileD
         if line.starts_with("@@") {
             builder.flush_hunk();
             builder.current_hunk = parse_hunk_header(line);
-        } else if let Some(value) = line.strip_prefix("--- ") {
+            continue;
+        }
+
+        // The hunk header says how many old/new body lines follow. Until both
+        // counts are exhausted, a line beginning with `--- ` or `+++ ` is a
+        // deletion/addition whose content itself starts with `--`/`++` — not
+        // a new file header. This also keeps the line numbers in sync.
+        let in_hunk = builder
+            .current_hunk
+            .as_ref()
+            .is_some_and(|h| h.old_remaining > 0 || h.new_remaining > 0);
+        if in_hunk {
+            if line.starts_with('\\') {
+                // "\ No newline at end of file": metadata, not a diff line.
+                continue;
+            }
+            if line.starts_with(' ') || line.starts_with('-') || line.starts_with('+') {
+                builder.append_line(line);
+                continue;
+            }
+        }
+
+        if let Some(value) = line.strip_prefix("--- ") {
             builder.set_old_path(value);
         } else if let Some(value) = line.strip_prefix("+++ ") {
             builder.set_new_path(value);
@@ -352,7 +463,6 @@ pub(crate) fn parse_unified_diff(repo: &GitRepo, text: &str) -> Result<Vec<FileD
         } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
             builder.is_binary = true;
         } else if line.starts_with('\\') {
-            // "\ No newline at end of file": metadata, not a diff line.
             continue;
         } else {
             builder.append_line(line);
@@ -377,6 +487,8 @@ fn parse_hunk_header(line: &str) -> Option<HunkBuilder> {
         old_lines,
         new_start,
         new_lines,
+        old_remaining: old_lines,
+        new_remaining: new_lines,
         lines: Vec::new(),
         old_cursor: old_start,
         new_cursor: new_start,
@@ -429,43 +541,66 @@ fn worktree_size(repo: &GitRepo, path: &str) -> Option<u64> {
 }
 
 /// The file-type bits of a git mode (regular file / symlink / gitlink / tree).
+/// Git writes modes in octal, so decimal parsing would mask the wrong bits.
 fn mode_type(mode: &str) -> u32 {
-    mode.parse::<u32>().unwrap_or(0) & 0o170_000
+    u32::from_str_radix(mode, 8).unwrap_or(0) & 0o170_000
+}
+
+/// Strip the prefix git puts in front of diff header paths. Normally `a/` and
+/// `b/`, but mnemonic (`i/`, `w/`, `c/`) and no-prefix configurations are also
+/// accepted so raw patches from any configuration remain parseable.
+fn strip_diff_prefix<'a>(path: &'a str, preferred: &str) -> &'a str {
+    if let Some(rest) = path.strip_prefix(preferred) {
+        return rest;
+    }
+    for prefix in ["a/", "b/", "i/", "w/", "c/"] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            return rest;
+        }
+    }
+    path
 }
 
 /// Parse the two paths in a `diff --git a/... b/...` header. The fallback is
 /// only used when a section lacks `---`/`+++` or rename/copy headers.
 fn diff_git_paths(rest: &str) -> Option<(String, String)> {
     let rest = rest.trim();
-    if rest.starts_with('"') {
-        let (first, remainder) = take_quoted(rest)?;
-        let (second, _) = take_quoted(remainder.trim_start())?;
-        let first = unquote_path(first);
-        let second = unquote_path(second);
-        return Some((
-            first.strip_prefix("a/").unwrap_or(&first).to_string(),
-            second.strip_prefix("b/").unwrap_or(&second).to_string(),
-        ));
-    }
-    // Use the last " b/" so spaces in the old path do not confuse the split.
-    let split = rest.rfind(" b/")?;
-    let old = &rest[..split];
-    let new = &rest[split + 1..];
+    let (old, new) = if rest.starts_with('"') {
+        // A C-quoted first token may itself contain spaces; read it whole.
+        let (old, remainder) = take_quoted_token(rest)?;
+        let remainder = remainder.trim_start();
+        let new = if remainder.starts_with('"') {
+            take_quoted_token(remainder)?.0
+        } else {
+            remainder
+        };
+        (old, new)
+    } else {
+        // The old path is unquoted and may contain spaces, so split at the
+        // last marker that starts the new token (quoted or bare).
+        let split = rest
+            .rfind(" \"b/")
+            .or_else(|| rest.rfind(" b/"))?;
+        (&rest[..split], &rest[split + 1..])
+    };
     Some((
-        old.strip_prefix("a/").unwrap_or(old).to_string(),
-        new.strip_prefix("b/").unwrap_or(new).to_string(),
+        strip_diff_prefix(&unquote_path(old), "a/").to_string(),
+        strip_diff_prefix(&unquote_path(new), "b/").to_string(),
     ))
 }
 
-/// Extract a double-quoted token, honouring backslash escapes.
-fn take_quoted(input: &str) -> Option<(&str, &str)> {
-    let body = input.strip_prefix('"')?;
-    let bytes = body.as_bytes();
-    let mut i = 0;
+/// Extract one C-quoted token, including its surrounding quotes, and the
+/// unconsumed remainder. Escaped quotes do not terminate the token.
+fn take_quoted_token(input: &str) -> Option<(&str, &str)> {
+    if !input.starts_with('"') {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut i = 1;
     while i < bytes.len() {
         match bytes[i] {
             b'\\' => i += 2,
-            b'"' => return Some((&body[..i], &body[i + 1..])),
+            b'"' => return Some((&input[..=i], &input[i + 1..])),
             _ => i += 1,
         }
     }
@@ -526,7 +661,7 @@ fn path_from_marker(value: &str, prefix: &str) -> Option<String> {
     if decoded == "/dev/null" || decoded.is_empty() {
         return None;
     }
-    Some(decoded.strip_prefix(prefix).unwrap_or(&decoded).to_string())
+    Some(strip_diff_prefix(&decoded, prefix).to_string())
 }
 
 #[cfg(test)]
@@ -541,6 +676,24 @@ mod tests {
     use crate::GitRepo;
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    /// All diff content as one string, for asserting which side changed.
+    fn patch_text(files: &[FileDiff]) -> String {
+        files
+            .iter()
+            .flat_map(|f| f.hunks.iter())
+            .flat_map(|h| h.lines.iter())
+            .map(|l| {
+                let marker = match l.origin {
+                    LineOrigin::Context => ' ',
+                    LineOrigin::Deletion => '-',
+                    LineOrigin::Addition => '+',
+                };
+                format!("{marker}{}", l.content)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 
     struct TestRepo {
         dir: PathBuf,
@@ -826,5 +979,296 @@ mod tests {
         );
         assert_eq!(path_from_marker("/dev/null", "a/"), None);
         assert_eq!(parse_percent("95%"), Some(95));
+        // Prefix config must not leak into parsed paths.
+        assert_eq!(path_from_marker("i/file.txt", "a/"), Some("file.txt".into()));
+        assert_eq!(path_from_marker("w/file.txt", "b/"), Some("file.txt".into()));
+        assert_eq!(path_from_marker("file.txt", "a/"), Some("file.txt".into()));
+    }
+
+    #[test]
+    fn diff_revisions_maps_every_three_way_combination() {
+        assert_eq!(
+            diff_revisions("HEAD", "INDEX").unwrap(),
+            vec!["--cached", "HEAD"]
+        );
+        assert_eq!(diff_revisions("WORKTREE", "INDEX").unwrap(), vec!["-R"]);
+        assert_eq!(diff_revisions("INDEX", "WORKTREE").unwrap(), Vec::<String>::new());
+        assert_eq!(diff_revisions("HEAD", "WORKTREE").unwrap(), vec!["HEAD"]);
+        assert_eq!(
+            diff_revisions("WORKTREE", "HEAD").unwrap(),
+            vec!["-R", "HEAD"]
+        );
+        assert_eq!(
+            diff_revisions("INDEX", "HEAD").unwrap(),
+            vec!["-R", "--cached", "HEAD"]
+        );
+        assert_eq!(diff_revisions("A", "B").unwrap(), vec!["A", "B"]);
+        // Identical states never produce revisions (nor a bogus pathspec).
+        assert_eq!(diff_revisions("WORKTREE", "WORKTREE").unwrap(), Vec::<String>::new());
+        assert_eq!(diff_revisions("index", "INDEX").unwrap(), Vec::<String>::new());
+        assert_eq!(diff_revisions("HEAD", "HEAD").unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn diff_between_special_tokens_compare_the_requested_sides() {
+        let t = TestRepo::new();
+        t.write("f.txt", b"base\n");
+        let head = t.commit("base").hash;
+        t.write("f.txt", b"staged\n");
+        t.repo.stage_files(&["f.txt".to_string()]).expect("stage");
+        t.write("f.txt", b"working\n");
+
+        // HEAD -> INDEX: only the staged version appears as an addition.
+        let committed_to_index = t.repo.diff_between(&head, "INDEX").expect("HEAD->INDEX");
+        assert_eq!(committed_to_index.len(), 1);
+        let text = patch_text(&committed_to_index);
+        assert!(text.contains("+staged"), "{text}");
+        assert!(!text.contains("working"), "{text}");
+
+        // INDEX -> WORKTREE: the worktree version is the addition.
+        let index_to_worktree = t
+            .repo
+            .diff_between("INDEX", "WORKTREE")
+            .expect("INDEX->WORKTREE");
+        let text = patch_text(&index_to_worktree);
+        assert!(text.contains("-staged"), "{text}");
+        assert!(text.contains("+working"), "{text}");
+
+        // WORKTREE -> INDEX: the same comparison, reversed.
+        let worktree_to_index = t
+            .repo
+            .diff_between("WORKTREE", "INDEX")
+            .expect("WORKTREE->INDEX");
+        let text = patch_text(&worktree_to_index);
+        assert!(text.contains("-working"), "{text}");
+        assert!(text.contains("+staged"), "{text}");
+
+        // Commit/worktree sides, in both directions.
+        let to_worktree = t.repo.diff_between(&head, "WORKTREE").expect("HEAD->WORKTREE");
+        let text = patch_text(&to_worktree);
+        assert!(text.contains("-base"), "{text}");
+        assert!(text.contains("+working"), "{text}");
+
+        let from_worktree = t.repo.diff_between("WORKTREE", &head).expect("WORKTREE->HEAD");
+        let text = patch_text(&from_worktree);
+        assert!(text.contains("-working"), "{text}");
+        assert!(text.contains("+base"), "{text}");
+
+        let index_to_commit = t.repo.diff_between("INDEX", &head).expect("INDEX->HEAD");
+        let text = patch_text(&index_to_commit);
+        assert!(text.contains("-staged"), "{text}");
+        assert!(text.contains("+base"), "{text}");
+    }
+
+    #[test]
+    fn diff_between_identical_states_is_empty() {
+        let t = TestRepo::new();
+        t.write("f.txt", b"base\n");
+        let head = t.commit("base").hash;
+        assert!(t
+            .repo
+            .diff_between("WORKTREE", "WORKTREE")
+            .expect("worktree/worktree")
+            .is_empty());
+        assert!(t
+            .repo
+            .diff_between("INDEX", "index")
+            .expect("index/index")
+            .is_empty());
+        assert!(t.repo.diff_between(&head, &head).expect("head/head").is_empty());
+        assert!(t
+            .repo
+            .diff_between(&head, "HEAD")
+            .expect("resolved head/HEAD")
+            .is_empty());
+    }
+
+    #[test]
+    fn revisions_cannot_inject_git_options() {
+        let t = TestRepo::new();
+        t.write("f.txt", b"base\n");
+        t.commit("base");
+        let marker = t.dir.join("injected-output");
+        let output_arg = format!("--output={}", marker.display());
+
+        assert!(t.repo.commit_diff(&output_arg).is_err());
+        assert!(t.repo.diff_between(&output_arg, "HEAD").is_err());
+        assert!(t.repo.diff_between("HEAD", &output_arg).is_err());
+        assert!(t.repo.commit_diff("--all").is_err());
+        assert!(t.repo.diff_between("--all", "HEAD").is_err());
+        assert!(t.repo.commit_diff("no-such-revision").is_err());
+        assert!(!marker.exists(), "git must never see an injected --output");
+    }
+
+    #[test]
+    fn commit_ref_matching_a_worktree_path_is_unambiguous() {
+        let t = TestRepo::new();
+        t.write("seed.txt", b"seed\n");
+        t.commit("seed");
+        t.write("dir/f.txt", b"base\n");
+        t.commit("add dir file");
+        // A branch whose name is also a directory in the work tree: an OID
+        // must be passed to `git diff`, never the ambiguous raw name.
+        t.git(&["branch", "dir"]);
+        t.write("dir/f.txt", b"changed\n");
+        t.commit("change");
+        let at_branch = t.git(&["rev-parse", "dir"]);
+
+        let by_name = t.repo.commit_diff("dir").expect("branch by name");
+        let by_hash = t.repo.commit_diff(&at_branch).expect("branch by hash");
+        assert_eq!(by_name.len(), by_hash.len());
+        assert_eq!(by_name[0].path, "dir/f.txt");
+        assert_eq!(by_name[0].hunks[0].lines.len(), by_hash[0].hunks[0].lines.len());
+        assert!(patch_text(&by_name).contains("+base"));
+    }
+
+    #[test]
+    fn hunk_lines_beginning_with_double_markers_are_content() {
+        let t = TestRepo::new();
+        let text = concat!(
+            "diff --git a/sql.sql b/sql.sql\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/sql.sql\n",
+            "+++ b/sql.sql\n",
+            "@@ -1,3 +1,3 @@\n",
+            " ctx\n",
+            "--- old comment\n",
+            "+++ new comment\n",
+            " tail\n",
+        );
+        let files = parse_unified_diff(&t.repo, text).expect("parse");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "sql.sql");
+        assert_eq!(files[0].old_path.as_deref(), Some("sql.sql"));
+        let lines = &files[0].hunks[0].lines;
+        assert_eq!(lines.len(), 4);
+        assert_eq!(
+            (lines[0].origin, lines[0].old_number, lines[0].new_number),
+            (LineOrigin::Context, Some(1), Some(1))
+        );
+        assert_eq!(lines[1].origin, LineOrigin::Deletion);
+        assert_eq!(lines[1].content, "-- old comment");
+        assert_eq!(lines[1].old_number, Some(2));
+        assert_eq!(lines[2].origin, LineOrigin::Addition);
+        assert_eq!(lines[2].content, "++ new comment");
+        assert_eq!(lines[2].new_number, Some(2));
+        assert_eq!(
+            (lines[3].origin, lines[3].old_number, lines[3].new_number),
+            (LineOrigin::Context, Some(3), Some(3))
+        );
+    }
+
+    #[test]
+    fn real_commit_with_double_marker_lines_keeps_paths_and_numbers() {
+        let t = TestRepo::new();
+        t.write("lua.lua", b"ctx\n-- old comment\ntail\n");
+        t.commit("base");
+        t.write("lua.lua", b"ctx\n++ new comment\ntail\n");
+        let head = t.commit("change").hash;
+
+        let diff = t.repo.commit_diff(&head).expect("commit diff");
+        assert_eq!(diff.len(), 1);
+        assert_eq!(diff[0].path, "lua.lua");
+        assert_eq!(diff[0].old_path.as_deref(), Some("lua.lua"));
+        let text = patch_text(&diff);
+        assert!(text.contains("-- old comment"), "{text}");
+        assert!(text.contains("++ new comment"), "{text}");
+        let lines = &diff[0].hunks[0].lines;
+        assert_eq!(lines[1].old_number, Some(2));
+        assert_eq!(lines[2].new_number, Some(2));
+        assert_eq!(lines[3].old_number, Some(3));
+        assert_eq!(lines[3].new_number, Some(3));
+    }
+
+    #[test]
+    fn diff_git_paths_decodes_quoted_and_mixed_tokens() {
+        let t = TestRepo::new();
+        let text = concat!(
+            "diff --git \"a/tab\\there.txt\" b/plain.txt\n",
+            "index 111..222 100644\n",
+            "--- \"a/tab\\there.txt\"\n",
+            "+++ b/plain.txt\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+            "diff --git a/plain2.txt \"b/caf\\303\\251.txt\"\n",
+            "index 333..444 100644\n",
+            "--- a/plain2.txt\n",
+            "+++ \"b/caf\\303\\251.txt\"\n",
+            "@@ -1 +1 @@\n",
+            "-x\n",
+            "+y\n",
+        );
+        let files = parse_unified_diff(&t.repo, text).expect("parse");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].old_path.as_deref(), Some("tab\there.txt"));
+        assert_eq!(files[0].path, "plain.txt");
+        assert_eq!(files[1].old_path.as_deref(), Some("plain2.txt"));
+        assert_eq!(files[1].path, "café.txt");
+        assert_eq!(
+            diff_git_paths("\"a/caf\\303\\251.txt\" \"b/caf\\303\\251.txt\""),
+            Some(("café.txt".into(), "café.txt".into()))
+        );
+        assert_eq!(
+            diff_git_paths("a/with space.txt b/with space.txt"),
+            Some(("with space.txt".into(), "with space.txt".into()))
+        );
+    }
+
+    #[test]
+    fn user_prefix_config_does_not_break_parsing() {
+        let t = TestRepo::new();
+        t.git(&["config", "diff.mnemonicPrefix", "true"]);
+        t.git(&["config", "diff.noprefix", "true"]);
+        t.write("f.txt", b"base\n");
+        t.commit("base");
+        t.write("f.txt", b"changed\n");
+        let head = t.commit("change").hash;
+
+        let committed = t.repo.commit_diff(&head).expect("commit diff");
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].path, "f.txt");
+        assert!(patch_text(&committed).contains("+changed"));
+
+        t.write("f.txt", b"working\n");
+        let unstaged = t.repo.working_diff(false).expect("working diff");
+        let tracked = unstaged.iter().find(|f| f.path == "f.txt").expect("tracked");
+        assert!(patch_text(std::slice::from_ref(tracked)).contains("+working"));
+    }
+
+    #[test]
+    fn deleted_binary_files_do_not_use_worktree_size() {
+        let t = TestRepo::new();
+        // A file now exists at the deleted path; its size must not be reported
+        // as the size of the deleted blob's new side.
+        t.write("gone.bin", b"present on disk now\n");
+        let text = concat!(
+            "diff --git a/gone.bin b/gone.bin\n",
+            "deleted file mode 100644\n",
+            "index 1234567..0000000\n",
+            "Binary files a/gone.bin and b/gone.bin differ\n",
+        );
+        let files = parse_unified_diff(&t.repo, text).expect("parse");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].status, FileStatus::Deleted);
+        assert!(files[0].is_binary);
+        assert_eq!(files[0].new_size, None);
+    }
+
+    #[test]
+    fn file_modes_are_parsed_as_octal() {
+        assert_eq!(mode_type("100644"), 0o100_000);
+        assert_eq!(mode_type("120000"), 0o120_000);
+        assert_eq!(mode_type("160000"), 0o160_000);
+
+        let t = TestRepo::new();
+        let text = concat!(
+            "diff --git a/link b/link\n",
+            "old mode 160000\n",
+            "new mode 100644\n",
+        );
+        let files = parse_unified_diff(&t.repo, text).expect("parse");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].status, FileStatus::TypeChanged);
     }
 }

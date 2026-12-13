@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import * as api from './api';
 import { useApp } from './store';
@@ -14,6 +21,8 @@ import { CommitComposer } from './components/CommitComposer';
 import { EmptyState } from './components/EmptyState';
 import { ErrorToasts } from './components/ErrorToasts';
 import { ShortcutsOverlay } from './components/ShortcutsOverlay';
+import { BranchNameDialog } from './components/BranchNameDialog';
+import { ConfirmDialog } from './components/ConfirmDialog';
 import { useShortcuts } from './hooks/useShortcuts';
 
 interface ErrorLike {
@@ -44,18 +53,58 @@ function errorDetails(error: unknown): string | undefined {
   return errorText(asError(error).details);
 }
 
+/* ---------- Branch dialogs (GIT-37) ---------- */
+type DeleteStep = 'confirm' | 'force' | 'remote';
+
+interface DeleteDialogState {
+  /** Always the local branch name, never a remote-qualified name. */
+  target: string;
+  unmerged: number;
+  hasRemote: boolean;
+  force: boolean;
+  step: DeleteStep;
+}
+
 /* ---------- Resizable panes (GIT-28) ---------- */
 const LEFT_WIDTH_KEY = 'git.panes.leftWidth';
 const RIGHT_WIDTH_KEY = 'git.panes.rightWidth';
-const LEFT_MIN = 180;
+const LEFT_MIN = 200;
 const LEFT_MAX = 420;
 const RIGHT_MIN = 300;
 const RIGHT_MAX = 700;
-const CENTER_MIN = 360;
+const CENTER_MIN = 340;
 const HANDLE_WIDTH = 6;
+/* .workspace has four 1px gaps between its five tracks. */
+const GAP_TOTAL = 4;
+/* Spare room for borders/rounding so the grid never overflows the viewport. */
+const LAYOUT_BUFFER = 24;
+/* Minimum space the three panes need: 200 + 6 + 340 + 6 + 300 + 4 = 856px. */
+const LAYOUT_MIN = LEFT_MIN + RIGHT_MIN + CENTER_MIN + HANDLE_WIDTH * 2 + GAP_TOTAL;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
+}
+
+/**
+ * Keep the displayed pane widths inside the window. Persisted widths stay
+ * unchanged (so they remain valid and are restored when the window widens);
+ * only the widths used by the grid are temporarily reduced when necessary.
+ */
+function fitWidths(left: number, right: number, windowWidth: number): [number, number] {
+  const l = clamp(left, LEFT_MIN, LEFT_MAX);
+  const r = clamp(right, RIGHT_MIN, RIGHT_MAX);
+  if (windowWidth <= LAYOUT_MIN) return [LEFT_MIN, RIGHT_MIN];
+  const maxSides =
+    windowWidth - CENTER_MIN - HANDLE_WIDTH * 2 - GAP_TOTAL - LAYOUT_BUFFER;
+  let overflow = l + r - maxSides;
+  if (overflow <= 0) return [l, r];
+
+  // Reduce the detail pane first, then the sidebar, never below their minimums.
+  const rightShrink = Math.min(r - RIGHT_MIN, overflow);
+  const fittedRight = r - rightShrink;
+  overflow -= rightShrink;
+  const leftShrink = Math.min(l - LEFT_MIN, overflow);
+  return [l - leftShrink, fittedRight];
 }
 
 function storedWidth(key: string, fallback: number, min: number, max: number): number {
@@ -170,23 +219,68 @@ export default function App() {
   const [rightWidth, setRightWidth] = useState(() =>
     storedWidth(RIGHT_WIDTH_KEY, 380, RIGHT_MIN, RIGHT_MAX),
   );
+  const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const [rightTab, setRightTab] = useState<'inspector' | 'changes'>('inspector');
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [focusCommitSummary, setFocusCommitSummary] = useState(false);
+  const [branchDialogOpen, setBranchDialogOpen] = useState(false);
+  const [branchStartPoint, setBranchStartPoint] = useState<string | null | undefined>(undefined);
+  const [deleteDialog, setDeleteDialog] = useState<DeleteDialogState | null>(null);
   const [workingDiff, setWorkingDiff] = useState<FileDiff[]>([]);
   const [diffLoading, setDiffLoading] = useState(false);
   const [selectedWorkingFile, setSelectedWorkingFile] = useState<{
     path: string;
     staged: boolean;
   } | null>(null);
+  const [showAllWorkingFiles, setShowAllWorkingFiles] = useState(false);
+  const [committing, setCommitting] = useState(false);
+  // Synchronous guard: state updates are not visible until the next render, so
+  // two submissions in the same tick must be rejected by a ref.
+  const commitInFlight = useRef(false);
+
+  // Track the window so the panes can shrink (and later grow back) without
+  // ever pushing the detail pane outside a narrow window.
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const [visibleLeftWidth, visibleRightWidth] = useMemo(
+    () => fitWidths(leftWidth, rightWidth, viewportWidth),
+    [leftWidth, rightWidth, viewportWidth],
+  );
 
   const layout = useMemo(() => computeGraphLayout(snapshot), [snapshot]);
   const repoPath = snapshot?.path ?? null;
   const stagedCount = snapshot?.status.staged.length ?? 0;
+  const hasConflicts = snapshot?.status.hasConflicts ?? false;
   const stagedSignature =
     snapshot?.status.staged.map((file) => `${file.path}:${file.status}`).join('\u0000') ?? '';
+
+  // A selection only makes sense while its file is still in the section it was
+  // picked from. Deriving this instead of trusting the raw state keeps the diff
+  // side and scope correct even on the render where a refresh moves the file
+  // between the staged and unstaged sections.
+  const effectiveSelection = useMemo(() => {
+    if (!selectedWorkingFile || !snapshot) return null;
+    const section = selectedWorkingFile.staged
+      ? snapshot.status.staged
+      : [...snapshot.status.unstaged, ...snapshot.status.untracked];
+    return section.some((file) => file.path === selectedWorkingFile.path)
+      ? selectedWorkingFile
+      : null;
+  }, [selectedWorkingFile, snapshot]);
+
   const workingStaged =
-    selectedWorkingFile?.staged ?? (snapshot ? snapshot.status.staged.length > 0 : true);
+    effectiveSelection?.staged ?? (snapshot ? snapshot.status.staged.length > 0 : true);
+  const visibleWorkingDiff = useMemo(
+    () =>
+      showAllWorkingFiles || !effectiveSelection
+        ? workingDiff
+        : workingDiff.filter((file) => file.path === effectiveSelection.path),
+    [workingDiff, showAllWorkingFiles, effectiveSelection],
+  );
 
   // Persist sidebar widths across sessions.
   useEffect(() => {
@@ -203,18 +297,19 @@ export default function App() {
       event.preventDefault();
       const handle = event.currentTarget;
       const startX = event.clientX;
-      const startWidth = side === 'left' ? leftWidth : rightWidth;
+      const startWidth = side === 'left' ? visibleLeftWidth : visibleRightWidth;
       handle.classList.add('resize-handle--active');
       document.body.classList.add('is-resizing');
 
       const onMove = (move: PointerEvent) => {
         const delta = move.clientX - startX;
-        const available = window.innerWidth - CENTER_MIN - HANDLE_WIDTH * 2 - 24;
+        const available =
+          viewportWidth - CENTER_MIN - HANDLE_WIDTH * 2 - GAP_TOTAL - LAYOUT_BUFFER;
         if (side === 'left') {
-          const max = Math.min(LEFT_MAX, available - rightWidth);
+          const max = Math.min(LEFT_MAX, available - visibleRightWidth);
           setLeftWidth(clamp(startWidth + delta, LEFT_MIN, Math.max(LEFT_MIN, max)));
         } else {
-          const max = Math.min(RIGHT_MAX, available - leftWidth);
+          const max = Math.min(RIGHT_MAX, available - visibleLeftWidth);
           setRightWidth(clamp(startWidth - delta, RIGHT_MIN, Math.max(RIGHT_MIN, max)));
         }
       };
@@ -228,14 +323,32 @@ export default function App() {
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
     },
-    [leftWidth, rightWidth],
+    [visibleLeftWidth, visibleRightWidth, viewportWidth],
   );
 
-  // Working-tree diff for the Changes tab. Re-fetch when the repo path, the
-  // staged set, or the side selected in StagingPanel changes.
+  // A new repository or a file that moved out of its section invalidates the
+  // file selection and its "show all files" scope.
   useEffect(() => {
-    if (!repoPath) {
-      setWorkingDiff([]);
+    setSelectedWorkingFile(null);
+    setShowAllWorkingFiles(false);
+    setWorkingDiff([]);
+  }, [repoPath]);
+
+  useEffect(() => {
+    if (selectedWorkingFile && !effectiveSelection) {
+      setSelectedWorkingFile(null);
+      setShowAllWorkingFiles(false);
+    }
+  }, [selectedWorkingFile, effectiveSelection]);
+
+  // Working-tree diff for the Changes tab. `snapshot` is replaced on every
+  // refresh (including the external-change poller), so staged, unstaged and
+  // untracked edits made inside or outside the app all reload the diff rather
+  // than leaving a stale one behind. Skip entirely while the tab is hidden.
+  useEffect(() => {
+    if (rightTab !== 'changes' || !repoPath) {
+      setDiffLoading(false);
+      if (!repoPath) setWorkingDiff([]);
       return;
     }
     let cancelled = false;
@@ -257,17 +370,27 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [repoPath, workingStaged, stagedSignature, selectedWorkingFile?.path, pushToast]);
+  }, [
+    repoPath,
+    rightTab,
+    snapshot,
+    workingStaged,
+    stagedSignature,
+    effectiveSelection?.path,
+    pushToast,
+  ]);
 
   const runMutation = useCallback(
-    async (action: (path: string) => Promise<unknown>, success?: string) => {
-      if (!repoPath) return;
+    async (action: (path: string) => Promise<unknown>, success?: string): Promise<boolean> => {
+      if (!repoPath) return false;
       try {
         await action(repoPath);
         await refresh();
         if (success) pushToast('success', success);
+        return true;
       } catch (error) {
         pushToast('error', errorMessage(error), errorDetails(error));
+        return false;
       }
     },
     [repoPath, refresh, pushToast],
@@ -329,13 +452,24 @@ export default function App() {
   }, [runMutation]);
 
   const handleCommit = useCallback(
-    (summary: string, description: string) => {
-      void runMutation(
-        (path) => api.commitChanges(path, { summary, description }),
-        'Commit created.',
-      );
+    async (summary: string, description: string): Promise<boolean> => {
+      // Block duplicate submissions and commits during conflict resolution.
+      // The composer disables its button for these cases too; this guard keeps
+      // the invariant even if the handler is invoked another way.
+      if (commitInFlight.current || !repoPath || hasConflicts) return false;
+      commitInFlight.current = true;
+      setCommitting(true);
+      try {
+        return await runMutation(
+          (path) => api.commitChanges(path, { summary, description }),
+          'Commit created.',
+        );
+      } finally {
+        commitInFlight.current = false;
+        setCommitting(false);
+      }
     },
-    [runMutation],
+    [repoPath, hasConflicts, runMutation],
   );
 
   const handleCheckout = useCallback(
@@ -345,21 +479,37 @@ export default function App() {
     [runMutation],
   );
 
-  const handleNewBranch = useCallback(() => {
-    if (!repoPath) return;
-    const answer = window.prompt('New branch name');
-    const name = answer?.trim();
-    if (!name) return;
-    void runMutation(
-      (path) =>
-        api.createBranch(path, {
-          name,
-          startPoint: selectedHash ?? null,
-          checkout: true,
-        }),
-      `Created branch ${name}.`,
-    );
-  }, [repoPath, runMutation, selectedHash]);
+  const handleNewBranch = useCallback(
+    (startPoint?: string | null) => {
+      if (!repoPath) return;
+      // Capture the ref supplied by a Sidebar row/menu action (or undefined for
+      // Cmd/Ctrl+B) so the in-app name dialog can create from that start point.
+      setBranchStartPoint(startPoint);
+      setBranchDialogOpen(true);
+    },
+    [repoPath],
+  );
+
+  const handleCreateBranch = useCallback(
+    (value: string) => {
+      setBranchDialogOpen(false);
+      if (!repoPath) return;
+      const name = value.trim();
+      if (!name) return;
+      // Sidebar row/menu actions provide the clicked ref; Cmd/Ctrl+B calls
+      // this with no arguments and falls back to the selected timeline commit.
+      void runMutation(
+        (path) =>
+          api.createBranch(path, {
+            name,
+            startPoint: branchStartPoint ?? selectedHash ?? null,
+            checkout: true,
+          }),
+        `Created branch ${name}.`,
+      );
+    },
+    [repoPath, runMutation, selectedHash, branchStartPoint],
+  );
 
   const handleDelete = useCallback(
     (name: string) => {
@@ -368,32 +518,65 @@ export default function App() {
       const remote = snapshot?.remoteBranches.find(
         (branch) => branch.fullName === name || branch.name === name,
       );
-      const target = remote?.fullName ?? local?.name ?? name;
-      const unmerged = local?.unmergedCount ?? 0;
+      // The backend deletes refs/heads/<name>: a remote-qualified name such as
+      // "origin/feature" would target a non-existent local branch.
+      const target = local?.name ?? name;
+      setDeleteDialog({
+        target,
+        unmerged: local?.unmergedCount ?? 0,
+        hasRemote: !!remote,
+        force: false,
+        step: 'confirm',
+      });
+    },
+    [repoPath, snapshot],
+  );
 
-      const confirmed = window.confirm(
-        `Delete ${target}?\n\n` +
-          (unmerged > 0
-            ? `This branch has ${unmerged} unmerged commit(s) that would be discarded.\n\n`
-            : '') +
-          'This cannot be undone.',
-      );
-      if (!confirmed) return;
-
-      const force =
-        unmerged > 0 &&
-        window.confirm('This branch is not fully merged. Permanently discard its commits?');
-      const deleteRemote = !!remote && window.confirm('Also delete this branch from the remote?');
+  const finishDelete = useCallback(
+    (force: boolean, deleteRemote: boolean) => {
+      const dialog = deleteDialog;
+      setDeleteDialog(null);
+      if (!dialog || !repoPath) return;
       void runMutation(
-        (path) => api.deleteBranch(path, target, force, deleteRemote),
-        `Deleted ${target}.`,
+        (path) => api.deleteBranch(path, dialog.target, force, deleteRemote),
+        `Deleted ${dialog.target}.`,
       );
     },
-    [repoPath, snapshot, runMutation],
+    [deleteDialog, repoPath, runMutation],
   );
+
+  const handleDeleteConfirm = useCallback(() => {
+    const dialog = deleteDialog;
+    if (!dialog) return;
+    const force = dialog.force || dialog.step === 'force';
+
+    if (dialog.step === 'confirm' && dialog.unmerged > 0) {
+      setDeleteDialog({ ...dialog, step: 'force' });
+      return;
+    }
+    if (dialog.step !== 'remote' && dialog.hasRemote) {
+      setDeleteDialog({ ...dialog, step: 'remote', force });
+      return;
+    }
+    finishDelete(force, dialog.step === 'remote');
+  }, [deleteDialog, finishDelete]);
+
+  // Declining any step (including the force-delete prompt) aborts the whole
+  // deletion: no remote prompt and no backend call is made.
+  const handleDeleteCancel = useCallback(() => setDeleteDialog(null), []);
+
+  // On the remote prompt, "Delete local only" is the explicit path to finish
+  // the deletion without touching the remote. Plain Cancel still aborts all.
+  const handleDeleteLocalOnly = useCallback(() => {
+    const dialog = deleteDialog;
+    if (!dialog) return;
+    const force = dialog.force || dialog.step === 'force';
+    finishDelete(force, false);
+  }, [deleteDialog, finishDelete]);
 
   const handleSelectFile = useCallback((path: string, staged: boolean) => {
     setSelectedWorkingFile({ path, staged });
+    setShowAllWorkingFiles(false);
   }, []);
 
   const moveSelection = useCallback(
@@ -425,19 +608,36 @@ export default function App() {
     setFocusCommitSummary(false);
   }, [focusCommitSummary, rightTab]);
 
-  useShortcuts({
-    // The cheat-sheet modal owns the keyboard while open; Escape still closes
-    // it because useShortcuts handles that key before checking `enabled`.
-    enabled: !shortcutsOpen,
-    onOpen: handleOpen,
-    onRefresh: handleRefresh,
-    onNewBranch: handleNewBranch,
-    onCommit: handleCommitShortcut,
-    onJumpHead: handleJumpHead,
-    onToggleShortcuts: () => setShortcutsOpen((open) => !open),
-    onEscape: closeShortcuts,
-    onNavigate: moveSelection,
-  });
+  // Escape is handled globally (not just on .modal-card) so it closes the
+  // active dialog/overlay even when focus is on static text or document.body.
+  const handleEscape = useCallback(() => {
+    if (deleteDialog) {
+      setDeleteDialog(null);
+    } else if (branchDialogOpen) {
+      setBranchDialogOpen(false);
+    } else {
+      setShortcutsOpen(false);
+    }
+  }, [deleteDialog, branchDialogOpen]);
+
+  // Background shortcuts must not fire behind an open modal or shortcuts overlay.
+  // Esc stays active via handleEscape so the dialog can always be dismissed.
+  const modalsOpen = shortcutsOpen || branchDialogOpen || deleteDialog !== null;
+
+  useShortcuts(
+    {
+      enabled: !modalsOpen,
+      onOpen: handleOpen,
+      onRefresh: handleRefresh,
+      onNewBranch: handleNewBranch,
+      onCommit: handleCommitShortcut,
+      onJumpHead: handleJumpHead,
+      onToggleShortcuts: () => setShortcutsOpen((open) => !open),
+      onEscape: handleEscape,
+      onNavigate: moveSelection,
+    },
+    !modalsOpen,
+  );
 
   return (
     <div className="app-shell">
@@ -455,7 +655,7 @@ export default function App() {
         <div
           className="workspace"
           style={{
-            gridTemplateColumns: `${leftWidth}px ${HANDLE_WIDTH}px minmax(${CENTER_MIN}px, 1fr) ${HANDLE_WIDTH}px ${rightWidth}px`,
+            gridTemplateColumns: `${visibleLeftWidth}px ${HANDLE_WIDTH}px minmax(${CENTER_MIN}px, 1fr) ${HANDLE_WIDTH}px ${visibleRightWidth}px`,
           }}
         >
           <aside className="pane sidebar-pane">
@@ -527,6 +727,7 @@ export default function App() {
               ) : (
                 <div className="changes-stack">
                   <StagingPanel
+                    key={snapshot.path}
                     snapshot={snapshot}
                     onStage={handleStage}
                     onUnstage={handleUnstage}
@@ -534,8 +735,28 @@ export default function App() {
                     onUnstageAll={handleUnstageAll}
                     onSelectFile={handleSelectFile}
                   />
-                  <CommitComposer stagedCount={stagedCount} identityOk onCommit={handleCommit} />
-                  <DiffView files={workingDiff} loading={diffLoading} />
+                  <CommitComposer
+                    stagedCount={stagedCount}
+                    hasConflicts={hasConflicts}
+                    submitting={committing}
+                    onCommit={handleCommit}
+                  />
+                  {effectiveSelection && (
+                    <div className="diff-scope-bar">
+                      <span className="diff-scope-label" title={effectiveSelection.path}>
+                        {effectiveSelection.path}
+                      </span>
+                      <button
+                        type="button"
+                        className="diff-scope-toggle"
+                        aria-pressed={showAllWorkingFiles}
+                        onClick={() => setShowAllWorkingFiles((value) => !value)}
+                      >
+                        {showAllWorkingFiles ? 'Selected file' : 'All files'}
+                      </button>
+                    </div>
+                  )}
+                  <DiffView files={visibleWorkingDiff} loading={diffLoading} />
                 </div>
               )}
             </div>
@@ -549,6 +770,67 @@ export default function App() {
 
       <ErrorToasts toasts={toasts} onDismiss={dismissToast} />
       <ShortcutsOverlay open={shortcutsOpen} onClose={closeShortcuts} />
+
+      {branchDialogOpen && (
+        <BranchNameDialog
+          open
+          onConfirm={handleCreateBranch}
+          onCancel={() => setBranchDialogOpen(false)}
+        />
+      )}
+
+      {deleteDialog && (
+        <ConfirmDialog
+          // Remount on every step so Cancel is refocused (autoFocus runs again);
+          // the destructive button must never retain focus across steps.
+          key={deleteDialog.step}
+          open
+          danger
+          title={
+            deleteDialog.step === 'force'
+              ? 'Discard unmerged commits?'
+              : deleteDialog.step === 'remote'
+                ? 'Delete remote branch?'
+                : 'Delete branch?'
+          }
+          confirmLabel={
+            deleteDialog.step === 'force'
+              ? 'Force delete'
+              : deleteDialog.step === 'remote'
+                ? 'Delete remote branch'
+                : 'Delete'
+          }
+          onConfirm={handleDeleteConfirm}
+          onCancel={handleDeleteCancel}
+          extraAction={
+            deleteDialog.step === 'remote'
+              ? { label: 'Delete local only', onClick: handleDeleteLocalOnly }
+              : undefined
+          }
+        >
+          {deleteDialog.step === 'confirm' && (
+            <>
+              <p>Delete local branch <strong>{deleteDialog.target}</strong>?</p>
+              {deleteDialog.unmerged > 0 && (
+                <p>
+                  This branch has {deleteDialog.unmerged} unmerged commit(s) that would be
+                  discarded.
+                </p>
+              )}
+              <p>This cannot be undone.</p>
+            </>
+          )}
+          {deleteDialog.step === 'force' && (
+            <>
+              <p>Branch <strong>{deleteDialog.target}</strong> is not fully merged.</p>
+              <p>Permanently discard its {deleteDialog.unmerged} unmerged commit(s)?</p>
+            </>
+          )}
+          {deleteDialog.step === 'remote' && (
+            <p>Also delete <strong>{deleteDialog.target}</strong> from the remote?</p>
+          )}
+        </ConfirmDialog>
+      )}
     </div>
   );
 }

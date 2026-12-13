@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node tests/graphWindow.test.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",
