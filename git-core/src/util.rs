@@ -6,20 +6,35 @@ use std::process::{Command, Output, Stdio};
 
 use crate::error::{GitError, Result};
 
-/// Run git in `repo` and fail with a translated [`GitError`] on non-zero exit.
-pub fn run_git<I, S>(repo: &Path, args: I) -> Result<Output>
+/// Force a stable C locale on a command whose output is parsed as text.
+///
+/// Git translates `%(upstream:track)` (e.g. `ahead`/`behind`) via gettext, so
+/// parsing must not depend on the caller's locale. `LC_ALL` overrides
+/// `LC_MESSAGES` and therefore has to be removed explicitly; `LANGUAGE` is a
+/// GNU gettext override that must be neutralized as well.
+pub(crate) fn force_c_locale(cmd: &mut Command) {
+    cmd.env_remove("LC_ALL")
+        .env("LC_MESSAGES", "C")
+        .env("LANGUAGE", "C");
+}
+
+fn git_command(repo: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo).stdin(Stdio::null());
+    cmd
+}
+
+fn run_git_output<I, S>(repo: &Path, args: I, c_locale: bool) -> Result<Output>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
     let args: Vec<S> = args.into_iter().collect();
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(&args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(GitError::io)?;
+    let mut cmd = git_command(repo);
+    if c_locale {
+        force_c_locale(&mut cmd);
+    }
+    let output = cmd.args(&args).output().map_err(GitError::io)?;
 
     if !output.status.success() {
         let strs: Vec<&str> = args
@@ -29,6 +44,28 @@ where
         return Err(GitError::from_command(&strs, &output));
     }
     Ok(output)
+}
+
+/// Run git in `repo` and fail with a translated [`GitError`] on non-zero exit.
+pub fn run_git<I, S>(repo: &Path, args: I) -> Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    run_git_output(repo, args, false)
+}
+
+/// Like [`run_git_text`], but forces a C locale so git's localized text
+/// (notably `%(upstream:track)`) stays parseable on non-English systems.
+pub fn run_git_text_c_locale<I, S>(repo: &Path, args: I) -> Result<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let output = run_git_output(repo, args, true)?;
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .trim_end_matches(|c| c == '\n' || c == '\r')
+        .to_string())
 }
 
 /// Run git and return trimmed stdout as a UTF-8 string (lossy).
@@ -50,13 +87,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(GitError::io)
+    git_command(repo).args(args).output().map_err(GitError::io)
 }
 
 /// True when `git -C repo rev-parse --git-dir` succeeds.
@@ -91,4 +122,28 @@ pub fn parse_git_timestamp(raw: &str) -> i64 {
 /// Shorten a full hash to the standard 7 characters.
 pub fn short_hash(hash: &str) -> String {
     hash.chars().take(7).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn force_c_locale_neutralizes_all_inherited_overrides() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env("LC_ALL", "de_DE.UTF-8")
+            .env("LC_MESSAGES", "de_DE.UTF-8")
+            .env("LANGUAGE", "de")
+            .args([
+                "-c",
+                r#"printf '%s|%s|%s' "${LC_ALL-unset}" "${LC_MESSAGES-unset}" "${LANGUAGE-unset}""#,
+            ]);
+
+        // LC_ALL must be gone entirely; the other two must be forced to C.
+        force_c_locale(&mut cmd);
+        let output = cmd.output().expect("run shell");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "unset|C|C");
+    }
 }
