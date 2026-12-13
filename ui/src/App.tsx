@@ -187,6 +187,7 @@ export default function App() {
   const [rightTab, setRightTab] = useState<'inspector' | 'changes'>('inspector');
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [branchDialogOpen, setBranchDialogOpen] = useState(false);
+  const [branchStartPoint, setBranchStartPoint] = useState<string | null | undefined>(undefined);
   const [deleteDialog, setDeleteDialog] = useState<DeleteDialogState | null>(null);
   const [workingDiff, setWorkingDiff] = useState<FileDiff[]>([]);
   const [diffLoading, setDiffLoading] = useState(false);
@@ -360,10 +361,16 @@ export default function App() {
     [runMutation],
   );
 
-  const handleNewBranch = useCallback(() => {
-    if (!repoPath) return;
-    setBranchDialogOpen(true);
-  }, [repoPath]);
+  const handleNewBranch = useCallback(
+    (startPoint?: string | null) => {
+      if (!repoPath) return;
+      // Capture the ref supplied by a Sidebar row/menu action (or undefined for
+      // Cmd/Ctrl+B) so the in-app name dialog can create from that start point.
+      setBranchStartPoint(startPoint);
+      setBranchDialogOpen(true);
+    },
+    [repoPath],
+  );
 
   const handleCreateBranch = useCallback(
     (value: string) => {
@@ -371,17 +378,19 @@ export default function App() {
       if (!repoPath) return;
       const name = value.trim();
       if (!name) return;
+      // Sidebar row/menu actions provide the clicked ref; Cmd/Ctrl+B calls
+      // this with no arguments and falls back to the selected timeline commit.
       void runMutation(
         (path) =>
           api.createBranch(path, {
             name,
-            startPoint: selectedHash ?? null,
+            startPoint: branchStartPoint ?? selectedHash ?? null,
             checkout: true,
           }),
         `Created branch ${name}.`,
       );
     },
-    [repoPath, runMutation, selectedHash],
+    [repoPath, runMutation, selectedHash, branchStartPoint],
   );
 
   const handleDelete = useCallback(

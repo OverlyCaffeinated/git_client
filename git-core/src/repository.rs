@@ -88,17 +88,21 @@ impl GitRepo {
 
     /// HEAD state, including detached and unborn (empty repository) cases.
     pub fn head_info(&self) -> Result<HeadInfo> {
-        let branch = run_git_checked(self.root(), ["symbolic-ref", "--quiet", "--short", "HEAD"])
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        // A non-zero exit is expected for detached/unborn HEAD; only failures
+        // to *run* git (I/O errors) should abort the snapshot.
+        let symbolic = run_git_checked(self.root(), ["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+        let branch = symbolic
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&symbolic.stdout).trim().to_string());
 
         let detached = branch.is_none();
 
-        let commit = run_git_checked(self.root(), ["rev-parse", "HEAD"])
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        let revision = run_git_checked(self.root(), ["rev-parse", "HEAD"])?;
+        let commit = revision
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&revision.stdout).trim().to_string());
 
         let unborn = commit.is_none();
         let short = commit.as_ref().map(|h| short_hash(h));
@@ -118,7 +122,8 @@ impl GitRepo {
         let path = root.clone();
         let head = self.head_info()?;
 
-        // An unborn HEAD has no commits, refs or status entries to walk.
+        // An unborn HEAD has no *history* to walk, but orphan branches still
+        // have refs: load them so users can switch back to an existing branch.
         let commits = if head.unborn {
             Vec::new()
         } else {
@@ -129,21 +134,9 @@ impl GitRepo {
         } else {
             self.build_ref_index()?
         };
-        let branches = if head.unborn {
-            Vec::new()
-        } else {
-            self.list_branches()?
-        };
-        let remote_branches = if head.unborn {
-            Vec::new()
-        } else {
-            self.list_remote_branches()?
-        };
-        let tags = if head.unborn {
-            Vec::new()
-        } else {
-            self.list_tags()?
-        };
+        let branches = self.list_branches()?;
+        let remote_branches = self.list_remote_branches()?;
+        let tags = self.list_tags()?;
         let status = self.worktree_status()?;
         let (ahead, behind) = if head.unborn || head.detached {
             (0, 0)
@@ -201,3 +194,126 @@ impl GitRepo {
 
 #[allow(dead_code)]
 fn _unused_path_type(_: &PathBuf) {}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    struct TestRepo {
+        dir: PathBuf,
+        repo: GitRepo,
+        /// Empty config outside the work tree isolates tests from the host.
+        config_file: PathBuf,
+    }
+
+    impl TestRepo {
+        fn new() -> Self {
+            let unique = format!(
+                "gitcore-repository-{}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            let dir = std::env::temp_dir().join(&unique);
+            fs::create_dir_all(&dir).expect("create temp dir");
+            let config_file = std::env::temp_dir().join(format!("{}-gitconfig", unique));
+            fs::write(&config_file, b"").expect("create empty git config");
+            let test = Self {
+                dir: dir.clone(),
+                repo: GitRepo { path: dir },
+                config_file,
+            };
+            test.git(&["init", "-q"]);
+            test.git(&["config", "user.name", "Test User"]);
+            test.git(&["config", "user.email", "test@example.com"]);
+            test
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&self.dir)
+                .env("GIT_AUTHOR_NAME", "Test User")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test User")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .env("GIT_CONFIG_GLOBAL", &self.config_file)
+                .env("GIT_CONFIG_SYSTEM", &self.config_file)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+
+        fn default_branch(&self) -> String {
+            self.git(&["symbolic-ref", "--short", "HEAD"])
+        }
+
+        fn write(&self, rel: &str, content: &[u8]) {
+            let target = self.dir.join(rel);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).expect("create parent");
+            }
+            fs::write(target, content).expect("write");
+        }
+    }
+
+    impl Drop for TestRepo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+            let _ = fs::remove_file(&self.config_file);
+        }
+    }
+
+    #[test]
+    fn snapshot_loads_refs_from_an_orphan_branch() {
+        let t = TestRepo::new();
+        t.write("file.txt", b"base\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "base"]);
+        let original = t.default_branch();
+        t.git(&["tag", "v1"]);
+        t.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+        t.git(&["checkout", "-q", "--orphan", "fresh"]);
+        let head = t.repo.head_info().expect("head info");
+        assert!(head.unborn, "orphan HEAD has no commit");
+        assert_eq!(head.branch.as_deref(), Some("fresh"));
+
+        let snapshot = t.repo.snapshot().expect("orphan snapshot");
+        assert!(snapshot.head.unborn);
+        assert!(snapshot.commits.is_empty());
+        assert!(snapshot
+            .branches
+            .iter()
+            .any(|branch| branch.name == original && !branch.is_active));
+        // An orphan branch has no ref of its own until its first commit, but
+        // HEAD still reports its name.
+        assert_eq!(snapshot.head.branch.as_deref(), Some("fresh"));
+        assert!(snapshot
+            .remote_branches
+            .iter()
+            .any(|branch| branch.full_name == "origin/main"));
+        assert!(snapshot.tags.iter().any(|tag| tag.name == "v1"));
+
+        // The listed ref is usable: the user can still switch back.
+        t.repo.checkout_branch(&original).expect("switch back");
+        assert!(!t.repo.head_info().expect("head info").unborn);
+    }
+}
