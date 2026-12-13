@@ -36,8 +36,12 @@ function isEditableTarget(target: EventTarget | null): boolean {
  *  - Esc always fires (so overlays can be closed and selections cleared).
  *  - Ctrl/Cmd+Enter inside the commit composer is handled by the composer
  *    itself, which stops propagation so this hook cannot double-submit.
+ *
+ * When `enabled` is false (e.g. a branch/confirmation modal is open) every
+ * shortcut except Esc is suppressed so background actions cannot fire behind
+ * a dialog. Esc remains active so the active dialog can still be dismissed.
  */
-export function useShortcuts(handlers: ShortcutHandlers): void {
+export function useShortcuts(handlers: ShortcutHandlers, enabled = true): void {
   const handlersRef = useRef(handlers);
   handlersRef.current = handlers;
   const isMac = useRef(detectMac()).current;
@@ -46,11 +50,14 @@ export function useShortcuts(handlers: ShortcutHandlers): void {
     const handleKeyDown = (event: KeyboardEvent) => {
       const current = handlersRef.current;
 
-      // Esc works everywhere, including inside fields.
+      // Esc works everywhere, including inside fields and while shortcuts
+      // are otherwise disabled, so a modal can always be dismissed.
       if (event.key === 'Escape') {
         current.onEscape?.();
         return;
       }
+
+      if (!enabled) return;
 
       // Never hijack typing. Navigation and '?' must reach the field normally.
       if (isEditableTarget(event.target)) return;
@@ -106,7 +113,7 @@ export function useShortcuts(handlers: ShortcutHandlers): void {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isMac]);
+  }, [isMac, enabled]);
 }
 
 export default useShortcuts;

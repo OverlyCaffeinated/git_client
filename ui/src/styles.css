@@ -18,6 +18,24 @@
   --text-muted: #9aa8b8;
   --text-dim: #6c7c8f;
 
+  /* Legacy token aliases used by older inline styles (see GIT-39). Without
+     these, components fell back to light-theme colors against --text and
+     became unreadable white-on-white in the dark theme. */
+  --panel: var(--bg-panel);
+  --panel-alt: var(--bg-elevated);
+  --panel-header: var(--bg-elevated);
+  --muted: var(--text-muted);
+  --button-bg: var(--bg-row);
+  --button-active-bg: var(--accent-strong);
+  /* Toast surfaces must be dark: otherwise --muted/--accent text renders as
+     light-grey-on-white against the #ffffff fallback in ErrorToasts. */
+  --toast-bg: var(--bg-elevated);
+  --toast-fg: var(--text);
+  /* Inputs, warning copy, and disabled buttons used by CommitComposer. */
+  --input-bg: var(--bg-input);
+  --warn-text: var(--amber);
+  --button-disabled: #334155;
+
   --accent: #58a6ff;
   --accent-strong: #2f7fd4;
   --accent-soft: rgba(88, 166, 255, 0.13);
@@ -227,8 +245,10 @@ input::placeholder, textarea::placeholder { color: var(--text-dim); }
 /* ---------- Three-pane workspace ---------- */
 .workspace {
   display: grid;
-  /* Inline styles from App.tsx override these with the persisted widths. */
-  grid-template-columns: 246px 6px minmax(360px, 1fr) 6px 380px;
+  /* Inline styles from App.tsx override these with the effective (window-fit)
+     widths. Minimums: 200 + 6 + 340 + 6 + 300 + 4 gaps = 856px, which fits
+     within the 860px app minimum and the 900px native window minimum. */
+  grid-template-columns: 200px 6px minmax(340px, 1fr) 6px 300px;
   gap: 1px;
   min-height: 0;
   background: var(--border);
@@ -417,8 +437,8 @@ body.is-resizing * {
 .context-item--danger:hover { background: var(--red-soft); }
 
 /* ---------- Center: timeline + graph ---------- */
-/* Timeline owns its own scrolling and renders one small GraphCanvas per row;
-   do not restyle those SVGs as a sticky full-height column. */
+/* Timeline owns its own scrolling and renders one GraphCanvas over the visible
+   row window; do not restyle that SVG as a sticky full-height column. */
 .timeline-scroll { min-height: 0; }
 .graph-canvas { display: block; flex: 0 0 auto; }
 .graph-canvas-empty { fill: var(--text-dim); font-family: var(--mono); font-size: 11px; }
@@ -756,6 +776,11 @@ body.is-resizing * {
 .modal-title, .shortcuts-title { margin: 0 0 14px; font-size: 17px; font-weight: 650; }
 .modal-field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
 .modal-field label { color: var(--text-muted); font-size: 11px; font-weight: 600; }
+.modal-field input { width: 100%; font-family: var(--mono); }
+.modal-message { margin: 0; color: var(--text-muted); font-size: 12px; line-height: 1.5; }
+.modal-message p { margin: 0 0 8px; }
+.modal-message p:last-child { margin-bottom: 0; }
+.modal-message strong { color: var(--text); font-family: var(--mono); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
 .shortcuts-list { display: grid; grid-template-columns: auto 1fr; gap: 8px 18px; font-size: 12px; }
 .shortcut-key {

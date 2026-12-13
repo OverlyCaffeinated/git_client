@@ -1,16 +1,18 @@
 //! Shared helpers for invoking the installed `git` binary.
 
+use std::env;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use crate::error::{GitError, Result};
 
-/// Force a stable C locale on a command whose output is parsed as text.
+/// Force a stable C message locale on a command whose output is parsed as text.
 ///
-/// Git translates `%(upstream:track)` (e.g. `ahead`/`behind`) via gettext, so
-/// parsing must not depend on the caller's locale. `LC_ALL` overrides
-/// `LC_MESSAGES` and therefore has to be removed explicitly; `LANGUAGE` is a
+/// Git translates stderr and `%(upstream:track)` (e.g. `ahead`/`behind`) via
+/// gettext, so parsing must not depend on the caller's locale. `LC_ALL`
+/// overrides `LC_MESSAGES` and therefore has to be removed explicitly (without
+/// pinning it to `C`, which would force an ASCII `LC_CTYPE`); `LANGUAGE` is a
 /// GNU gettext override that must be neutralized as well.
 pub(crate) fn force_c_locale(cmd: &mut Command) {
     cmd.env_remove("LC_ALL")
@@ -18,23 +20,59 @@ pub(crate) fn force_c_locale(cmd: &mut Command) {
         .env("LANGUAGE", "C");
 }
 
-fn git_command(repo: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo).stdin(Stdio::null());
-    cmd
+/// Build a `git` command in `repo` with the environment and platform settings
+/// every invocation needs.
+///
+/// `GitError::from_command` matches English phrases in git's stderr, so the
+/// child's message locale is pinned to C regardless of the user's settings
+/// while their character classification locale is preserved. On Windows,
+/// release GUI builds (`windows_subsystem = "windows"`) would otherwise flash
+/// a console window on every command, including background polls.
+fn git_command<I, S>(repo: &Path, args: I) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut command = Command::new("git");
+
+    // When `LC_CTYPE` was not configured by the caller, reuse the old `LC_ALL`
+    // value so the character classification the user chose is not lost when
+    // `LC_ALL` is removed below.
+    let lctype_from_lc_all = if env::var_os("LC_CTYPE").is_none() {
+        env::var_os("LC_ALL")
+    } else {
+        None
+    };
+
+    command
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .stdin(Stdio::null());
+    force_c_locale(&mut command);
+
+    if let Some(lctype) = lctype_from_lc_all {
+        command.env("LC_CTYPE", lctype);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    command
 }
 
-fn run_git_output<I, S>(repo: &Path, args: I, c_locale: bool) -> Result<Output>
+/// Run git in `repo` and fail with a translated [`GitError`] on non-zero exit.
+pub fn run_git<I, S>(repo: &Path, args: I) -> Result<Output>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
     let args: Vec<S> = args.into_iter().collect();
-    let mut cmd = git_command(repo);
-    if c_locale {
-        force_c_locale(&mut cmd);
-    }
-    let output = cmd.args(&args).output().map_err(GitError::io)?;
+    let output = git_command(repo, &args).output().map_err(GitError::io)?;
 
     if !output.status.success() {
         let strs: Vec<&str> = args
@@ -46,26 +84,14 @@ where
     Ok(output)
 }
 
-/// Run git in `repo` and fail with a translated [`GitError`] on non-zero exit.
-pub fn run_git<I, S>(repo: &Path, args: I) -> Result<Output>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
-{
-    run_git_output(repo, args, false)
-}
-
-/// Like [`run_git_text`], but forces a C locale so git's localized text
+/// Like [`run_git_text`], forcing a C message locale so git's localized text
 /// (notably `%(upstream:track)`) stays parseable on non-English systems.
 pub fn run_git_text_c_locale<I, S>(repo: &Path, args: I) -> Result<String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let output = run_git_output(repo, args, true)?;
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .trim_end_matches(|c| c == '\n' || c == '\r')
-        .to_string())
+    run_git_text(repo, args)
 }
 
 /// Run git and return trimmed stdout as a UTF-8 string (lossy).
@@ -87,7 +113,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    git_command(repo).args(args).output().map_err(GitError::io)
+    git_command(repo, args).output().map_err(GitError::io)
 }
 
 /// True when `git -C repo rev-parse --git-dir` succeeds.
@@ -127,6 +153,80 @@ pub fn short_hash(hash: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every git child must produce English messages so
+    /// `GitError::from_command`'s phrase matching works under non-English
+    /// system locales, but must do so without pinning `LC_ALL=C` (which would
+    /// silently force an ASCII `LC_CTYPE` and break UTF-8 handling).
+    #[test]
+    fn git_command_forces_c_locale() {
+        let command = git_command(Path::new("/tmp"), ["status", "--short"]);
+        let envs: Vec<_> = command.get_envs().collect();
+
+        for key in ["LC_MESSAGES", "LANGUAGE"] {
+            assert!(
+                envs.iter()
+                    .any(|(k, v)| *k == OsStr::new(key) && *v == Some(OsStr::new("C"))),
+                "git command must set {}=C, got {:?}",
+                key,
+                envs
+            );
+        }
+
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == OsStr::new("LC_ALL") && v.is_none()),
+            "git command must remove LC_ALL so it cannot override LC_MESSAGES \
+             or clobber LC_CTYPE, got {:?}",
+            envs
+        );
+    }
+
+    /// Once `LC_ALL` is removed, the caller's character classification must be
+    /// preserved: an existing `LC_CTYPE` stays inherited, and only when it is
+    /// unset is the previous `LC_ALL` value copied into `LC_CTYPE`.
+    #[test]
+    fn git_command_preserves_lctype_when_lc_all_is_removed() {
+        let command = git_command(Path::new("/tmp"), ["status", "--short"]);
+        let envs: Vec<_> = command.get_envs().collect();
+
+        let expected = if env::var_os("LC_CTYPE").is_none() {
+            env::var_os("LC_ALL")
+        } else {
+            None
+        };
+
+        match expected {
+            Some(value) => assert!(
+                envs.iter()
+                    .any(|(k, v)| *k == OsStr::new("LC_CTYPE") && *v == Some(value.as_os_str())),
+                "git command must copy LC_ALL into an unset LC_CTYPE, got {:?}",
+                envs
+            ),
+            None => assert!(
+                envs.iter().all(|(k, _)| *k != OsStr::new("LC_CTYPE")),
+                "git command must leave LC_CTYPE inherited when no fallback is needed, got {:?}",
+                envs
+            ),
+        }
+    }
+
+    /// The shared builder must still target the requested repository and pass
+    /// arguments through unchanged.
+    #[test]
+    fn git_command_targets_repo_and_forwards_args() {
+        let command = git_command(Path::new("/repo"), ["rev-parse", "--git-dir"]);
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                OsStr::new("-C"),
+                OsStr::new("/repo"),
+                OsStr::new("rev-parse"),
+                OsStr::new("--git-dir"),
+            ]
+        );
+    }
 
     #[test]
     #[cfg(unix)]

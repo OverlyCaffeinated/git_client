@@ -12,7 +12,7 @@ const styles: Record<string, CSSProperties> = {
     minHeight: '100%',
     padding: 32,
     boxSizing: 'border-box',
-    color: 'var(--text, #1f2937)',
+    color: 'var(--text, #e6edf3)',
   },
   card: {
     width: '100%',
@@ -20,10 +20,10 @@ const styles: Record<string, CSSProperties> = {
     textAlign: 'center',
     padding: '48px 40px',
     borderRadius: 16,
-    border: '1px solid var(--border, #e5e7eb)',
+    border: '1px solid var(--border, #232c38)',
     background:
-      'linear-gradient(160deg, var(--panel, #ffffff) 0%, var(--panel-alt, #f9fafb) 100%)',
-    boxShadow: '0 18px 50px rgba(0,0,0,0.08)',
+      'linear-gradient(160deg, var(--bg-panel, #0f141b) 0%, var(--bg-elevated, #141b24) 100%)',
+    boxShadow: '0 18px 50px rgba(0,0,0,0.45)',
   },
   iconWrap: {
     display: 'inline-flex',
@@ -32,8 +32,8 @@ const styles: Record<string, CSSProperties> = {
     width: 72,
     height: 72,
     borderRadius: 20,
-    background: 'rgba(37,99,235,0.12)',
-    color: 'var(--accent, #2563eb)',
+    background: 'var(--accent-soft, rgba(88, 166, 255, 0.13))',
+    color: 'var(--accent, #58a6ff)',
     marginBottom: 18,
   },
   title: {
@@ -47,7 +47,7 @@ const styles: Record<string, CSSProperties> = {
     maxWidth: 380,
     lineHeight: 1.6,
     fontSize: 14,
-    color: 'var(--muted, #6b7280)',
+    color: 'var(--text-muted, #9aa8b8)',
   },
   button: {
     display: 'inline-flex',
@@ -56,17 +56,17 @@ const styles: Record<string, CSSProperties> = {
     padding: '11px 20px',
     borderRadius: 9,
     border: 0,
-    background: 'var(--accent, #2563eb)',
+    background: 'var(--accent-strong, #2f7fd4)',
     color: '#fff',
     fontWeight: 650,
     fontSize: 14,
     cursor: 'pointer',
-    boxShadow: '0 6px 16px rgba(37,99,235,0.25)',
+    boxShadow: '0 6px 16px rgba(0,0,0,0.35)',
   },
   hint: {
     marginTop: 20,
     fontSize: 12,
-    color: 'var(--muted, #6b7280)',
+    color: 'var(--text-muted, #9aa8b8)',
   },
 };
 

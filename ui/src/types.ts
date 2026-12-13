@@ -82,11 +82,12 @@ export interface CommitSummary {
 /**
  * `Decoration` is ADJACENTLY tagged in Rust:
  * `#[serde(rename_all = "camelCase", tag = "type", content = "data")]`.
- * Wire form: `{ type: 'head', data: null }` or
- * `{ type: 'localBranch', data: { name, upstream } }`, etc.
+ * Rust's unit variant `Head` serializes without a `data` field, so `data` is
+ * absent (not `null`): `{ type: 'head' }`. Other variants carry `data`, e.g.
+ * `{ type: 'localBranch', data: { name, upstream } }`.
  */
 export type Decoration =
-  | { type: 'head'; data: null }
+  | { type: 'head'; data?: undefined }
   | { type: 'localBranch'; data: { name: string; upstream: string | null } }
   | { type: 'remoteBranch'; data: { remote: string; name: string } }
   | { type: 'tag'; data: { name: string; annotated: boolean } };
