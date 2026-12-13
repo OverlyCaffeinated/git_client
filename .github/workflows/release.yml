@@ -76,6 +76,14 @@ jobs:
       - name: Cache Rust build
         uses: swatinem/rust-cache@v2
 
+      # `cargo test --workspace` compiles src-tauri, which needs the same GTK
+      # system libraries as the bundlers even though verify does no packaging.
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+            librsvg2-dev patchelf libssl-dev libxdo-dev
+
       - name: Install UI dependencies
         run: npm ci --prefix ui
 
@@ -142,7 +150,7 @@ jobs:
         if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev \
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
             librsvg2-dev patchelf libssl-dev libxdo-dev
 
       - name: Install UI dependencies
