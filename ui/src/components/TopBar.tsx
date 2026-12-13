@@ -2,6 +2,9 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useApp } from '../store';
 import type { RepoSnapshot } from '../types';
 
+/** The remote operation currently in flight for the active tab. */
+export type SyncOperation = 'fetch' | 'pull' | 'push';
+
 export interface TopBarProps {
   snapshot: RepoSnapshot | null;
   onRefresh: () => void;
@@ -10,6 +13,12 @@ export interface TopBarProps {
   onShortcuts: () => void;
   /** Optional shortcut to jump the selection to HEAD. */
   onJumpHead?: () => void;
+  /** Optional remote sync handlers; rendered only while a repo is open. */
+  onFetch?: () => void;
+  onPull?: () => void;
+  onPush?: () => void;
+  /** Active sync operation for this tab, or null when idle. */
+  syncing?: SyncOperation | null;
 }
 
 export function TopBar({
@@ -18,6 +27,10 @@ export function TopBar({
   onOpen,
   onShortcuts,
   onJumpHead,
+  onFetch,
+  onPull,
+  onPush,
+  syncing = null,
 }: TopBarProps) {
   const { repoPath, openRepo, loading } = useApp();
   const [pathInput, setPathInput] = useState(repoPath ?? snapshot?.path ?? '');
@@ -40,6 +53,19 @@ export function TopBar({
       : 'head-pill';
 
   const repoName = snapshot?.name || 'No repository';
+
+  // Any in-flight sync (or a reload) for this tab disables the whole group;
+  // the active operation alone decides which button shows its busy label.
+  const syncBusy = !!syncing || loading;
+  // Fetch is safe on any HEAD; Pull and Push need a real branch to update.
+  const branchBlocked = !head || head.detached || head.unborn;
+  const branchBlockTitle = !head
+    ? 'HEAD information is unavailable.'
+    : head.unborn
+      ? 'Cannot pull or push before the first commit (unborn HEAD).'
+      : head.detached
+        ? 'Check out a branch to pull or push (HEAD is detached).'
+        : undefined;
 
   // Manual entry remains as a fallback; the primary action uses the native dialog.
   const handleSubmit = (event: FormEvent) => {
@@ -70,36 +96,90 @@ export function TopBar({
         )}
       </div>
 
-      <div className="topbar-path">
-        <button
-          className="btn btn--primary"
-          type="button"
-          onClick={onOpen}
-          disabled={loading}
-          title="Choose a repository folder (Cmd/Ctrl+O)"
-        >
-          {loading ? 'Opening…' : 'Open repository…'}
-        </button>
-        <form className="topbar-path-form" onSubmit={handleSubmit}>
-          <input
-            ref={pathInputRef}
-            className="path-input"
-            value={pathInput}
-            onChange={(event) => setPathInput(event.target.value)}
-            placeholder="Or paste a repository path"
-            spellCheck={false}
-            aria-label="Repository path"
-          />
+      {snapshot ? (
+        <div className="topbar-git-actions">
           <button
-            className="btn"
-            type="submit"
-            disabled={loading || !pathInput.trim()}
-            title="Open the typed path"
+            className="btn btn--ghost"
+            type="button"
+            onClick={onFetch}
+            disabled={syncBusy}
+            aria-busy={syncing === 'fetch'}
+            title="Fetch from remote"
           >
-            Open path
+            <span aria-hidden="true">↓</span>{' '}
+            {syncing === 'fetch' ? 'Fetching…' : 'Fetch'}
           </button>
-        </form>
-      </div>
+          <button
+            className="btn btn--ghost"
+            type="button"
+            onClick={onPull}
+            disabled={syncBusy || branchBlocked}
+            aria-busy={syncing === 'pull'}
+            title={branchBlockTitle ?? 'Pull latest changes from remote'}
+          >
+            <span aria-hidden="true">↓</span>{' '}
+            {syncing === 'pull' ? 'Pulling…' : 'Pull'}
+            {snapshot.behind > 0 && (
+              <span
+                className="sync-badge sync-badge--behind"
+                title={`${snapshot.behind} commit(s) behind upstream`}
+              >
+                {snapshot.behind}
+              </span>
+            )}
+          </button>
+          <button
+            className="btn btn--ghost"
+            type="button"
+            onClick={onPush}
+            disabled={syncBusy || branchBlocked}
+            aria-busy={syncing === 'push'}
+            title={branchBlockTitle ?? 'Push local changes to remote'}
+          >
+            <span aria-hidden="true">↑</span>{' '}
+            {syncing === 'push' ? 'Pushing…' : 'Push'}
+            {snapshot.ahead > 0 && (
+              <span
+                className="sync-badge sync-badge--ahead"
+                title={`${snapshot.ahead} commit(s) ahead of upstream`}
+              >
+                {snapshot.ahead}
+              </span>
+            )}
+          </button>
+        </div>
+      ) : (
+        <div className="topbar-path">
+          <button
+            className="btn btn--primary"
+            type="button"
+            onClick={onOpen}
+            disabled={loading}
+            title="Choose a repository folder (Cmd/Ctrl+O)"
+          >
+            {loading ? 'Opening…' : 'Open repository…'}
+          </button>
+          <form className="topbar-path-form" onSubmit={handleSubmit}>
+            <input
+              ref={pathInputRef}
+              className="path-input"
+              value={pathInput}
+              onChange={(event) => setPathInput(event.target.value)}
+              placeholder="Or paste a repository path"
+              spellCheck={false}
+              aria-label="Repository path"
+            />
+            <button
+              className="btn"
+              type="submit"
+              disabled={loading || !pathInput.trim()}
+              title="Open the typed path"
+            >
+              Open path
+            </button>
+          </form>
+        </div>
+      )}
 
       <div className="topbar-actions">
         {onJumpHead && head?.commitHash && (

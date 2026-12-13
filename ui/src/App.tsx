@@ -11,7 +11,7 @@ import * as api from './api';
 import { useApp } from './store';
 import type { FileDiff, GraphConnection, GraphLayout, GraphRow, RepoSnapshot } from './types';
 
-import { TopBar } from './components/TopBar';
+import { TopBar, type SyncOperation } from './components/TopBar';
 import { Sidebar } from './components/Sidebar';
 import { Timeline } from './components/Timeline';
 import { Inspector } from './components/Inspector';
@@ -260,6 +260,13 @@ export default function App() {
   const [committingTabs, setCommittingTabs] = useState<Record<string, boolean>>({});
   const commitInFlight = useRef<Record<string, boolean>>({});
   const committing = !!committingTabs[activeTabId];
+
+  // Remote sync state is per tab too: the active operation drives that tab's
+  // busy label, while the ref blocks a second sync from the same tab. A slow
+  // sync in one tab must neither be cleared by nor block another tab.
+  const [syncingTabs, setSyncingTabs] = useState<Record<string, SyncOperation | null>>({});
+  const syncInFlight = useRef<Record<string, boolean>>({});
+  const syncing = syncingTabs[activeTabId] ?? null;
 
   // Track the window so the panes can shrink (and later grow back) without
   // ever pushing the detail pane outside a narrow window.
@@ -516,6 +523,46 @@ export default function App() {
     [repoPath, activeTabId, hasConflicts, runMutation],
   );
 
+  // Every remote sync captures its originating tab and path before the IPC
+  // call, then refreshes that same tab after success. Switching tabs mid-flight
+  // therefore cannot retarget a response to a different repository.
+  const runSync = useCallback(
+    async (
+      operation: SyncOperation,
+      call: (path: string) => Promise<unknown>,
+      success: string,
+    ): Promise<void> => {
+      const originTabId = activeTabId;
+      const originPath = repoPath;
+      if (!originPath || syncInFlight.current[originTabId]) return;
+      syncInFlight.current[originTabId] = true;
+      setSyncingTabs((prev) => ({ ...prev, [originTabId]: operation }));
+      try {
+        await call(originPath);
+        await refreshTab(originTabId);
+        pushToast('success', success);
+      } catch (error) {
+        pushToast('error', errorMessage(error), errorDetails(error));
+      } finally {
+        syncInFlight.current[originTabId] = false;
+        setSyncingTabs((prev) => ({ ...prev, [originTabId]: null }));
+      }
+    },
+    [activeTabId, repoPath, refreshTab, pushToast],
+  );
+
+  const handleFetch = useCallback(() => {
+    void runSync('fetch', api.fetchRemote, 'Fetched remote changes.');
+  }, [runSync]);
+
+  const handlePull = useCallback(() => {
+    void runSync('pull', api.pullRemote, 'Pulled latest changes.');
+  }, [runSync]);
+
+  const handlePush = useCallback(() => {
+    void runSync('push', api.pushRemote, 'Pushed changes to remote.');
+  }, [runSync]);
+
   const handleCheckout = useCallback(
     (name: string) => {
       void runMutation((path) => api.checkoutBranch(path, name), `Switched to ${name}.`);
@@ -741,6 +788,10 @@ export default function App() {
         onOpen={handleOpen}
         onShortcuts={() => setShortcutsOpen(true)}
         onJumpHead={handleJumpHead}
+        onFetch={handleFetch}
+        onPull={handlePull}
+        onPush={handlePush}
+        syncing={syncing}
       />
 
       {snapshot ? (

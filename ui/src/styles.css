@@ -294,6 +294,39 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 .topbar-path { display: flex; gap: 8px; min-width: 0; align-items: center; }
 .topbar-path-form { display: flex; gap: 6px; min-width: 0; flex: 1 1 auto; }
 
+/* Center controls once a repository is open (GIT-51). Compact buttons keep the
+   group centered inside the middle grid column at 900px without stretching
+   across the extra space on wide viewports. */
+.topbar-git-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 0;
+}
+.topbar-git-actions .btn { padding: 6px 10px; font-size: 12px; }
+.topbar-git-actions .btn[aria-busy="true"] { border-color: var(--accent); color: var(--accent); }
+
+.sync-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1;
+}
+.sync-badge--ahead { background: var(--green-soft); color: var(--green); }
+.sync-badge--behind { background: var(--amber-soft); color: var(--amber); }
+
+@media (max-width: 960px) {
+  .topbar-git-actions { gap: 4px; }
+  .topbar-git-actions .btn { padding: 5px 8px; }
+}
+
 .path-input,
 .filter-input,
 input[type="text"],
