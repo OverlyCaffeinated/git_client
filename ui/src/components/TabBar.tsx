@@ -30,7 +30,10 @@ export function TabBar({ tabs, activeTabId, onSelect, onClose, onNew }: TabBarPr
             // Keep the close button a SIBLING of the tab: nesting a focusable
             // button inside role="tab" breaks tablist semantics and lets the
             // close button's keydown bubble into tab selection.
-            <div className="repo-tab-wrap" key={tab.id}>
+            <div
+              className={`repo-tab-wrap${active ? ' repo-tab-wrap--active' : ''}`}
+              key={tab.id}
+            >
               <button
                 type="button"
                 role="tab"
