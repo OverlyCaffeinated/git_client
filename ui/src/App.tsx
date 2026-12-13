@@ -19,6 +19,7 @@ import { DiffView } from './components/DiffView';
 import { StagingPanel } from './components/StagingPanel';
 import { CommitComposer } from './components/CommitComposer';
 import { EmptyState } from './components/EmptyState';
+import { TabBar } from './components/TabBar';
 import { ErrorToasts } from './components/ErrorToasts';
 import { ShortcutsOverlay } from './components/ShortcutsOverlay';
 import { BranchNameDialog } from './components/BranchNameDialog';
@@ -202,16 +203,28 @@ export function computeGraphLayout(snapshot: RepoSnapshot | null): GraphLayout {
 
 export default function App() {
   const {
-    snapshot,
+    tabs,
+    activeTabId,
+    activeTab,
     loading,
     toasts,
     selectedHash,
+    detailTab: rightTab,
     refresh,
     openRepo,
+    newTab,
+    closeTab,
+    selectTab,
+    setDetailTab: setRightTab,
     pushToast,
     dismissToast,
     selectCommit,
   } = useApp();
+
+  // Everything the workspace renders belongs to the active tab. Per-tab UI
+  // state that is not stored in the provider is reset when switching tabs.
+  const snapshot = activeTab.snapshot;
+  const repoPath = activeTab.repoPath;
 
   const [leftWidth, setLeftWidth] = useState(() =>
     storedWidth(LEFT_WIDTH_KEY, 246, LEFT_MIN, LEFT_MAX),
@@ -220,7 +233,6 @@ export default function App() {
     storedWidth(RIGHT_WIDTH_KEY, 380, RIGHT_MIN, RIGHT_MAX),
   );
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
-  const [rightTab, setRightTab] = useState<'inspector' | 'changes'>('inspector');
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [focusCommitSummary, setFocusCommitSummary] = useState(false);
   const [branchDialogOpen, setBranchDialogOpen] = useState(false);
@@ -252,7 +264,6 @@ export default function App() {
   );
 
   const layout = useMemo(() => computeGraphLayout(snapshot), [snapshot]);
-  const repoPath = snapshot?.path ?? null;
   const stagedCount = snapshot?.status.staged.length ?? 0;
   const hasConflicts = snapshot?.status.hasConflicts ?? false;
   const stagedSignature =
@@ -332,7 +343,13 @@ export default function App() {
     setSelectedWorkingFile(null);
     setShowAllWorkingFiles(false);
     setWorkingDiff([]);
-  }, [repoPath]);
+    setCommitting(false);
+    commitInFlight.current = false;
+    setBranchDialogOpen(false);
+    setBranchStartPoint(undefined);
+    setDeleteDialog(null);
+    setFocusCommitSummary(false);
+  }, [activeTabId, repoPath]);
 
   useEffect(() => {
     if (selectedWorkingFile && !effectiveSelection) {
@@ -399,6 +416,14 @@ export default function App() {
   const handleRefresh = useCallback(() => {
     void refresh();
   }, [refresh]);
+
+  const handleNewTab = useCallback(() => {
+    newTab();
+  }, [newTab]);
+
+  const handleCloseActiveTab = useCallback(() => {
+    closeTab(activeTabId);
+  }, [closeTab, activeTabId]);
 
   const handleOpen = useCallback(async () => {
     try {
@@ -632,6 +657,8 @@ export default function App() {
       onNewBranch: handleNewBranch,
       onCommit: handleCommitShortcut,
       onJumpHead: handleJumpHead,
+      onNewTab: handleNewTab,
+      onCloseTab: handleCloseActiveTab,
       onToggleShortcuts: () => setShortcutsOpen((open) => !open),
       onEscape: handleEscape,
       onNavigate: moveSelection,
@@ -641,6 +668,14 @@ export default function App() {
 
   return (
     <div className="app-shell">
+      <TabBar
+        tabs={tabs}
+        activeTabId={activeTabId}
+        onSelect={selectTab}
+        onClose={closeTab}
+        onNew={handleNewTab}
+      />
+
       {loading && <div className="loading-bar" role="progressbar" aria-label="Loading" />}
 
       <TopBar

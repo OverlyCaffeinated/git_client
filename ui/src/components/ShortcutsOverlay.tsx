@@ -35,6 +35,8 @@ function groupsFor(mod: string): ShortcutGroup[] {
       items: [
         { keys: [mod, 'O'], label: 'Open repository' },
         { keys: [mod, 'R'], label: 'Refresh snapshot' },
+        { keys: [mod, 'T'], label: 'New repository tab' },
+        { keys: [mod, 'W'], label: 'Close current tab' },
       ],
     },
     {

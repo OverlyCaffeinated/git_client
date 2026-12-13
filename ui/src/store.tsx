@@ -13,15 +13,35 @@ import type { RepoSnapshot, Toast } from './types';
 
 export type { Toast } from './types';
 
-/** Exact AppState from the UI contract. */
+export type DetailTab = 'inspector' | 'changes';
+
+/** All state that belongs to one open repository tab (GIT-45). */
+export interface RepoTab {
+  id: string;
+  repoPath: string | null;
+  snapshot: RepoSnapshot | null;
+  selectedHash: string | null;
+  loading: boolean;
+  detailTab: DetailTab;
+}
+
 export interface AppState {
+  tabs: RepoTab[];
+  activeTabId: string;
+  /** Convenience alias for the active tab — components can stay unchanged. */
+  activeTab: RepoTab;
   repoPath: string | null;
   snapshot: RepoSnapshot | null;
   loading: boolean;
   toasts: Toast[];
   selectedHash: string | null;
+  detailTab: DetailTab;
   refresh(): Promise<void>;
   openRepo(path: string): Promise<void>;
+  newTab(): string;
+  closeTab(id: string): void;
+  selectTab(id: string): void;
+  setDetailTab(tab: DetailTab): void;
   pushToast(kind: string, message: string, details?: string): void;
   dismissToast(id: string): void;
   selectCommit(hash: string | null): void;
@@ -35,6 +55,7 @@ interface ErrorLike {
 }
 
 let toastSequence = 0;
+let tabSequence = 0;
 
 function makeToast(kind: string, message: string, details?: string): Toast {
   toastSequence += 1;
@@ -43,6 +64,18 @@ function makeToast(kind: string, message: string, details?: string): Toast {
     kind,
     message,
     details,
+  };
+}
+
+function makeTab(): RepoTab {
+  tabSequence += 1;
+  return {
+    id: `tab-${tabSequence}`,
+    repoPath: null,
+    snapshot: null,
+    selectedHash: null,
+    loading: false,
+    detailTab: 'inspector',
   };
 }
 
@@ -68,9 +101,7 @@ function toastFromError(error: unknown): Toast {
 }
 
 /**
- * Commands may return an `OperationResult` with an embedded fresh snapshot, a
- * bare `RepoSnapshot`, or nothing at all depending on the Rust signature.
- * Accept all three so the store never breaks when the backend evolves.
+ * Commands may return a bare RepoSnapshot or an OperationResult wrapper.
  */
 function snapshotFrom(value: unknown): RepoSnapshot | null {
   if (!value || typeof value !== 'object') return null;
@@ -87,36 +118,49 @@ function snapshotFrom(value: unknown): RepoSnapshot | null {
   return null;
 }
 
+function defaultHash(snapshot: RepoSnapshot | null, previous: string | null): string | null {
+  if (!snapshot) return previous;
+  const commits = snapshot.commits ?? [];
+  if (previous && commits.some((commit) => commit.hash === previous)) return previous;
+  return snapshot.head?.commitHash ?? commits[0]?.hash ?? null;
+}
+
 const AppContext = createContext<AppState | null>(null);
 
 export function AppProvider({ children }: { children: ReactNode }) {
-  const [repoPath, setRepoPath] = useState<string | null>(null);
-  const [snapshot, setSnapshot] = useState<RepoSnapshot | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [tabs, setTabs] = useState<RepoTab[]>(() => [makeTab()]);
+  const [activeTabId, setActiveTabId] = useState(() => tabs[0].id);
   const [toasts, setToasts] = useState<Toast[]>([]);
-  const [selectedHash, setSelectedHash] = useState<string | null>(null);
 
-  // Only the newest load/openRepo request may commit its result: a slow request
-  // for an older repository must not overwrite a newer one.
-  const requestIdRef = useRef(0);
-  // Track concurrent requests so finishing one does not clear `loading` while
-  // another is still in flight.
-  const inFlightRef = useRef(0);
-  // The auto-load effect reads the latest snapshot from a ref, so it can depend
-  // on `[repoPath, load]` only. A failed load then cannot retrigger itself by
-  // clearing `snapshot` while `repoPath` stays set.
-  const snapshotRef = useRef(snapshot);
-  snapshotRef.current = snapshot;
+  // Refs give callbacks the latest state without forcing effect teardown.
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const activeTabIdRef = useRef(activeTabId);
+  activeTabIdRef.current = activeTabId;
 
-  const beginRequest = useCallback(() => {
-    inFlightRef.current += 1;
-    setLoading(true);
+  const requestIdRef = useRef<Record<string, number>>({});
+  const inFlightRef = useRef<Record<string, number>>({});
+  const pollInFlightRef = useRef<Record<string, boolean>>({});
+
+  const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0];
+
+  const updateTab = useCallback((id: string, patch: Partial<RepoTab>) => {
+    setTabs((prev) =>
+      prev.map((tab) => (tab.id === id ? { ...tab, ...patch } : tab)),
+    );
   }, []);
 
-  const endRequest = useCallback(() => {
-    inFlightRef.current = Math.max(0, inFlightRef.current - 1);
-    setLoading(inFlightRef.current > 0);
-  }, []);
+  const beginRequest = useCallback((id: string) => {
+    inFlightRef.current[id] = (inFlightRef.current[id] ?? 0) + 1;
+    updateTab(id, { loading: true });
+  }, [updateTab]);
+
+  const endRequest = useCallback((id: string) => {
+    inFlightRef.current[id] = Math.max(0, (inFlightRef.current[id] ?? 1) - 1);
+    updateTab(id, { loading: (inFlightRef.current[id] ?? 0) > 0 });
+  }, [updateTab]);
+
+  const tabExists = useCallback((id: string) => tabsRef.current.some((tab) => tab.id === id), []);
 
   const pushToast = useCallback((kind: string, message: string, details?: string) => {
     setToasts((prev) => [...prev, makeToast(kind, message, details)].slice(-8));
@@ -130,40 +174,59 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setToasts((prev) => prev.filter((toast) => toast.id !== id));
   }, []);
 
-  const selectCommit = useCallback((hash: string | null) => {
-    setSelectedHash(hash);
-  }, []);
+  const selectCommit = useCallback(
+    (hash: string | null) => updateTab(activeTabIdRef.current, { selectedHash: hash }),
+    [updateTab],
+  );
 
+  const setDetailTab = useCallback(
+    (tab: DetailTab) => updateTab(activeTabIdRef.current, { detailTab: tab }),
+    [updateTab],
+  );
+
+  /** Refresh one tab by id. Used by the active tab and the background poll. */
   const load = useCallback(
-    async (path: string) => {
-      const requestId = ++requestIdRef.current;
-      beginRequest();
+    async (tabId: string, path: string) => {
+      const requestId = (requestIdRef.current[tabId] ?? 0) + 1;
+      requestIdRef.current[tabId] = requestId;
+      beginRequest(tabId);
       try {
         const snap = await api.getSnapshot(path);
-        if (requestId !== requestIdRef.current) return;
-        setSnapshot(snap);
-        setRepoPath(snap.path || path);
-        setSelectedHash((prev) =>
-          prev && snap.commits.some((commit) => commit.hash === prev)
-            ? prev
-            : snap.head?.commitHash ?? snap.commits[0]?.hash ?? null,
-        );
+        if (requestId !== requestIdRef.current[tabId] || !tabExists(tabId)) return;
+        updateTab(tabId, {
+          snapshot: snap,
+          repoPath: snap.path || path,
+          selectedHash: defaultHash(
+            snap,
+            tabsRef.current.find((tab) => tab.id === tabId)?.selectedHash ?? null,
+          ),
+        });
       } catch (error) {
-        if (requestId !== requestIdRef.current) return;
+        if (requestId !== requestIdRef.current[tabId]) return;
         reportError(error);
-        // Keep the last good snapshot. Clearing it while `repoPath` remains set
-        // flips the workspace to EmptyState and makes auto-load fail in a loop.
+        // Keep the last good snapshot; clearing it while a path remains set
+        // would flip the workspace to EmptyState and retrigger loading.
       } finally {
-        endRequest();
+        if (tabExists(tabId)) endRequest(tabId);
       }
     },
-    [beginRequest, endRequest, reportError],
+    [beginRequest, endRequest, reportError, tabExists, updateTab],
   );
 
   const refresh = useCallback(async () => {
-    if (!repoPath) return;
-    await load(repoPath);
-  }, [repoPath, load]);
+    const tab = tabsRef.current.find((item) => item.id === activeTabIdRef.current);
+    if (tab?.repoPath) await load(tab.id, tab.repoPath);
+  }, [load]);
+
+  const selectTab = useCallback(
+    (id: string) => {
+      if (!tabExists(id)) return;
+      setActiveTabId(id);
+      const tab = tabsRef.current.find((item) => item.id === id);
+      if (tab?.repoPath && !tab.loading) void load(id, tab.repoPath);
+    },
+    [load, tabExists],
+  );
 
   const openRepo = useCallback(
     async (path: string) => {
@@ -172,100 +235,141 @@ export function AppProvider({ children }: { children: ReactNode }) {
         pushToast('error', 'Enter a path to a Git repository.');
         return;
       }
-      const requestId = ++requestIdRef.current;
-      beginRequest();
+      // Nice-to-have: activating an existing tab avoids duplicate watchers.
+      const existing = tabsRef.current.find(
+        (tab) => tab.repoPath === target || tab.snapshot?.path === target,
+      );
+      if (existing && existing.id !== activeTabIdRef.current) {
+        selectTab(existing.id);
+        return;
+      }
+
+      const tabId = activeTabIdRef.current;
+      const requestId = (requestIdRef.current[tabId] ?? 0) + 1;
+      requestIdRef.current[tabId] = requestId;
+      beginRequest(tabId);
       try {
         const result = await api.openRepository(target);
-        if (requestId !== requestIdRef.current) return;
+        if (requestId !== requestIdRef.current[tabId] || !tabExists(tabId)) return;
         const snap = snapshotFrom(result);
         if (snap) {
-          setRepoPath(snap.path || target);
-          setSnapshot(snap);
-          setSelectedHash(snap.head?.commitHash ?? snap.commits[0]?.hash ?? null);
+          updateTab(tabId, {
+            snapshot: snap,
+            repoPath: snap.path || target,
+            selectedHash: defaultHash(snap, null),
+            detailTab: 'inspector',
+          });
         } else {
-          // The command succeeded but returned no snapshot; the effect loads it.
-          setRepoPath(target);
+          updateTab(tabId, { repoPath: target });
         }
       } catch (error) {
-        if (requestId !== requestIdRef.current) return;
+        if (requestId !== requestIdRef.current[tabId]) return;
         reportError(error);
       } finally {
-        endRequest();
+        if (tabExists(tabId)) endRequest(tabId);
       }
     },
-    [beginRequest, endRequest, pushToast, reportError],
+    [beginRequest, endRequest, pushToast, reportError, selectTab, tabExists, updateTab],
   );
 
-  // Whenever the repository path changes, ensure a snapshot is loaded. The
-  // snapshot is read from a ref so a failed load does not re-run this effect.
-  useEffect(() => {
-    if (!repoPath) return;
-    const current = snapshotRef.current;
-    if (current && current.path === repoPath) return;
-    void load(repoPath);
-  }, [repoPath, load]);
+  const newTab = useCallback(() => {
+    const tab = makeTab();
+    setTabs((prev) => [...prev, tab]);
+    setActiveTabId(tab.id);
+    return tab.id;
+  }, []);
 
-  // Poll the Rust-side fingerprint watcher so commits/branch changes made by an
-  // external `git` process appear automatically (GIT-9). Keep a ref to the
-  // latest refresh so the interval isn't torn down on every refresh.
-  const refreshRef = useRef(refresh);
-  useEffect(() => {
-    refreshRef.current = refresh;
-  }, [refresh]);
+  const closeTab = useCallback(
+    (id: string) => {
+      const current = tabsRef.current;
+      const index = current.findIndex((tab) => tab.id === id);
+      if (index < 0) return;
 
-  // A slow poll must not overlap with the next 2.5s tick or with a load.
-  const pollInFlightRef = useRef(false);
-  useEffect(() => {
-    if (!repoPath) return;
-    let cancelled = false;
-    const poll = async () => {
-      if (pollInFlightRef.current || inFlightRef.current > 0) return;
-      pollInFlightRef.current = true;
-      const requestIdAtStart = requestIdRef.current;
-      try {
-        const changed = await api.checkExternalChanges(repoPath);
-        if (
-          changed &&
-          !cancelled &&
-          inFlightRef.current === 0 &&
-          requestIdRef.current === requestIdAtStart
-        )
-          await refreshRef.current();
-      } catch {
-        // A transient watcher failure must never break the UI; manual refresh
-        // and the next poll will recover.
-      } finally {
-        pollInFlightRef.current = false;
+      // Release per-tab bookkeeping even when the tab is being replaced.
+      delete requestIdRef.current[id];
+      delete inFlightRef.current[id];
+      delete pollInFlightRef.current[id];
+
+      if (current.length === 1) {
+        const fresh = makeTab();
+        setTabs([fresh]);
+        setActiveTabId(fresh.id);
+        return;
       }
-    };
-    const timer = window.setInterval(() => void poll(), 2500);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [repoPath]);
+      const remaining = current.filter((tab) => tab.id !== id);
+      setTabs(remaining);
+      if (activeTabIdRef.current === id) {
+        const neighbour = remaining[Math.min(index, remaining.length - 1)];
+        setActiveTabId(neighbour.id);
+      }
+    },
+    [],
+  );
+
+  // Poll every tab with a repository so inactive tabs stay reasonably fresh.
+  // Each tab has its own in-flight and request-order guards.
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      for (const tab of tabsRef.current) {
+        if (!tab.repoPath || pollInFlightRef.current[tab.id]) continue;
+        if ((inFlightRef.current[tab.id] ?? 0) > 0) continue;
+        pollInFlightRef.current[tab.id] = true;
+        const requestIdAtStart = requestIdRef.current[tab.id] ?? 0;
+        void api
+          .checkExternalChanges(tab.repoPath)
+          .then((changed) => {
+            if (
+              changed &&
+              tabExists(tab.id) &&
+              (inFlightRef.current[tab.id] ?? 0) === 0 &&
+              requestIdRef.current[tab.id] === requestIdAtStart
+            ) {
+              void load(tab.id, tab.repoPath ?? '');
+            }
+          })
+          .catch(() => {
+            // A transient watcher error must never break the UI.
+          })
+          .finally(() => {
+            pollInFlightRef.current[tab.id] = false;
+          });
+      }
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [load, tabExists]);
 
   const value = useMemo<AppState>(
     () => ({
-      repoPath,
-      snapshot,
-      loading,
+      tabs,
+      activeTabId,
+      activeTab,
+      repoPath: activeTab.repoPath,
+      snapshot: activeTab.snapshot,
+      loading: activeTab.loading,
       toasts,
-      selectedHash,
+      selectedHash: activeTab.selectedHash,
+      detailTab: activeTab.detailTab,
       refresh,
       openRepo,
+      newTab,
+      closeTab,
+      selectTab,
+      setDetailTab,
       pushToast,
       dismissToast,
       selectCommit,
     }),
     [
-      repoPath,
-      snapshot,
-      loading,
+      tabs,
+      activeTabId,
+      activeTab,
       toasts,
-      selectedHash,
       refresh,
       openRepo,
+      newTab,
+      closeTab,
+      selectTab,
+      setDetailTab,
       pushToast,
       dismissToast,
       selectCommit,

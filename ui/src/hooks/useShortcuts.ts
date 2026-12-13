@@ -6,6 +6,8 @@ export interface ShortcutHandlers {
   onNewBranch?: () => void;
   onCommit?: () => void;
   onJumpHead?: () => void;
+  onNewTab?: () => void;
+  onCloseTab?: () => void;
   onToggleShortcuts?: () => void;
   onEscape?: () => void;
   onNavigate?: (delta: number) => void;
@@ -100,6 +102,14 @@ export function useShortcuts(handlers: ShortcutHandlers, enabled = true): void {
           case 'h':
             event.preventDefault();
             current.onJumpHead?.();
+            return;
+          case 't':
+            event.preventDefault();
+            current.onNewTab?.();
+            return;
+          case 'w':
+            event.preventDefault();
+            current.onCloseTab?.();
             return;
           default:
             break;
