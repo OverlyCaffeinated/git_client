@@ -1,10 +1,12 @@
 import * as React from 'react';
 import type { CommitSummary, Decoration, GraphLayout, GraphRow } from '../types';
 import {
-  collectParentHashes,
   edgeTargetY,
   fitPillLabel,
-  incomingStubHashes,
+  indexRowsByHash,
+  rowCenterY,
+  visibleEdges,
+  windowRowTop,
 } from './graphWindow';
 
 /** Row height shared with the virtualized Timeline list. */
@@ -106,7 +108,11 @@ function pillKind(dec: Decoration): PillKind {
   }
 }
 
-function buildPills(refs: Decoration[], startX: number): Pill[] {
+/**
+ * Build pills for one row. `rowTop` is the row's offset inside the visible
+ * window, so clip paths and rendered pill geometry share the same absolute Y.
+ */
+function buildPills(refs: Decoration[], startX: number, rowTop = 0): Pill[] {
   const pills: Pill[] = [];
   let x = startX;
   let line = 0;
@@ -158,7 +164,7 @@ function buildPills(refs: Decoration[], startX: number): Pill[] {
       label: fitted.label,
       title, // full name stays in the tooltip even when the label is clipped
       x,
-      y: line === 0 ? 3 : 15,
+      y: rowTop + (line === 0 ? 3 : 15),
       width: fitted.width,
     });
     x += fitted.width + PILL_GAP;
@@ -169,6 +175,15 @@ function buildPills(refs: Decoration[], startX: number): Pill[] {
 
 function isMerge(kind: unknown): boolean {
   return String(kind ?? '').toLowerCase() === 'merge';
+}
+
+/** Lane palette colour of the row an edge leaves (shared by rails and nodes). */
+function laneColor(row: GraphRow): string {
+  const colorIndex = Number(row.colorIndex ?? row.lane);
+  const normalized =
+    ((Number.isFinite(colorIndex) ? colorIndex : 0) % LANE_COLORS.length + LANE_COLORS.length) %
+    LANE_COLORS.length;
+  return LANE_COLORS[normalized] ?? LANE_COLORS[0];
 }
 
 /**
@@ -194,17 +209,15 @@ export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
   const rows = allRows.slice(start, end);
 
   // Lookups are built from the full layout once per layout change, never once
-  // per virtualized row (and no O(N) commit map is needed here at all).
-  const rowIndexByHash = React.useMemo(() => {
-    const map = new Map<string, number>();
-    allRows.forEach((row, index) => map.set(row.hash, index));
-    return map;
-  }, [allRows]);
+  // per virtualized row.
+  const rowIndexByHash = React.useMemo(() => indexRowsByHash(allRows), [allRows]);
 
-  const parentHashes = React.useMemo(() => collectParentHashes(allRows), [allRows]);
-  const stubHashes = React.useMemo(
-    () => incomingStubHashes(allRows, start, end, parentHashes),
-    [allRows, start, end, parentHashes],
+  // Every rail crossing this window, including pass-through lanes and rails
+  // entering from above. Each one is drawn from its true source row so its
+  // curve is independent of where the window happens to start.
+  const drawnEdges = React.useMemo(
+    () => visibleEdges(allRows, start, end, rowIndexByHash),
+    [allRows, start, end, rowIndexByHash],
   );
 
   const clipPrefix = React.useId().replace(/:/g, '');
@@ -246,11 +259,15 @@ export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
   }
 
   const decorationStart = maxLane * LANE_WIDTH + 8;
-  const decoratedRows = rows.map((row, offset) => ({
-    row,
-    globalIndex: start + offset,
-    pills: buildPills((decorations && decorations[row.hash]) || [], decorationStart),
-  }));
+  const decoratedRows = rows.map((row, offset) => {
+    const rowTop = windowRowTop(start + offset, start, GRAPH_ROW_HEIGHT);
+    return {
+      row,
+      globalIndex: start + offset,
+      rowTop,
+      pills: buildPills((decorations && decorations[row.hash]) || [], decorationStart, rowTop),
+    };
+  });
 
   return (
     <svg
@@ -261,7 +278,7 @@ export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
       preserveAspectRatio="xMinYMin meet"
       role="img"
       aria-label="Commit history graph"
-      style={{ display: 'block', minWidth: width, overflow: 'visible' }}
+      style={{ display: 'block', minWidth: width, overflow: 'hidden' }}
     >
       <defs>
         {decoratedRows.flatMap(({ globalIndex, pills }) =>
@@ -295,59 +312,39 @@ export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
         />
       ))}
 
-      {decoratedRows.map(({ row, globalIndex, pills }) => {
-        const offset = globalIndex - start;
-        const y = offset * GRAPH_ROW_HEIGHT + GRAPH_ROW_HEIGHT / 2;
+      {/* Draw every rail crossing the window first, behind the nodes. Real
+       * source/target positions keep curves stable while scrolling; anything
+       * outside [0, height] is clipped by the SVG. */}
+      {drawnEdges.map(({ sourceIndex, edgeIndex, toHash, toLane, kind, targetIndex }) => {
+        const sourceRow = allRows[sourceIndex];
+        const y1 = rowCenterY(sourceIndex, start, GRAPH_ROW_HEIGHT);
+        const y2 = edgeTargetY(targetIndex, start, GRAPH_ROW_HEIGHT, y1 + GRAPH_ROW_HEIGHT);
+        const sourceX = laneX(sourceRow.lane);
+        const targetX = laneX(toLane);
+        const bend = (y2 - y1) / 2;
+        const merge = isMerge(kind);
+        return (
+          <path
+            key={`edge-${sourceIndex}-${edgeIndex}-${toHash}`}
+            d={`M ${sourceX} ${y1} C ${sourceX} ${y1 + bend}, ${targetX} ${y2 - bend}, ${targetX} ${y2}`}
+            fill="none"
+            stroke={laneColor(sourceRow)}
+            strokeWidth={merge ? 1.6 : 2}
+            strokeDasharray={merge ? '5 3' : undefined}
+            strokeLinecap="round"
+            opacity={merge ? 0.8 : 1}
+          />
+        );
+      })}
+
+      {decoratedRows.map(({ row, globalIndex, rowTop, pills }) => {
+        const y = rowTop + GRAPH_ROW_HEIGHT / 2;
         const x = laneX(row.lane);
-        const colorIndex = Number(row.colorIndex ?? row.lane);
-        const color =
-          LANE_COLORS[((Number.isFinite(colorIndex) ? colorIndex : 0) % LANE_COLORS.length + LANE_COLORS.length) % LANE_COLORS.length] ??
-          LANE_COLORS[0];
+        const color = laneColor(row);
         const selected = selectedHash === row.hash;
 
         return (
           <g key={row.hash}>
-            {/* The parent that feeds this rail lives in an earlier row outside
-             * the window, so continue it from the top edge. Tips (no children)
-             * and commits already fed by a visible earlier row need no stub. */}
-            {stubHashes.has(row.hash) && (
-              <line
-                x1={x}
-                y1={y - GRAPH_ROW_HEIGHT / 2}
-                x2={x}
-                y2={y}
-                stroke={color}
-                strokeWidth={2}
-                opacity={0.85}
-              />
-            )}
-
-            {(row.connections ?? []).map((connection, edgeIndex) => {
-              const targetIndex = rowIndexByHash.get(connection.toHash);
-              const targetY = edgeTargetY(
-                targetIndex,
-                start,
-                end,
-                GRAPH_ROW_HEIGHT,
-                y + GRAPH_ROW_HEIGHT,
-              );
-              const targetX = laneX(connection.toLane);
-              const bend = (targetY - y) / 2;
-              const merge = isMerge(connection.kind);
-              return (
-                <path
-                  key={`${row.hash}-edge-${edgeIndex}-${connection.toHash}`}
-                  d={`M ${x} ${y} C ${x} ${y + bend}, ${targetX} ${targetY - bend}, ${targetX} ${targetY}`}
-                  fill="none"
-                  stroke={color}
-                  strokeWidth={merge ? 1.6 : 2}
-                  strokeDasharray={merge ? '5 3' : undefined}
-                  strokeLinecap="round"
-                  opacity={merge ? 0.8 : 1}
-                />
-              );
-            })}
-
             {selected && (
               <circle
                 cx={x}

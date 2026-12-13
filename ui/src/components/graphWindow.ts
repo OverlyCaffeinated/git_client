@@ -1,4 +1,4 @@
-import type { GraphRow } from '../types';
+import type { EdgeKind, GraphRow } from '../types';
 
 /** Half-open range of global row indices rendered by a virtualized window. */
 export interface WindowBounds {
@@ -20,60 +20,97 @@ export function computeWindowBounds(
   return { start, end: Math.max(start, end) };
 }
 
+/** Top edge (canvas Y) of a global row inside a virtualized window. */
+export function windowRowTop(index: number, start: number, rowHeight: number): number {
+  return (index - start) * rowHeight;
+}
+
+/** Centre of a global row inside a virtualized window. */
+export function rowCenterY(index: number, start: number, rowHeight: number): number {
+  return windowRowTop(index, start, rowHeight) + rowHeight / 2;
+}
+
 /**
  * Y coordinate (in canvas space) at which an edge ends.
  *
  * Commits are stored child-before-parent, so an edge normally ends at a row
- * *below* its source. When the parent is outside the rendered window the rail
- * is clipped at the window edge; the neighbouring window continues it.
+ * *below* its source. A parent outside the window keeps its true position:
+ * the rail extends past the SVG and is clipped there, so its curve does not
+ * change shape as the user scrolls. Only a parent missing from the layout
+ * falls back to the supplied short-stub position.
  */
 export function edgeTargetY(
   targetIndex: number | undefined,
   start: number,
-  end: number,
   rowHeight: number,
   missingParentY: number,
 ): number {
   if (targetIndex === undefined) return missingParentY;
-  if (targetIndex >= start && targetIndex < end) {
-    return (targetIndex - start) * rowHeight + rowHeight / 2;
-  }
-  return targetIndex >= end ? (end - start) * rowHeight : 0;
+  return rowCenterY(targetIndex, start, rowHeight);
 }
 
-/** Every hash referenced as a parent by at least one row of the full layout. */
-export function collectParentHashes(allRows: readonly GraphRow[]): Set<string> {
-  const hashes = new Set<string>();
-  for (const row of allRows) {
-    for (const connection of row.connections ?? []) hashes.add(connection.toHash);
-  }
-  return hashes;
+/** Whether an edge's path touches the rendered window. */
+export function edgeIntersectsWindow(
+  sourceIndex: number,
+  targetIndex: number | undefined,
+  start: number,
+  end: number,
+): boolean {
+  if (targetIndex === undefined) return sourceIndex >= start && sourceIndex < end;
+  return sourceIndex < end && targetIndex >= start;
+}
+
+/** Global row index of every hash in the full layout. */
+export function indexRowsByHash(allRows: readonly GraphRow[]): Map<string, number> {
+  const index = new Map<string, number>();
+  allRows.forEach((row, position) => index.set(row.hash, position));
+  return index;
+}
+
+/** One connection from the full layout that touches the rendered window. */
+export interface VisibleEdge {
+  /** Global index of the child row the rail leaves. */
+  sourceIndex: number;
+  /** Connection position within the source row (a stable React key part). */
+  edgeIndex: number;
+  toHash: string;
+  toLane: number;
+  kind: EdgeKind;
+  /** Global index of the parent, or undefined when its row is missing. */
+  targetIndex: number | undefined;
 }
 
 /**
- * Hashes whose incoming rail enters the rendered window from above.
+ * All edges of the full layout whose path intersects [start, end).
  *
- * A top stub is needed only when a commit has a child in the graph (i.e. it is
- * referenced by an earlier row's connection) but that child is not one of the
- * earlier rows in this window, so no visible edge feeds the commit. Branch tips
- * have no children at all and correctly get no stub, while a root commit whose
- * child scrolled out of view keeps its rail continuous.
+ * This includes pass-through rails (both endpoints outside the window) and
+ * rails entering from above the window. Rendering them with window-relative
+ * endpoints is what keeps long-running branches continuous while scrolling.
  */
-export function incomingStubHashes(
+export function visibleEdges(
   allRows: readonly GraphRow[],
   start: number,
   end: number,
-  parentHashes: ReadonlySet<string> = collectParentHashes(allRows),
-): Set<string> {
-  const fedInWindow = new Set<string>();
-  const stubs = new Set<string>();
-  for (let index = start; index < end; index += 1) {
-    const row = allRows[index];
+  rowIndexByHash: ReadonlyMap<string, number> = indexRowsByHash(allRows),
+): VisibleEdge[] {
+  const edges: VisibleEdge[] = [];
+  for (let sourceIndex = 0; sourceIndex < allRows.length && sourceIndex < end; sourceIndex += 1) {
+    const row = allRows[sourceIndex];
     if (!row) continue;
-    if (parentHashes.has(row.hash) && !fedInWindow.has(row.hash)) stubs.add(row.hash);
-    for (const connection of row.connections ?? []) fedInWindow.add(connection.toHash);
+    (row.connections ?? []).forEach((connection, edgeIndex) => {
+      const targetIndex = rowIndexByHash.get(connection.toHash);
+      if (!edgeIntersectsWindow(sourceIndex, targetIndex, start, end)) return;
+      edges.push({
+        sourceIndex,
+        edgeIndex,
+        toHash: connection.toHash,
+        toLane: connection.toLane,
+        kind: connection.kind,
+        targetIndex,
+      });
+    });
   }
-  return stubs;
+  return edges;
 }
 
 export interface FittedPillLabel {
