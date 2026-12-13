@@ -98,14 +98,17 @@ const styles: Record<string, CSSProperties> = {
     padding: '8px 16px',
     borderRadius: 7,
     border: 0,
-    background: 'var(--accent, #2563eb)',
+    background: 'var(--accent-strong, #2f7fd4)',
     color: '#fff',
     fontWeight: 650,
     fontSize: 13,
     cursor: 'pointer',
   },
   buttonDisabled: {
-    background: 'var(--button-disabled, #9ca3af)',
+    background: 'var(--button-disabled, #334155)',
+    /* Keep white label text readable; the global button:disabled opacity
+       would otherwise push it below the WCAG contrast threshold. */
+    opacity: 1,
     cursor: 'not-allowed',
   },
 };

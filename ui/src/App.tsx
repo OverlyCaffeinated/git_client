@@ -47,15 +47,43 @@ function errorDetails(error: unknown): string | undefined {
 /* ---------- Resizable panes (GIT-28) ---------- */
 const LEFT_WIDTH_KEY = 'git.panes.leftWidth';
 const RIGHT_WIDTH_KEY = 'git.panes.rightWidth';
-const LEFT_MIN = 180;
+const LEFT_MIN = 200;
 const LEFT_MAX = 420;
 const RIGHT_MIN = 300;
 const RIGHT_MAX = 700;
-const CENTER_MIN = 360;
+const CENTER_MIN = 340;
 const HANDLE_WIDTH = 6;
+/* .workspace has four 1px gaps between its five tracks. */
+const GAP_TOTAL = 4;
+/* Spare room for borders/rounding so the grid never overflows the viewport. */
+const LAYOUT_BUFFER = 24;
+/* Minimum space the three panes need: 200 + 6 + 340 + 6 + 300 + 4 = 856px. */
+const LAYOUT_MIN = LEFT_MIN + RIGHT_MIN + CENTER_MIN + HANDLE_WIDTH * 2 + GAP_TOTAL;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
+}
+
+/**
+ * Keep the displayed pane widths inside the window. Persisted widths stay
+ * unchanged (so they remain valid and are restored when the window widens);
+ * only the widths used by the grid are temporarily reduced when necessary.
+ */
+function fitWidths(left: number, right: number, windowWidth: number): [number, number] {
+  const l = clamp(left, LEFT_MIN, LEFT_MAX);
+  const r = clamp(right, RIGHT_MIN, RIGHT_MAX);
+  if (windowWidth <= LAYOUT_MIN) return [LEFT_MIN, RIGHT_MIN];
+  const maxSides =
+    windowWidth - CENTER_MIN - HANDLE_WIDTH * 2 - GAP_TOTAL - LAYOUT_BUFFER;
+  let overflow = l + r - maxSides;
+  if (overflow <= 0) return [l, r];
+
+  // Reduce the detail pane first, then the sidebar, never below their minimums.
+  const rightShrink = Math.min(r - RIGHT_MIN, overflow);
+  const fittedRight = r - rightShrink;
+  overflow -= rightShrink;
+  const leftShrink = Math.min(l - LEFT_MIN, overflow);
+  return [l - leftShrink, fittedRight];
 }
 
 function storedWidth(key: string, fallback: number, min: number, max: number): number {
@@ -170,6 +198,7 @@ export default function App() {
   const [rightWidth, setRightWidth] = useState(() =>
     storedWidth(RIGHT_WIDTH_KEY, 380, RIGHT_MIN, RIGHT_MAX),
   );
+  const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const [rightTab, setRightTab] = useState<'inspector' | 'changes'>('inspector');
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [workingDiff, setWorkingDiff] = useState<FileDiff[]>([]);
@@ -178,6 +207,19 @@ export default function App() {
     path: string;
     staged: boolean;
   } | null>(null);
+
+  // Track the window so the panes can shrink (and later grow back) without
+  // ever pushing the detail pane outside a narrow window.
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const [visibleLeftWidth, visibleRightWidth] = useMemo(
+    () => fitWidths(leftWidth, rightWidth, viewportWidth),
+    [leftWidth, rightWidth, viewportWidth],
+  );
 
   const layout = useMemo(() => computeGraphLayout(snapshot), [snapshot]);
   const repoPath = snapshot?.path ?? null;
@@ -202,18 +244,19 @@ export default function App() {
       event.preventDefault();
       const handle = event.currentTarget;
       const startX = event.clientX;
-      const startWidth = side === 'left' ? leftWidth : rightWidth;
+      const startWidth = side === 'left' ? visibleLeftWidth : visibleRightWidth;
       handle.classList.add('resize-handle--active');
       document.body.classList.add('is-resizing');
 
       const onMove = (move: PointerEvent) => {
         const delta = move.clientX - startX;
-        const available = window.innerWidth - CENTER_MIN - HANDLE_WIDTH * 2 - 24;
+        const available =
+          viewportWidth - CENTER_MIN - HANDLE_WIDTH * 2 - GAP_TOTAL - LAYOUT_BUFFER;
         if (side === 'left') {
-          const max = Math.min(LEFT_MAX, available - rightWidth);
+          const max = Math.min(LEFT_MAX, available - visibleRightWidth);
           setLeftWidth(clamp(startWidth + delta, LEFT_MIN, Math.max(LEFT_MIN, max)));
         } else {
-          const max = Math.min(RIGHT_MAX, available - leftWidth);
+          const max = Math.min(RIGHT_MAX, available - visibleLeftWidth);
           setRightWidth(clamp(startWidth - delta, RIGHT_MIN, Math.max(RIGHT_MIN, max)));
         }
       };
@@ -227,7 +270,7 @@ export default function App() {
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
     },
-    [leftWidth, rightWidth],
+    [visibleLeftWidth, visibleRightWidth, viewportWidth],
   );
 
   // Working-tree diff for the Changes tab. Re-fetch when the repo path, the
@@ -441,7 +484,7 @@ export default function App() {
         <div
           className="workspace"
           style={{
-            gridTemplateColumns: `${leftWidth}px ${HANDLE_WIDTH}px minmax(${CENTER_MIN}px, 1fr) ${HANDLE_WIDTH}px ${rightWidth}px`,
+            gridTemplateColumns: `${visibleLeftWidth}px ${HANDLE_WIDTH}px minmax(${CENTER_MIN}px, 1fr) ${HANDLE_WIDTH}px ${visibleRightWidth}px`,
           }}
         >
           <aside className="pane sidebar-pane">

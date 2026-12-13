@@ -18,6 +18,24 @@
   --text-muted: #9aa8b8;
   --text-dim: #6c7c8f;
 
+  /* Legacy token aliases used by older inline styles (see GIT-39). Without
+     these, components fell back to light-theme colors against --text and
+     became unreadable white-on-white in the dark theme. */
+  --panel: var(--bg-panel);
+  --panel-alt: var(--bg-elevated);
+  --panel-header: var(--bg-elevated);
+  --muted: var(--text-muted);
+  --button-bg: var(--bg-row);
+  --button-active-bg: var(--accent-strong);
+  /* Toast surfaces must be dark: otherwise --muted/--accent text renders as
+     light-grey-on-white against the #ffffff fallback in ErrorToasts. */
+  --toast-bg: var(--bg-elevated);
+  --toast-fg: var(--text);
+  /* Inputs, warning copy, and disabled buttons used by CommitComposer. */
+  --input-bg: var(--bg-input);
+  --warn-text: var(--amber);
+  --button-disabled: #334155;
+
   --accent: #58a6ff;
   --accent-strong: #2f7fd4;
   --accent-soft: rgba(88, 166, 255, 0.13);
@@ -227,8 +245,10 @@ input::placeholder, textarea::placeholder { color: var(--text-dim); }
 /* ---------- Three-pane workspace ---------- */
 .workspace {
   display: grid;
-  /* Inline styles from App.tsx override these with the persisted widths. */
-  grid-template-columns: 246px 6px minmax(360px, 1fr) 6px 380px;
+  /* Inline styles from App.tsx override these with the effective (window-fit)
+     widths. Minimums: 200 + 6 + 340 + 6 + 300 + 4 gaps = 856px, which fits
+     within the 860px app minimum and the 900px native window minimum. */
+  grid-template-columns: 200px 6px minmax(340px, 1fr) 6px 300px;
   gap: 1px;
   min-height: 0;
   background: var(--border);
