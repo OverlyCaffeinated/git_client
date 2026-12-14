@@ -398,3 +398,25 @@ Adding a command means updating `ui/src/api.ts`, this registry, the Tauri
 handler list, and the `git-rpc` dispatcher together — the wire contract is the
 shared source of truth for both hosts.
 
+### Webview ↔ extension messages (GIT-55)
+
+`ui/src/host-vscode.ts` is the only webview code that talks to the extension.
+It acquires the VS Code API once, posts messages, and correlates replies by an
+integer `id`; replies may arrive out of order.
+
+| Direction | Message | Notes |
+| --- | --- | --- |
+| webview → extension | `{ type: 'rpc', id, method, params }` | `method`/`params` are the registry entries above. |
+| extension → webview | `{ type: 'rpcResult', id, ok, result }` or `{ type: 'rpcResult', id, ok: false, error }` | `error` is the exact `GitError` object, not a wrapper. |
+| webview → extension | `{ type: 'openDirectoryDialog', id, title }` | Ask the extension to show a native folder picker. |
+| extension → webview | `{ type: 'openDirectoryDialogResult', id, ok, path }` | `path: null` means cancelled; `ok: false` may carry `error`. |
+| webview → extension | `{ type: 'openFileInEditor', repoPath, relativePath, line? }` | No reply required. |
+| extension → webview | `{ type: 'hostEvent', event: { type: 'workspaceFolders', folders } }` | A bare `{ type: 'workspaceFolders', folders }` is also accepted. The store opens each folder in a tab and deduplicates replays. |
+
+Webview persistence uses `vscode.getState()`/`setState()` (all UI keys live in
+one state object) because `localStorage` is blocked in VS Code webviews. The
+Tauri host instead uses `@tauri-apps/api/core` `invoke`, the dialog plugin and
+`localStorage`; `ui/src/api.ts`, `App.tsx` and `store.tsx` see only the
+`HostBridge` interface. `npm --prefix ui run build:vscode` aliases `./host` to
+`host-vscode.ts` so no `@tauri-apps/*` code enters the webview bundle.
+

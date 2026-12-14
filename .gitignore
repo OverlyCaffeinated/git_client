@@ -9,10 +9,12 @@
 # Node / Vite / TypeScript
 node_modules/
 ui/dist/
+ui/dist-vscode/
 ui/.vite/
 *.tsbuildinfo
 *.local
 ui/tests/.graphWindow.test.cjs
+ui/tests/.hostVscode.test.cjs
 
 # Tauri generated files (icons/config are source; gen/ is regenerated)
 src-tauri/gen/

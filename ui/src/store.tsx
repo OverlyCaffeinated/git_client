@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import * as api from './api';
+import { host } from './host';
 import type { RepoSnapshot, Toast } from './types';
 
 export type { Toast } from './types';
@@ -39,7 +40,8 @@ export interface AppState {
   refresh(): Promise<void>;
   /** Refresh a specific tab — mutations must reload the tab they started in. */
   refreshTab(id: string): Promise<void>;
-  openRepo(path: string): Promise<void>;
+  /** `tabId` targets a specific tab (used by host-sent workspace folders). */
+  openRepo(path: string, tabId?: string): Promise<void>;
   newTab(): string;
   closeTab(id: string): void;
   selectTab(id: string): void;
@@ -275,13 +277,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const openRepo = useCallback(
-    async (path: string) => {
+    async (path: string, targetTabId?: string) => {
       const target = path.trim();
       if (!target) {
         pushToast('error', 'Enter a path to a Git repository.');
         return;
       }
-      const tabId = activeTabIdRef.current;
+      const tabId = targetTabId ?? activeTabIdRef.current;
       const wasEmpty = !tabsRef.current.find((tab) => tab.id === tabId)?.repoPath;
       const requestId = (requestIdRef.current[tabId] ?? 0) + 1;
       requestIdRef.current[tabId] = requestId;
@@ -369,6 +371,34 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }, 2500);
     return () => window.clearInterval(timer);
   }, [load, tabExists]);
+
+  // The VS Code host pushes its workspace folders on startup. Open each one
+  // in a clean tab, reusing empty tabs before creating new ones. A ref keeps
+  // the set stable across StrictMode remounts and duplicate pushes.
+  const openedFoldersRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!host.subscribeHostEvents) return;
+    return host.subscribeHostEvents((event) => {
+      if (event.type !== 'workspaceFolders') return;
+      const claimed = new Set<string>();
+      for (const folder of event.folders) {
+        const path = folder.trim();
+        if (!path || openedFoldersRef.current.has(path)) continue;
+        if (tabsRef.current.some((tab) => tab.repoPath === path || tab.snapshot?.path === path)) {
+          openedFoldersRef.current.add(path);
+          continue;
+        }
+        const empty = tabsRef.current.find(
+          (tab) => !tab.repoPath && !tab.loading && !claimed.has(tab.id),
+        );
+        const tabId = empty?.id ?? newTab();
+        claimed.add(tabId);
+        openedFoldersRef.current.add(path);
+        setActiveTabId(tabId);
+        void openRepo(path, tabId);
+      }
+    });
+  }, [newTab, openRepo]);
 
   const value = useMemo<AppState>(
     () => ({
