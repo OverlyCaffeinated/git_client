@@ -1,0 +1,266 @@
+/**
+ * VS Code webview adapter for `HostBridge`.
+ *
+ * The extension host owns the `git-rpc` child process. This adapter only moves
+ * small JSON messages across `postMessage` and correlates responses by `id`:
+ *
+ *   { type: 'ready' }                                -> extension
+ *   { type: 'rpc', id, method, params }              -> extension
+ *   { type: 'rpcResult', id, ok, result | error }    <- extension
+ *
+ * The failure payload is the exact serialized `GitError` from `git-core`; it
+ * is rejected as-is so the shared UI can render its friendly/hint/details
+ * fields exactly as the desktop host does.
+ */
+import type { GitError } from './types';
+import type { HostBridge, HostEvent } from './host';
+
+/** Minimal subset of the VS Code Webview API used by the UI. */
+export interface VsCodeApi {
+  postMessage(message: unknown): void;
+  getState<T extends Record<string, unknown>>(): T | undefined;
+  setState(state: Record<string, unknown>): void;
+}
+
+interface MessageEventLike {
+  data: unknown;
+}
+
+type MessageListener = (event: MessageEventLike) => void;
+
+/** Only `addEventListener`/`removeEventListener` are needed from `window`. */
+export interface MessagePortLike {
+  addEventListener(type: 'message', listener: MessageListener): void;
+  removeEventListener(type: 'message', listener: MessageListener): void;
+}
+
+export interface VsCodeHostOptions {
+  /** Overridable for tests; defaults to the webview's `acquireVsCodeApi()`. */
+  getVsCodeApi?: () => VsCodeApi;
+  /** Overridable for tests; defaults to the webview `window`. */
+  getMessagePort?: () => MessagePortLike;
+}
+
+interface PendingRequest {
+  resolve(value: unknown): void;
+  reject(reason: unknown): void;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object';
+}
+
+/** `postMessage` normally carries an object, but tolerate JSON strings too. */
+function messageData(value: unknown): Record<string, unknown> | null {
+  if (isRecord(value)) return value;
+  if (typeof value === 'string' && value.trimStart().startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      return isRecord(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Accept the documented `{ type: 'hostEvent', event: ... }` envelope as well
+ * as a bare `{ type: 'workspaceFolders', folders }` message so the extension
+ * can push events without an extra wrapper.
+ */
+function hostEventFrom(data: Record<string, unknown>): HostEvent | null {
+  const candidate =
+    data.type === 'hostEvent' && isRecord(data.event) ? data.event : data;
+  const type = candidate.type;
+  if (type !== 'workspaceFolders' && type !== 'initialWorkspaceFolders') return null;
+  const rawFolders = candidate.folders ?? candidate.paths;
+  if (!Array.isArray(rawFolders)) return null;
+  const folders = rawFolders
+    .filter((folder): folder is string => typeof folder === 'string' && folder.trim().length > 0)
+    .map((folder) => folder.trim());
+  return { type: 'workspaceFolders', folders };
+}
+
+/**
+ * Create a VS Code bridge. A fresh instance is used in unit tests with fake
+ * dependencies; the exported `host` below is the singleton used at runtime.
+ */
+export function createVsCodeHost(options: VsCodeHostOptions = {}): HostBridge {
+  const acquire = options.getVsCodeApi ?? (() => {
+    const global = globalThis as { acquireVsCodeApi?: () => VsCodeApi };
+    if (!global.acquireVsCodeApi) throw new Error('acquireVsCodeApi is unavailable.');
+    return global.acquireVsCodeApi();
+  });
+
+  // `acquireVsCodeApi()` may only be called once per webview; memoize it.
+  let api: VsCodeApi | null = null;
+  const vscode = (): VsCodeApi => (api ??= acquire());
+
+  const pendingRpc = new Map<number, PendingRequest>();
+  const pendingDialogs = new Map<number, PendingRequest>();
+  const listeners = new Set<(event: HostEvent) => void>();
+  let lastWorkspaceFolders: HostEvent | null = null;
+  let nextId = 1;
+
+  const emit = (event: HostEvent): void => {
+    if (event.type === 'workspaceFolders') lastWorkspaceFolders = event;
+    for (const listener of listeners) listener(event);
+  };
+
+  const onMessage = (event: MessageEventLike): void => {
+    const data = messageData(event.data);
+    if (!data || typeof data.id !== 'number') {
+      const hostEvent = data ? hostEventFrom(data) : null;
+      if (hostEvent) emit(hostEvent);
+      return;
+    }
+
+    if (data.type === 'rpcResult') {
+      const request = pendingRpc.get(data.id);
+      if (!request) return;
+      pendingRpc.delete(data.id);
+      if (data.ok === true) {
+        request.resolve(data.result);
+      } else {
+        // Reject with the serialized GitError itself, not a wrapper Error.
+        request.reject(data.error ?? new Error('Git command failed.'));
+      }
+      return;
+    }
+
+    if (data.type === 'openDirectoryDialogResult') {
+      const request = pendingDialogs.get(data.id);
+      if (!request) return;
+      pendingDialogs.delete(data.id);
+      if (data.ok === false) {
+        request.reject(data.error ?? new Error('Could not open the folder picker.'));
+        return;
+      }
+      const selection = data.path ?? data.folder ?? data.selection;
+      request.resolve(
+        typeof selection === 'string' && selection.trim() ? selection : null,
+      );
+      return;
+    }
+
+    const hostEvent = hostEventFrom(data);
+    if (hostEvent) emit(hostEvent);
+  };
+
+  const post = (message: Record<string, unknown>): void => {
+    vscode().postMessage(message);
+  };
+
+  const port = (options.getMessagePort ?? (() => {
+    const global = globalThis as { window?: MessagePortLike };
+    if (!global.window) throw new Error('window is unavailable.');
+    return global.window;
+  }))();
+  port.addEventListener('message', onMessage);
+
+  // Announce readiness as soon as the listener is in place. The extension can
+  // then push workspace folders immediately instead of retrying on a timer.
+  // One bridge instance announces once; the runtime `host` is a singleton.
+  post({ type: 'ready' });
+
+  return {
+    kind: 'vscode',
+
+    invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+      const id = nextId++;
+      return new Promise<T>((resolve, reject) => {
+        pendingRpc.set(id, {
+          resolve: resolve as (value: unknown) => void,
+          reject,
+        });
+        try {
+          post({ type: 'rpc', id, method: command, params: args ?? {} });
+        } catch (error) {
+          pendingRpc.delete(id);
+          reject(error);
+        }
+      });
+    },
+
+    async openDirectoryDialog(title = 'Open Git repository'): Promise<string | null> {
+      const id = nextId++;
+      return new Promise<string | null>((resolve, reject) => {
+        pendingDialogs.set(id, { resolve, reject });
+        try {
+          post({ type: 'openDirectoryDialog', id, title });
+        } catch (error) {
+          pendingDialogs.delete(id);
+          reject(error);
+        }
+      });
+    },
+
+    getStoredValue(key: string): string | null {
+      const state = vscode().getState<Record<string, unknown>>() ?? {};
+      const value = state[key];
+      return typeof value === 'string' ? value : null;
+    },
+
+    setStoredValue(key: string, value: string): void {
+      const state = { ...(vscode().getState<Record<string, unknown>>() ?? {}) };
+      state[key] = value;
+      vscode().setState(state);
+    },
+
+    subscribeHostEvents(listener: (event: HostEvent) => void): () => void {
+      listeners.add(listener);
+      // The extension may push folders before React has mounted: replay them.
+      if (lastWorkspaceFolders) listener(lastWorkspaceFolders);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+
+    async openFileInEditor(
+      repoPath: string,
+      relativePath: string,
+      line?: number,
+    ): Promise<void> {
+      post({
+        type: 'openFileInEditor',
+        repoPath,
+        relativePath,
+        ...(line === undefined ? {} : { line }),
+      });
+    },
+  };
+}
+
+/** Re-exported so consumers can narrow a rejected error without importing core. */
+export type HostGitError = GitError;
+
+// Defer touching `window`/`acquireVsCodeApi` until the UI first uses the host.
+// Importing this module (e.g. in a Node test) must have no side effects.
+let singleton: HostBridge | null = null;
+const instance = (): HostBridge => (singleton ??= createVsCodeHost());
+
+export const host: HostBridge = {
+  kind: 'vscode',
+  invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+    return instance().invoke<T>(command, args);
+  },
+  openDirectoryDialog(title?: string): Promise<string | null> {
+    return instance().openDirectoryDialog(title);
+  },
+  getStoredValue(key: string): string | null {
+    return instance().getStoredValue(key);
+  },
+  setStoredValue(key: string, value: string): void {
+    instance().setStoredValue(key, value);
+  },
+  subscribeHostEvents(listener: (event: HostEvent) => void): () => void {
+    const bridge = instance();
+    return bridge.subscribeHostEvents?.(listener) ?? (() => {});
+  },
+  openFileInEditor(repoPath: string, relativePath: string, line?: number): Promise<void> {
+    return instance().openFileInEditor?.(repoPath, relativePath, line) ?? Promise.resolve();
+  },
+};
+
+export default host;

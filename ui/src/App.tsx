@@ -6,8 +6,8 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import * as api from './api';
+import { host } from './host';
 import { useApp } from './store';
 import type { FileDiff, GraphConnection, GraphLayout, GraphRow, RepoSnapshot } from './types';
 
@@ -111,7 +111,7 @@ function fitWidths(left: number, right: number, windowWidth: number): [number, n
 
 function storedWidth(key: string, fallback: number, min: number, max: number): number {
   try {
-    const raw = window.localStorage.getItem(key);
+    const raw = host.getStoredValue(key);
     if (!raw) return fallback;
     const value = Number(raw);
     return Number.isFinite(value) ? clamp(value, min, max) : fallback;
@@ -311,13 +311,14 @@ export default function App() {
     [workingDiff, showAllWorkingFiles, effectiveSelection],
   );
 
-  // Persist sidebar widths across sessions.
+  // Persist sidebar widths across sessions through the host (localStorage in
+  // Tauri, webview state in VS Code).
   useEffect(() => {
     try {
-      window.localStorage.setItem(LEFT_WIDTH_KEY, String(leftWidth));
-      window.localStorage.setItem(RIGHT_WIDTH_KEY, String(rightWidth));
+      host.setStoredValue(LEFT_WIDTH_KEY, String(leftWidth));
+      host.setStoredValue(RIGHT_WIDTH_KEY, String(rightWidth));
     } catch {
-      // Storage may be unavailable (private mode); resizing still works.
+      // Storage may be unavailable; resizing still works.
     }
   }, [leftWidth, rightWidth]);
 
@@ -452,11 +453,7 @@ export default function App() {
 
   const handleOpen = useCallback(async () => {
     try {
-      const selection = await openDialog({
-        directory: true,
-        multiple: false,
-        title: 'Open Git repository',
-      });
+      const selection = await host.openDirectoryDialog('Open Git repository');
       // `null` means the user cancelled: leave everything untouched. The store
       // resets detailTab only after a successful open.
       if (typeof selection !== 'string' || !selection.trim()) return;
@@ -768,6 +765,7 @@ export default function App() {
       onNavigate: moveSelection,
     },
     !modalsOpen,
+    host.kind,
   );
 
   return (
@@ -917,7 +915,7 @@ export default function App() {
                       </button>
                     </div>
                   )}
-                  <DiffView files={visibleWorkingDiff} loading={diffLoading} />
+                  <DiffView files={visibleWorkingDiff} loading={diffLoading} repoPath={repoPath} />
                 </div>
               )}
             </div>
@@ -930,7 +928,7 @@ export default function App() {
       )}
 
       <ErrorToasts toasts={toasts} onDismiss={dismissToast} />
-      <ShortcutsOverlay open={shortcutsOpen} onClose={closeShortcuts} />
+      <ShortcutsOverlay open={shortcutsOpen} onClose={closeShortcuts} hostKind={host.kind} />
       {fullDiff && (
         <FullDiffModal
           open
@@ -938,6 +936,7 @@ export default function App() {
           subtitle={fullDiffSubtitle}
           files={fullDiff.kind === 'working' ? workingDiff : fullDiffFiles}
           loading={fullDiff.kind === 'working' ? diffLoading : fullDiffLoading}
+          repoPath={repoPath}
           initialPath={fullDiffInitialPath}
           onClose={closeFullDiff}
         />

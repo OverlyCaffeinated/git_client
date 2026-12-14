@@ -1,0 +1,55 @@
+{
+  "name": "overly-caffeinated-git",
+  "displayName": "Overly Caffeinated Git",
+  "description": "Git history, branches, diffs, staging and remotes inside VS Code — powered by the shared git-core and React UI.",
+  "version": "0.1.2",
+  "publisher": "overlycaffeinated",
+  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/OverlyCaffeinated/git_client.git"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "SCM Providers",
+    "Other"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onCommand:overlyCaffeinatedGit.open",
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "overlyCaffeinatedGit.open",
+        "title": "Open",
+        "category": "Overly Caffeinated Git",
+        "icon": "$(git-branch)"
+      }
+    ],
+    "menus": {
+      "scm/title": [
+        {
+          "command": "overlyCaffeinatedGit.open",
+          "group": "navigation"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "esbuild tests/rpcClient.test.ts --bundle --platform=node --format=cjs --outfile=tests/.rpcClient.test.cjs --log-level=error && node tests/.rpcClient.test.cjs && esbuild tests/pathSafety.test.ts --bundle --platform=node --format=cjs --outfile=tests/.pathSafety.test.cjs --log-level=error && node tests/.pathSafety.test.cjs && esbuild tests/webviewPanel.test.ts --bundle --platform=node --format=cjs --alias:vscode=./tests/vscodeMock.ts --outfile=tests/.webviewPanel.test.cjs --log-level=error && node tests/.webviewPanel.test.cjs",
+    "vscode:prepublish": "npm run build",
+    "package": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/vscode": "^1.90.0",
+    "esbuild": "^0.21.5",
+    "typescript": "^5.7.3"
+  }
+}

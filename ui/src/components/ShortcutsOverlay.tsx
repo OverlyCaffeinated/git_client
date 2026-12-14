@@ -5,13 +5,17 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from 'react';
+import { isShortcutEnabled, type ShortcutHostKind, type ShortcutId } from '../hooks/shortcutPolicy';
 
 export interface ShortcutsOverlayProps {
   open: boolean;
   onClose(): void;
+  /** The active host; defaults to Tauri so existing callers show every shortcut. */
+  hostKind?: ShortcutHostKind;
 }
 
 interface Shortcut {
+  id: ShortcutId;
   keys: string[];
   label: string;
 }
@@ -28,41 +32,50 @@ function detectMac(): boolean {
   return /mac|iphone|ipad|ipod/i.test(platform) || /macintosh|mac os x/i.test(userAgent);
 }
 
-function groupsFor(mod: string): ShortcutGroup[] {
-  return [
+function groupsFor(mod: string, hostKind: ShortcutHostKind): ShortcutGroup[] {
+  const groups: ShortcutGroup[] = [
     {
       title: 'Repository',
       items: [
-        { keys: [mod, 'O'], label: 'Open repository' },
-        { keys: [mod, 'R'], label: 'Refresh snapshot' },
-        { keys: [mod, 'T'], label: 'New repository tab' },
-        { keys: [mod, 'W'], label: 'Close current tab' },
+        { id: 'open', keys: [mod, 'O'], label: 'Open repository' },
+        { id: 'refresh', keys: [mod, 'R'], label: 'Refresh snapshot' },
+        { id: 'newTab', keys: [mod, 'T'], label: 'New repository tab' },
+        { id: 'closeTab', keys: [mod, 'W'], label: 'Close current tab' },
       ],
     },
     {
       title: 'Navigation',
       items: [
-        { keys: ['↑', '↓'], label: 'Move between commits' },
-        { keys: ['j', 'k'], label: 'Move between commits (keyboard)' },
-        { keys: [mod, 'H'], label: 'Jump to HEAD' },
+        { id: 'navigateDown', keys: ['↑', '↓'], label: 'Move between commits' },
+        { id: 'navigateUp', keys: ['j', 'k'], label: 'Move between commits (keyboard)' },
+        { id: 'jumpHead', keys: [mod, 'H'], label: 'Jump to HEAD' },
       ],
     },
     {
       title: 'Branches',
-      items: [{ keys: [mod, 'B'], label: 'Create a new branch' }],
+      items: [{ id: 'newBranch', keys: [mod, 'B'], label: 'Create a new branch' }],
     },
     {
       title: 'Commit',
-      items: [{ keys: [mod, 'Enter'], label: 'Open Changes and focus summary' }],
+      items: [{ id: 'commit', keys: [mod, 'Enter'], label: 'Open Changes and focus summary' }],
     },
     {
       title: 'General',
       items: [
-        { keys: ['?'], label: 'Show / hide this cheat sheet' },
-        { keys: ['Esc'], label: 'Close overlay or clear selection' },
+        { id: 'toggleShortcuts', keys: ['?'], label: 'Show / hide this cheat sheet' },
+        { id: 'escape', keys: ['Esc'], label: 'Close overlay or clear selection' },
       ],
     },
   ];
+
+  // One policy drives both the hook and this list, so the cheat sheet never
+  // advertises a chord the workbench will swallow in VS Code.
+  return groups
+    .map((group) => ({
+      ...group,
+      items: group.items.filter((item) => isShortcutEnabled(hostKind, item.id)),
+    }))
+    .filter((group) => group.items.length > 0);
 }
 
 const styles: Record<string, CSSProperties> = {
@@ -180,7 +193,7 @@ const styles: Record<string, CSSProperties> = {
   },
 };
 
-export function ShortcutsOverlay({ open, onClose }: ShortcutsOverlayProps) {
+export function ShortcutsOverlay({ open, onClose, hostKind = 'tauri' }: ShortcutsOverlayProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeRef = useRef<HTMLButtonElement | null>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
@@ -201,7 +214,7 @@ export function ShortcutsOverlay({ open, onClose }: ShortcutsOverlayProps) {
   if (!open) return null;
 
   const mod = detectMac() ? '⌘' : 'Ctrl';
-  const groups = groupsFor(mod);
+  const groups = groupsFor(mod, hostKind);
 
   const handleBackdropClick = (event: ReactMouseEvent<HTMLDivElement>) => {
     if (event.target === event.currentTarget) onClose();
@@ -257,7 +270,11 @@ export function ShortcutsOverlay({ open, onClose }: ShortcutsOverlayProps) {
           ×
         </button>
         <h2 style={styles.title}>Keyboard shortcuts</h2>
-        <p style={styles.subtitle}>A quick reference for getting around the app.</p>
+        <p style={styles.subtitle}>
+          {hostKind === 'vscode'
+            ? 'A quick reference for this webview — chords reserved by VS Code are not listed.'
+            : 'A quick reference for getting around the app.'}
+        </p>
 
         <div style={styles.grid}>
           {groups.map((group) => (

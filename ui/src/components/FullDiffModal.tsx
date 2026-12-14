@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { OpenFileButton } from '../OpenFileButton';
 import type { FileDiff } from '../types';
 import { countFileChanges, DiffView, statusBadge } from './DiffView';
 
@@ -10,6 +11,8 @@ export interface FullDiffModalProps {
   subtitle?: string;
   files: FileDiff[];
   loading: boolean;
+  /** Absolute repo root for the "Open file" action (VS Code host only). */
+  repoPath?: string | null;
   /** File to focus when the modal opens (from the Inspector or Changes tab). */
   initialPath?: string | null;
   onClose(): void;
@@ -33,7 +36,7 @@ const fileId = (index: number): string => `full-diff-file-${index}`;
  * for the actual patches and keeps all selection state scoped to this modal.
  */
 export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | null {
-  const { open, title, subtitle, files, loading, initialPath, onClose } = props;
+  const { open, title, subtitle, files, loading, repoPath, initialPath, onClose } = props;
   const [filter, setFilter] = React.useState('');
   const [selectedPath, setSelectedPath] = React.useState<string | null>(null);
   const [collapsed, setCollapsed] = React.useState<ReadonlySet<string>>(new Set());
@@ -162,6 +165,9 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
             <div className="full-diff-title" title={title}>{title}</div>
             {subtitle && <div className="full-diff-subtitle">{subtitle}</div>}
           </div>
+          {selectedPath && (
+            <OpenFileButton repoPath={repoPath} relativePath={selectedPath} />
+          )}
           <div className="full-diff-stats" aria-label="Diff summary">
             <span title="Changed files">
               {safeFiles.length} {safeFiles.length === 1 ? 'file' : 'files'}
@@ -237,6 +243,7 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
             <DiffView
               files={visibleFiles}
               loading={loading}
+              repoPath={repoPath}
               fileId={(_file, index) => fileId(index)}
               collapsedPaths={collapsed}
               onToggleCollapse={toggleCollapse}

@@ -1,0 +1,698 @@
+//! `git-rpc` — a long-lived stdio bridge over [`git_core`] (GIT-54).
+//!
+//! One newline-delimited JSON request is read per stdin line. Requests are
+//! dispatched onto a bounded pool of worker threads reading from a shared
+//! channel, so a burst of input cannot spawn unlimited threads or git
+//! subprocesses while a slow remote operation still never blocks a local one.
+//! Responses are serialized under a shared stdout mutex so no two JSON lines
+//! can interleave. The command registry, camelCase parameter keys, watcher
+//! lifecycle and error envelope are the ones documented in `docs/CONTRACT.md`
+//! and implemented by `src-tauri/src/commands.rs`.
+
+use std::any::Any;
+use std::collections::HashSet;
+use std::io::{self, BufRead, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use git_core::{
+    BranchOptions, CommitOptions, GitError, GitErrorKind, GitRepo, RepoWatcher, Result,
+    WatcherState,
+};
+
+/// Removes an id from the in-flight set when a worker finishes (or panics), so
+/// a client may reuse an id after its previous response has been emitted.
+struct InFlightGuard {
+    ids: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        lock(&self.ids).remove(&self.key);
+    }
+}
+
+/// Recover from a poisoned lock instead of taking down the whole daemon.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn protocol_error(message: impl Into<String>) -> GitError {
+    GitError::new(GitErrorKind::Other, message)
+}
+
+fn success_response(id: Value, result: Value) -> Value {
+    json!({ "id": id, "ok": true, "result": result })
+}
+
+fn error_response(id: Value, error: GitError) -> Value {
+    json!({ "id": id, "ok": false, "error": error })
+}
+
+/// Write exactly one complete JSON line. The lock covers the write *and* the
+/// flush, so concurrently finishing requests cannot interleave their bytes.
+fn write_response<W: Write>(stdout: &Arc<Mutex<W>>, response: &Value) {
+    let line = serde_json::to_string(response).unwrap_or_else(|err| {
+        // Our response shapes are always serializable; keep the frame valid
+        // even if an unexpected value slips through.
+        let fallback = GitError::with_details(
+            GitErrorKind::Other,
+            "Could not serialize response",
+            err.to_string(),
+        );
+        json!({ "id": Value::Null, "ok": false, "error": fallback }).to_string()
+    });
+    let mut stdout = lock(stdout);
+    if writeln!(stdout, "{line}").and_then(|_| stdout.flush()).is_err() {
+        eprintln!("git-rpc: could not write response (stdout closed?)");
+    }
+}
+
+/// A queued request ready for a worker. The `guard` keeps its id reserved from
+/// the moment [`prepare`] accepts the line until the worker has finished with
+/// it, so a duplicate id cannot slip in while the job sits in the queue.
+struct Job {
+    id: Value,
+    method: String,
+    params: serde_json::Map<String, Value>,
+    guard: InFlightGuard,
+}
+
+/// Shared receiver for the bounded worker pool. `mpsc::Receiver` is not
+/// `Clone`, so workers take turns locking it around a blocking `recv`.
+type JobReceiver = Arc<Mutex<mpsc::Receiver<Job>>>;
+
+/// Number of concurrent requests the daemon services at once. Extra requests
+/// queue in the channel instead of spawning more OS threads (and git
+/// subprocesses) without bound.
+const WORKER_COUNT: usize = 4;
+
+/// Pull a human-readable message out of a panic payload.
+fn panic_payload(payload: &dyn Any) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+/// Process one job. `dispatch` runs under `catch_unwind` so a panicking worker
+/// still emits an error response for its id instead of hanging the client
+/// forever. The response is built *before* the in-flight id is released, and
+/// the id is released *before* the response line is written, so a client that
+/// reads the response and immediately reuses the id cannot hit a spurious
+/// duplicate-in-flight error.
+fn handle_job<F, W>(job: Job, dispatch_fn: &F, stdout: &Arc<Mutex<W>>)
+where
+    F: Fn(&str, &serde_json::Map<String, Value>) -> Result<Value> + ?Sized,
+    W: Write,
+{
+    let Job {
+        id,
+        method,
+        params,
+        guard,
+    } = job;
+    let response = match catch_unwind(AssertUnwindSafe(|| dispatch_fn(&method, &params))) {
+        Ok(Ok(result)) => success_response(id, result),
+        Ok(Err(err)) => error_response(id, err),
+        Err(panic) => {
+            let message = panic_payload(panic.as_ref());
+            eprintln!("git-rpc: request {id} panicked: {message}");
+            error_response(
+                id,
+                GitError::new(
+                    GitErrorKind::Other,
+                    format!("Worker panicked while handling request: {message}"),
+                ),
+            )
+        }
+    };
+    // The response is fully built at this point; drop the guard before the
+    // line becomes visible to the client so the id is already reusable.
+    drop(guard);
+    write_response(stdout, &response);
+}
+
+/// Worker loop: drain jobs until the sender is dropped and the channel is
+/// empty, then exit. The receiver lock is held only while waiting for the next
+/// job, so different workers process different requests concurrently.
+fn worker_loop<F, W>(receiver: JobReceiver, stdout: Arc<Mutex<W>>, dispatch_fn: &F)
+where
+    F: Fn(&str, &serde_json::Map<String, Value>) -> Result<Value> + ?Sized,
+    W: Write,
+{
+    while let Ok(job) = {
+        let rx = lock(&receiver);
+        rx.recv()
+    } {
+        handle_job(job, dispatch_fn, &stdout);
+    }
+}
+
+/// Spawn `count` workers sharing one receiver. All workers exit once every
+/// sender is dropped and the queued jobs have been drained.
+fn spawn_workers<F, W>(
+    count: usize,
+    receiver: JobReceiver,
+    stdout: Arc<Mutex<W>>,
+    dispatch_fn: Arc<F>,
+) -> Vec<JoinHandle<()>>
+where
+    F: Fn(&str, &serde_json::Map<String, Value>) -> Result<Value> + Send + Sync + ?Sized + 'static,
+    W: Write + Send + 'static,
+{
+    (0..count)
+        .map(|_| {
+            let receiver = Arc::clone(&receiver);
+            let stdout = Arc::clone(&stdout);
+            let dispatch_fn = Arc::clone(&dispatch_fn);
+            thread::spawn(move || worker_loop(receiver, stdout, dispatch_fn.as_ref()))
+        })
+        .collect()
+}
+
+/// A parsed request: either an immediate protocol error or work for a thread.
+enum Prepared {
+    Respond(Value),
+    Dispatch {
+        id: Value,
+        method: String,
+        params: serde_json::Map<String, Value>,
+        guard: InFlightGuard,
+    },
+}
+
+/// Parse and validate the envelope on the reader thread. All heavy work is
+/// left to [`dispatch`] on a worker.
+fn prepare(line: &str, in_flight: &Arc<Mutex<HashSet<String>>>) -> Prepared {
+    let value: Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(err) => {
+            eprintln!("git-rpc: malformed JSON request: {err}");
+            return Prepared::Respond(error_response(
+                Value::Null,
+                GitError::with_details(
+                    GitErrorKind::Other,
+                    "Malformed JSON request",
+                    err.to_string(),
+                ),
+            ));
+        }
+    };
+
+    let Some(object) = value.as_object() else {
+        return Prepared::Respond(error_response(
+            Value::Null,
+            protocol_error("Request must be a JSON object"),
+        ));
+    };
+
+    let id = match object.get("id") {
+        Some(id @ (Value::Number(_) | Value::String(_))) => id.clone(),
+        Some(raw) => {
+            return Prepared::Respond(error_response(
+                raw.clone(),
+                protocol_error("'id' must be a number or string"),
+            ))
+        }
+        None => {
+            return Prepared::Respond(error_response(
+                Value::Null,
+                protocol_error("Missing required field 'id'"),
+            ))
+        }
+    };
+
+    let method = match object.get("method").and_then(Value::as_str) {
+        Some(method) => method.to_string(),
+        None => {
+            return Prepared::Respond(error_response(
+                id,
+                protocol_error("Missing or invalid field 'method' (expected a string)"),
+            ))
+        }
+    };
+
+    let params = match object.get("params").and_then(Value::as_object) {
+        Some(params) => params.clone(),
+        None => {
+            return Prepared::Respond(error_response(
+                id,
+                protocol_error("Missing or invalid field 'params' (expected an object)"),
+            ))
+        }
+    };
+
+    let key = id.to_string();
+    {
+        let mut ids = lock(in_flight);
+        if !ids.insert(key.clone()) {
+            return Prepared::Respond(error_response(
+                id,
+                protocol_error("Duplicate in-flight request id"),
+            ));
+        }
+    }
+
+    Prepared::Dispatch {
+        id,
+        method,
+        params,
+        guard: InFlightGuard {
+            ids: Arc::clone(in_flight),
+            key,
+        },
+    }
+}
+
+/// Mirror of `blocking_with_clean` in `src-tauri/src/commands.rs`: run the
+/// operation, then record a fresh watcher baseline (best effort) computed
+/// while no state lock is held.
+fn blocking_with_clean<T, F>(watchers: &WatcherState, func: F) -> Result<T>
+where
+    F: FnOnce() -> Result<(PathBuf, T)>,
+{
+    let (root, value) = func()?;
+    if let Ok(fingerprint) = RepoWatcher::new(&root).fingerprint() {
+        watchers.observe(&root, fingerprint);
+    }
+    Ok(value)
+}
+
+fn to_value<T: Serialize>(value: T) -> Result<Value> {
+    serde_json::to_value(value).map_err(|err| {
+        GitError::with_details(
+            GitErrorKind::Other,
+            "Could not serialize result",
+            err.to_string(),
+        )
+    })
+}
+
+fn param_string(params: &serde_json::Map<String, Value>, key: &str) -> Result<String> {
+    match params.get(key) {
+        Some(Value::String(value)) => Ok(value.clone()),
+        Some(_) => Err(protocol_error(format!(
+            "Parameter '{key}' must be a string"
+        ))),
+        None => Err(protocol_error(format!("Missing required parameter '{key}'"))),
+    }
+}
+
+fn param_bool(params: &serde_json::Map<String, Value>, key: &str) -> Result<bool> {
+    match params.get(key) {
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(protocol_error(format!(
+            "Parameter '{key}' must be a boolean"
+        ))),
+        None => Err(protocol_error(format!("Missing required parameter '{key}'"))),
+    }
+}
+
+fn param_strings(params: &serde_json::Map<String, Value>, key: &str) -> Result<Vec<String>> {
+    match params.get(key) {
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| protocol_error(format!("Parameter '{key}' must be an array of strings")))
+            })
+            .collect(),
+        Some(_) => Err(protocol_error(format!(
+            "Parameter '{key}' must be an array of strings"
+        ))),
+        None => Err(protocol_error(format!("Missing required parameter '{key}'"))),
+    }
+}
+
+fn param_value<T: serde::de::DeserializeOwned>(
+    params: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<T> {
+    match params.get(key) {
+        Some(value) => serde_json::from_value(value.clone()).map_err(|err| {
+            GitError::with_details(
+                GitErrorKind::Other,
+                format!("Invalid parameter '{key}'"),
+                err.to_string(),
+            )
+        }),
+        None => Err(protocol_error(format!("Missing required parameter '{key}'"))),
+    }
+}
+
+/// The canonical command registry. Method names and params are taken verbatim
+/// from `ui/src/api.ts` / `docs/CONTRACT.md`; results match the Tauri commands.
+fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &WatcherState) -> Result<Value> {
+    match method {
+        "open_repository" | "get_snapshot" => {
+            let path = param_string(params, "path")?;
+            let snapshot = blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let snapshot = repo.snapshot()?;
+                Ok((repo.root().to_path_buf(), snapshot))
+            })?;
+            to_value(snapshot)
+        }
+        "validate_path" => {
+            let path = param_string(params, "path")?;
+            to_value(GitRepo::validate(&path))
+        }
+        "check_external_changes" => {
+            let path = param_string(params, "path")?;
+            let repo = GitRepo::open(&path)?;
+            let root = repo.root().to_path_buf();
+            let current = RepoWatcher::new(&root).fingerprint()?;
+            to_value(watchers.observe(&root, current))
+        }
+        "get_commit_diff" => {
+            let path = param_string(params, "path")?;
+            let hash = param_string(params, "hash")?;
+            to_value(GitRepo::open(&path)?.commit_diff(&hash)?)
+        }
+        "get_working_diff" => {
+            let path = param_string(params, "path")?;
+            let staged = param_bool(params, "staged")?;
+            to_value(GitRepo::open(&path)?.working_diff(staged)?)
+        }
+        "checkout_branch" => {
+            let path = param_string(params, "path")?;
+            let name = param_string(params, "name")?;
+            let snapshot = blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.checkout_branch(&name)?;
+                let snapshot = repo.snapshot()?;
+                Ok((repo.root().to_path_buf(), snapshot))
+            })?;
+            to_value(snapshot)
+        }
+        "create_branch" => {
+            let path = param_string(params, "path")?;
+            let opts = param_value::<BranchOptions>(params, "opts")?;
+            let snapshot = blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.create_branch(&opts)?;
+                let snapshot = repo.snapshot()?;
+                Ok((repo.root().to_path_buf(), snapshot))
+            })?;
+            to_value(snapshot)
+        }
+        "delete_branch" => {
+            let path = param_string(params, "path")?;
+            let name = param_string(params, "name")?;
+            let force = param_bool(params, "force")?;
+            let delete_remote = param_bool(params, "deleteRemote")?;
+            let snapshot = blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.delete_branch(&name, force, delete_remote)?;
+                let snapshot = repo.snapshot()?;
+                Ok((repo.root().to_path_buf(), snapshot))
+            })?;
+            to_value(snapshot)
+        }
+        "fetch_remote" | "pull_remote" | "push_remote" => {
+            let path = param_string(params, "path")?;
+            let snapshot = blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                match method {
+                    "fetch_remote" => repo.fetch()?,
+                    "pull_remote" => repo.pull()?,
+                    "push_remote" => repo.push()?,
+                    _ => unreachable!("matched by the outer arm"),
+                }
+                let snapshot = repo.snapshot()?;
+                Ok((repo.root().to_path_buf(), snapshot))
+            })?;
+            to_value(snapshot)
+        }
+        "stage_files" | "unstage_files" => {
+            let path = param_string(params, "path")?;
+            let paths = param_strings(params, "paths")?;
+            let staging = method == "stage_files";
+            let snapshot = blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                if staging {
+                    repo.stage_files(&paths)?;
+                } else {
+                    repo.unstage_files(&paths)?;
+                }
+                let snapshot = repo.snapshot()?;
+                Ok((repo.root().to_path_buf(), snapshot))
+            })?;
+            to_value(snapshot)
+        }
+        "stage_all" | "unstage_all" => {
+            let path = param_string(params, "path")?;
+            let staging = method == "stage_all";
+            let snapshot = blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                if staging {
+                    repo.stage_all()?;
+                } else {
+                    repo.unstage_all()?;
+                }
+                let snapshot = repo.snapshot()?;
+                Ok((repo.root().to_path_buf(), snapshot))
+            })?;
+            to_value(snapshot)
+        }
+        "commit" => {
+            let path = param_string(params, "path")?;
+            let opts = param_value::<CommitOptions>(params, "opts")?;
+            let snapshot = blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.commit(&opts)?;
+                let snapshot = repo.snapshot()?;
+                Ok((repo.root().to_path_buf(), snapshot))
+            })?;
+            to_value(snapshot)
+        }
+        "head_label" => {
+            let path = param_string(params, "path")?;
+            to_value(GitRepo::open(&path)?.head_label()?)
+        }
+        _ => {
+            eprintln!("git-rpc: unknown method: {method}");
+            Err(protocol_error(format!("Unknown method: {method}")))
+        }
+    }
+}
+
+fn main() {
+    let watchers = Arc::new(WatcherState::new());
+    let stdout = Arc::new(Mutex::new(io::stdout()));
+    let in_flight = Arc::new(Mutex::new(HashSet::<String>::new()));
+
+    // A fixed pool reads jobs from one channel. `prepare` (on this thread)
+    // validates requests in stdin order and enqueues dispatch work; workers
+    // pull from the queue in the same FIFO order and write to the shared,
+    // mutex-serialized stdout.
+    let (tx, rx) = mpsc::channel::<Job>();
+    let receiver: JobReceiver = Arc::new(Mutex::new(rx));
+    let dispatch_fn: Arc<
+        dyn Fn(&str, &serde_json::Map<String, Value>) -> Result<Value> + Send + Sync,
+    > = Arc::new({
+        let watchers = Arc::clone(&watchers);
+        move |method, params| dispatch(method, params, &watchers)
+    });
+    let workers = spawn_workers(WORKER_COUNT, receiver, Arc::clone(&stdout), dispatch_fn);
+
+    let stdin = io::stdin();
+    for line in stdin.lock().lines() {
+        let line = match line {
+            Ok(line) => line,
+            Err(err) => {
+                eprintln!("git-rpc: stdin read error: {err}");
+                break;
+            }
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+
+        match prepare(&line, &in_flight) {
+            Prepared::Respond(response) => write_response(&stdout, &response),
+            Prepared::Dispatch {
+                id,
+                method,
+                params,
+                guard,
+            } => {
+                let job = Job {
+                    id,
+                    method,
+                    params,
+                    guard,
+                };
+                if tx.send(job).is_err() {
+                    eprintln!("git-rpc: worker pool unavailable; dropping request");
+                    break;
+                }
+            }
+        }
+    }
+
+    // EOF (or a read error): drop the sender so the channel disconnects. Each
+    // worker drains every queued job before `recv` fails and it exits; join
+    // them all so no accepted request's response is lost.
+    drop(tx);
+    for worker in workers {
+        if worker.join().is_err() {
+            eprintln!("git-rpc: a worker panicked outside request handling");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    /// Reserve an id exactly as `prepare` does and wrap it in a guard.
+    fn make_job(id: &str, in_flight: &Arc<Mutex<HashSet<String>>>) -> Job {
+        let key = id.to_string();
+        assert!(
+            lock(in_flight).insert(key.clone()),
+            "test id must not already be in flight"
+        );
+        Job {
+            id: Value::String(id.to_string()),
+            method: "test_method".to_string(),
+            params: serde_json::Map::new(),
+            guard: InFlightGuard {
+                ids: Arc::clone(in_flight),
+                key,
+            },
+        }
+    }
+
+    /// A writer that notices if the id is still reserved when stdout sees the
+    /// response bytes — i.e. whether the guard was dropped too late.
+    struct ReuseCheckingWriter {
+        bytes: Vec<u8>,
+        in_flight: Arc<Mutex<HashSet<String>>>,
+        id: String,
+        flagged_during_write: bool,
+    }
+
+    impl Write for ReuseCheckingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if lock(&self.in_flight).contains(&self.id) {
+                self.flagged_during_write = true;
+            }
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn worker_panic_becomes_error_response_and_releases_id() {
+        let in_flight = Arc::new(Mutex::new(HashSet::new()));
+        let writer = Arc::new(Mutex::new(Vec::new()));
+        let job = make_job("panicking-id", &in_flight);
+
+        let panicking = |_: &str, _: &serde_json::Map<String, Value>| -> Result<Value> {
+            panic!("boom in dispatch")
+        };
+        handle_job(job, &panicking, &writer);
+
+        let output = String::from_utf8(lock(&writer).clone()).expect("utf-8 response");
+        let response: Value = serde_json::from_str(output.trim()).expect("one JSON line");
+        assert_eq!(response["id"], "panicking-id");
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["error"]["kind"], "other");
+        assert!(response["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("boom in dispatch"));
+        assert!(
+            !lock(&in_flight).contains("panicking-id"),
+            "a panicking worker must still release its id"
+        );
+    }
+
+    #[test]
+    fn in_flight_id_is_released_before_the_response_is_written() {
+        let in_flight = Arc::new(Mutex::new(HashSet::new()));
+        let writer = Arc::new(Mutex::new(ReuseCheckingWriter {
+            bytes: Vec::new(),
+            in_flight: Arc::clone(&in_flight),
+            id: "reused-id".to_string(),
+            flagged_during_write: false,
+        }));
+        let job = make_job("reused-id", &in_flight);
+        let ok = |_: &str, _: &serde_json::Map<String, Value>| -> Result<Value> {
+            Ok(Value::String("done".to_string()))
+        };
+        handle_job(job, &ok, &writer);
+
+        assert!(
+            !lock(&writer).flagged_during_write,
+            "the id must be removed from in-flight before stdout sees the response"
+        );
+        assert!(!lock(&in_flight).contains("reused-id"));
+        // The same id can be registered again immediately after the response.
+        let _again = make_job("reused-id", &in_flight);
+    }
+
+    #[test]
+    fn worker_pool_never_exceeds_configured_concurrency() {
+        const WORKERS: usize = 2;
+        const REQUESTS: usize = 12;
+
+        let in_flight = Arc::new(Mutex::new(HashSet::new()));
+        let writer = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = mpsc::channel::<Job>();
+        let receiver: JobReceiver = Arc::new(Mutex::new(rx));
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let dispatch_fn: Arc<
+            dyn Fn(&str, &serde_json::Map<String, Value>) -> Result<Value> + Send + Sync,
+        > = {
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            Arc::new(move |_method, _params| {
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(current, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(2));
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(Value::String("ok".to_string()))
+            })
+        };
+
+        let workers = spawn_workers(WORKERS, receiver, Arc::clone(&writer), dispatch_fn);
+        for index in 0..REQUESTS {
+            let job = make_job(&format!("id-{index}"), &in_flight);
+            tx.send(job).expect("queue job");
+        }
+        drop(tx);
+        for worker in workers {
+            worker.join().expect("worker should not panic");
+        }
+
+        let peak = max_active.load(Ordering::SeqCst);
+        assert!(peak <= WORKERS, "peak concurrency {peak} exceeds {WORKERS}");
+        assert!(peak >= 1, "some work should have overlapped");
+        assert!(lock(&in_flight).is_empty(), "every guard must be released");
+        let output = String::from_utf8(lock(&writer).clone()).expect("utf-8 output");
+        assert_eq!(output.lines().count(), REQUESTS, "no response lost");
+    }
+}

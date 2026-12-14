@@ -5,12 +5,19 @@
 //! is needed: the Tauri/UI layer can poll `changed()` on its existing refresh
 //! timer. The git directory is resolved via `git rev-parse`, so linked
 //! worktrees (where `.git` is a *file*) work as well as ordinary repositories.
+//!
+//! This module also owns [`WatcherState`], the process-wide registry of
+//! watchers keyed by repository root (GIT-53). It lives in `git-core` so the
+//! Tauri desktop shell and the `git-rpc` host share exactly the same lifecycle,
+//! LRU/TTL eviction and poison recovery.
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::error::Result;
 use crate::util::run_git_text;
@@ -99,6 +106,90 @@ impl RepoWatcher {
     pub fn mark_clean(&mut self) -> Result<()> {
         self.last_fingerprint = Some(self.fingerprint()?);
         Ok(())
+    }
+}
+
+/// At most this many watchers are kept alive; entries are evicted by age and
+/// then least-recently-used so a long session cannot grow the map without
+/// bound.
+pub const MAX_WATCHERS: usize = 32;
+
+/// A watcher that has not been polled for this long is discarded on the next
+/// access, regardless of how many slots remain.
+pub const WATCHER_TTL: Duration = Duration::from_secs(15 * 60);
+
+struct WatcherEntry {
+    watcher: RepoWatcher,
+    last_used: Instant,
+}
+
+/// One poll-based watcher per repository, shared by every host (Tauri desktop
+/// and `git-rpc`) so the UI can cheaply ask whether an external `git` process
+/// changed the repository (GIT-9/GIT-53). The lock is held only for short
+/// bookkeeping: fingerprinting spawns `git` and is always done before taking it
+/// by the caller, which passes the already-computed value to [`Self::observe`].
+pub struct WatcherState {
+    entries: Mutex<HashMap<PathBuf, WatcherEntry>>,
+}
+
+impl WatcherState {
+    pub fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Recover from a poisoned lock instead of failing every future poll.
+    fn entries(&self) -> MutexGuard<'_, HashMap<PathBuf, WatcherEntry>> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn entry<'a>(
+        entries: &'a mut HashMap<PathBuf, WatcherEntry>,
+        key: &Path,
+        now: Instant,
+    ) -> &'a mut WatcherEntry {
+        entries.retain(|_, e| now.saturating_duration_since(e.last_used) <= WATCHER_TTL);
+        if !entries.contains_key(key) {
+            if entries.len() >= MAX_WATCHERS {
+                let oldest = entries
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_used)
+                    .map(|(k, _)| k.clone());
+                if let Some(oldest) = oldest {
+                    entries.remove(&oldest);
+                }
+            }
+            entries.insert(
+                key.to_path_buf(),
+                WatcherEntry {
+                    watcher: RepoWatcher::new(key),
+                    last_used: now,
+                },
+            );
+        }
+        let entry = entries.get_mut(key).expect("entry was just inserted");
+        entry.last_used = now;
+        entry
+    }
+
+    /// Compare `current` against the stored baseline and advance it in a
+    /// single lock acquisition. `current` must have been computed before
+    /// locking so no blocking `git` I/O happens while the map is held.
+    pub fn observe(&self, key: &Path, current: String) -> bool {
+        self.observe_at(key, current, Instant::now())
+    }
+
+    /// Same as [`Self::observe`], with an explicit clock for deterministic tests.
+    fn observe_at(&self, key: &Path, current: String, now: Instant) -> bool {
+        let mut entries = self.entries();
+        Self::entry(&mut entries, key, now).watcher.observe(current)
+    }
+}
+
+impl Default for WatcherState {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -355,5 +446,123 @@ mod tests {
         );
         fs::remove_dir_all(&main).ok();
         fs::remove_dir_all(&worktree).ok();
+    }
+
+    /// Lifecycle tests for the shared `WatcherState` (GIT-53). They use fake
+    /// fingerprints and an explicit clock, so no `git` subprocess or sleeping is
+    /// needed: only the bookkeeping around the per-repo watchers is exercised.
+    mod watcher_state {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        use super::*;
+
+        fn key(name: &str) -> PathBuf {
+            PathBuf::from(format!("/repos/{name}"))
+        }
+
+        #[test]
+        fn observe_initializes_baseline_and_only_reports_real_changes() {
+            let state = WatcherState::new();
+            let repo = key("baseline");
+            let now = Instant::now();
+
+            // No baseline yet: the first observation establishes one and is a
+            // change so the caller establishes a clean starting point.
+            assert!(state.observe_at(&repo, "fp-1".into(), now));
+            {
+                let entries = state.entries();
+                let entry = entries.get(&repo).expect("entry inserted on observe");
+                assert_eq!(entry.watcher.baseline(), Some("fp-1"));
+                assert_eq!(entry.last_used, now);
+            }
+
+            // Repeated fingerprints are quiet; a new one is reported and
+            // immediately becomes the new baseline.
+            assert!(!state.observe_at(&repo, "fp-1".into(), now));
+            assert!(state.observe_at(&repo, "fp-2".into(), now));
+            assert!(!state.observe_at(&repo, "fp-2".into(), now));
+
+            let entries = state.entries();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[&repo].watcher.baseline(), Some("fp-2"));
+        }
+
+        #[test]
+        fn observe_evicts_least_recently_used_at_capacity() {
+            let state = WatcherState::new();
+            // Anchor on `base` and use only positive offsets: subtracting from
+            // `Instant::now()` would panic on a fresh CI VM with < 15 min uptime.
+            let base = Instant::now();
+            let now = base + Duration::from_secs((MAX_WATCHERS + 1) as u64);
+
+            // Fill to capacity; repo-0 is the oldest (at `base`), repo-31 the
+            // newest. All are younger than the TTL relative to `now`, so only
+            // the LRU rule can evict them.
+            for i in 0..MAX_WATCHERS {
+                let used = base + Duration::from_secs(i as u64);
+                assert!(state.observe_at(&key(&format!("repo-{i}")), format!("fp-{i}"), used));
+            }
+            assert_eq!(state.entries().len(), MAX_WATCHERS);
+
+            // Touch repo-5, then insert one more watcher: the untouched oldest
+            // entry (repo-0) must make room, not the most recently used one.
+            assert!(!state.observe_at(&key("repo-5"), "fp-5".into(), now));
+            assert!(state.observe_at(&key("new-repo"), "fp-new".into(), now));
+
+            let entries = state.entries();
+            assert_eq!(entries.len(), MAX_WATCHERS, "map must stay bounded");
+            assert!(!entries.contains_key(&key("repo-0")), "LRU entry evicted");
+            assert!(entries.contains_key(&key("repo-5")));
+            assert!(entries.contains_key(&key("new-repo")));
+            assert_eq!(entries[&key("repo-5")].last_used, now);
+        }
+
+        #[test]
+        fn observe_expires_entries_older_than_ttl() {
+            let state = WatcherState::new();
+            // Anchor on `base` and express every other instant as a positive
+            // offset; subtracting WATCHER_TTL (15 min) from `Instant::now()`
+            // panics on fresh CI VMs whose uptime is under 15 minutes.
+            let base = Instant::now();
+            let now = base + WATCHER_TTL + Duration::from_secs(1);
+            let stale = key("stale");
+            let boundary = key("boundary");
+            let fresh = key("fresh");
+
+            // `stale` is older than the TTL, `boundary` is exactly at it and
+            // must be retained, and `fresh` is well within it.
+            state.observe_at(&stale, "old".into(), base);
+            state.observe_at(&boundary, "edge".into(), base + Duration::from_secs(1));
+            state.observe_at(&fresh, "current".into(), base + WATCHER_TTL);
+
+            assert!(state.observe_at(&fresh, "next".into(), now));
+
+            let entries = state.entries();
+            assert!(!entries.contains_key(&stale), "entry past TTL evicted");
+            assert!(
+                entries.contains_key(&boundary),
+                "entry exactly at TTL is still retained"
+            );
+            assert!(entries.contains_key(&fresh));
+            assert_eq!(entries.len(), 2);
+        }
+
+        #[test]
+        fn observe_recovers_from_poisoned_lock() {
+            let state = WatcherState::new();
+
+            // Simulate a panicking worker that dies while holding the map lock.
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let _guard = state.entries();
+                panic!("poison the watcher map");
+            }));
+            assert!(result.is_err(), "closure should have panicked");
+
+            // A poisoned lock must not break every future external-change poll:
+            // `entries()` recovers the map with `PoisonError::into_inner()`.
+            assert!(state.observe(&key("after-poison"), "fp".into()));
+            assert!(!state.observe(&key("after-poison"), "fp".into()));
+            assert!(state.entries().contains_key(&key("after-poison")));
+        }
     }
 }
