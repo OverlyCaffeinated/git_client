@@ -1,12 +1,20 @@
 /** Unit tests for GitClientPanel's HTML, asset paths and singleton lifecycle. */
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { GitClientPanel } from '../src/webviewPanel';
 import type { RpcClient } from '../src/rpcClient';
-import { Uri, window, type FakePanel } from './vscodeMock';
+import { Uri, window, workspace, type FakePanel, type FakeWebview } from './vscodeMock';
 
 const tempRoots: string[] = [];
 
@@ -28,6 +36,19 @@ function makeExtension(nested: boolean): string {
 
 function rpc(): RpcClient {
   return { call: () => Promise.resolve(), dispose: () => undefined } as unknown as RpcClient;
+}
+
+/** Clear the fake VS Code call log before an openFile test. */
+function resetCalls(): void {
+  window.warnings.length = 0;
+  window.editors.length = 0;
+  workspace.opened.length = 0;
+}
+
+/** Deliver an openFileInEditor message and let the async handler settle. */
+async function openFile(view: FakeWebview, message: Record<string, unknown>): Promise<void> {
+  view.fire({ type: 'openFileInEditor', ...message });
+  for (let i = 0; i < 10; i++) await Promise.resolve();
 }
 
 /** Show the panel and return the underlying fake webview panel. */
@@ -120,4 +141,54 @@ test('manifest places the icon on the command and keeps the palette title short'
   for (const entries of Object.values(manifest.contributes.menus) as Record<string, unknown>[][]) {
     for (const entry of entries) assert.equal('icon' in entry, false);
   }
+});
+
+test('openFile rejects a symlink inside the repo that points outside it', async () => {
+  GitClientPanel.disposeCurrent();
+  resetCalls();
+  const root = mkdtempSync(join(tmpdir(), 'ocg-open-'));
+  tempRoots.push(root);
+  const repo = join(root, 'repo');
+  mkdirSync(repo);
+  const outside = join(root, 'secret.txt');
+  writeFileSync(outside, 'secret');
+  symlinkSync(outside, join(repo, 'link.txt'));
+
+  const view = show(makeExtension(true)).webview;
+  await openFile(view, { repoPath: repo, relativePath: 'link.txt', line: 1 });
+
+  assert.ok(window.warnings.some((warning) => warning.includes('refused to open')));
+  assert.deepEqual(workspace.opened, [], 'the escaping symlink must never be opened');
+  assert.deepEqual(window.editors, []);
+  GitClientPanel.disposeCurrent();
+});
+
+test('openFile opens a real repo file and only uses finite, 1-based lines', async () => {
+  GitClientPanel.disposeCurrent();
+  resetCalls();
+  const root = mkdtempSync(join(tmpdir(), 'ocg-open-'));
+  tempRoots.push(root);
+  const repo = join(root, 'repo');
+  mkdirSync(repo);
+  const file = join(repo, 'main.ts');
+  writeFileSync(file, 'const a = 1;\n');
+
+  const view = show(makeExtension(true)).webview;
+  await openFile(view, { repoPath: repo, relativePath: 'main.ts', line: 2.9 });
+
+  assert.deepEqual(window.warnings, []);
+  assert.deepEqual(workspace.opened, [realpathSync(file)]);
+  const editor = window.editors[window.editors.length - 1];
+  assert.ok(editor);
+  const selection = editor.selection as { active: { line: number } } | undefined;
+  assert.equal(selection?.active.line, 1, 'Math.floor(2.9) - 1');
+
+  // Fractional, NaN, Infinity and non-number lines are ignored instead of
+  // throwing inside `new vscode.Position(...)`.
+  for (const line of [0, 0.5, -1, NaN, Infinity, '2']) {
+    await openFile(view, { repoPath: repo, relativePath: 'main.ts', line });
+  }
+  assert.ok(!window.warnings.some((warning) => warning.includes('could not open file')));
+  assert.equal(window.editors[window.editors.length - 1].selection, undefined);
+  GitClientPanel.disposeCurrent();
 });

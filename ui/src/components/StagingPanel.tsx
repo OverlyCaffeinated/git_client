@@ -395,7 +395,7 @@ export function StagingPanel({
           style={{
             border: '1px solid rgba(248,81,73,0.5)',
             background: 'var(--red-soft, rgba(248,81,73,0.13))',
-            color: '#ff9b95',
+            color: 'var(--red, #ff9b95)',
             borderRadius: 8,
             padding: '8px 10px',
             fontSize: 12,
