@@ -244,6 +244,11 @@ pub(crate) struct RefIndex {
     pub ref_by_hash: HashMap<String, String>,
 }
 
+/// Ref namespaces exposed by the UI. Restricting `for-each-ref` to these
+/// prefixes keeps `refs/pull/*`, `refs/notes/*`, etc. out of the index and out
+/// of every page's decoration map.
+const UI_REF_PREFIXES: [&str; 3] = ["refs/heads/", "refs/remotes/", "refs/tags/"];
+
 /// Full refnames of local branches already merged into HEAD. A single batch
 /// call replaces the old per-branch `rev-list --count HEAD..<branch>` loop.
 fn merged_refs(root: &Path, head_born: bool) -> HashSet<String> {
@@ -268,6 +273,182 @@ fn merged_refs(root: &Path, head_born: bool) -> HashSet<String> {
     .collect()
 }
 
+/// One `for-each-ref` pass with all branch metadata: upstream tracking, HEAD
+/// marker and merge proof. `%(upstream)` keeps the full ref;
+/// `%(upstream:short)` would emit `remotes/<remote>/<branch>` on a collision.
+fn full_ref_args() -> Vec<String> {
+    let mut args = vec![
+        "for-each-ref".to_string(),
+        "--format=%(refname)%1f%(objectname)%1f%(objecttype)%1f%(upstream)%1f%(upstream:track)%1f%(HEAD)%1f%(*objectname)%1f%(*objecttype)".to_string(),
+    ];
+    args.extend(UI_REF_PREFIXES.iter().map(|prefix| prefix.to_string()));
+    args
+}
+
+/// Decoration-only `for-each-ref`: no `--merged HEAD` and no
+/// `%(upstream:track)` (which computes ahead/behind for every tracked branch).
+/// `%(upstream)` is kept so branch badge tooltips stay identical to the full
+/// loader's output.
+fn decoration_ref_args() -> Vec<String> {
+    let mut args = vec![
+        "for-each-ref".to_string(),
+        "--format=%(refname)%1f%(objectname)%1f%(objecttype)%1f%(upstream)%1f%(*objectname)%1f%(*objecttype)".to_string(),
+    ];
+    args.extend(UI_REF_PREFIXES.iter().map(|prefix| prefix.to_string()));
+    args
+}
+
+/// Parse one `for-each-ref` buffer into a `RefIndex`. `full` selects the
+/// eight-field layout with branch metadata; the decoration-only path uses the
+/// six-field layout and skips branch/remote/tag metadata while still building
+/// the same decorations.
+fn parse_ref_index(root: &Path, raw: &str, head_hash: Option<&str>, full: bool) -> RefIndex {
+    let merged = if full {
+        merged_refs(root, head_hash.is_some())
+    } else {
+        HashSet::new()
+    };
+    let remotes = remote_names(root);
+    let mut refs = RefIndex::default();
+
+    if let Some(hash) = head_hash.filter(|hash| !hash.is_empty()) {
+        push_decoration(&mut refs.decorations, hash, Decoration::Head);
+        refs.ref_by_hash
+            .entry(hash.to_string())
+            .or_insert_with(|| "HEAD".to_string());
+    }
+
+    let min_fields = if full { 8 } else { 6 };
+    for line in raw.lines() {
+        let fields: Vec<&str> = line.split(UNIT).collect();
+        if fields.len() < min_fields {
+            // Never let a malformed record invent a ref in the UI.
+            continue;
+        }
+        let full_ref = fields[0].trim();
+        let object = fields[1].trim();
+        let object_type = fields[2].trim();
+        if object.is_empty() {
+            continue;
+        }
+        // `%(refname:short)` returns `heads/<name>` on a branch/tag name
+        // collision, so the full refname is split below instead.
+        let upstream = fields[3].trim();
+        let upstream_short = if upstream.is_empty() {
+            None
+        } else {
+            Some(short_ref_name(upstream).to_string())
+        };
+        let peeled = if full {
+            fields[6].trim()
+        } else {
+            fields[4].trim()
+        };
+        let peeled_type = if full {
+            fields[7].trim()
+        } else {
+            fields[5].trim()
+        };
+
+        if let Some(name) = full_ref.strip_prefix("refs/heads/") {
+            if name.is_empty() {
+                continue;
+            }
+            if full {
+                let (ahead, behind) = parse_track_counts(fields[4]);
+                refs.branches.push(BranchInfo {
+                    name: name.to_string(),
+                    is_active: fields[5].trim() == "*",
+                    tip_hash: Some(object.to_string()),
+                    upstream: upstream_short.clone(),
+                    ahead,
+                    behind,
+                    // Only a batch `--merged HEAD` proof counts as merged.
+                    is_merged: merged.contains(full_ref),
+                    // Deferred: computing this per branch was the N+1 bottleneck.
+                    unmerged_count: 0,
+                });
+            }
+            push_decoration(
+                &mut refs.decorations,
+                object,
+                Decoration::LocalBranch {
+                    name: name.to_string(),
+                    upstream: upstream_short,
+                },
+            );
+            refs.ref_by_hash
+                .entry(object.to_string())
+                .or_insert_with(|| full_ref.to_string());
+        } else if let Some(short) = full_ref.strip_prefix("refs/remotes/") {
+            if short.is_empty() || short == "HEAD" || short.ends_with("/HEAD") {
+                continue;
+            }
+            let Some((remote, name)) = split_remote_short(short, &remotes) else {
+                continue;
+            };
+            if remote.is_empty() || name.is_empty() {
+                continue;
+            }
+            if full {
+                refs.remote_branches.push(RemoteBranchInfo {
+                    remote: remote.clone(),
+                    name: name.clone(),
+                    full_name: short.to_string(),
+                    tip_hash: object.to_string(),
+                });
+            }
+            push_decoration(
+                &mut refs.decorations,
+                object,
+                Decoration::RemoteBranch { remote, name },
+            );
+            refs.ref_by_hash
+                .entry(object.to_string())
+                .or_insert_with(|| full_ref.to_string());
+        } else if let Some(name) = full_ref.strip_prefix("refs/tags/") {
+            if name.is_empty() {
+                continue;
+            }
+            // `for-each-ref` peels annotated tags for us; no per-tag
+            // `rev-parse`/`cat-file` subprocess is needed.
+            let (target, annotated) = if object_type == "commit" {
+                (object, false)
+            } else if object_type == "tag" {
+                if peeled_type != "commit" || peeled.is_empty() {
+                    continue;
+                }
+                (peeled, true)
+            } else {
+                continue;
+            };
+            if full {
+                refs.tags.push(TagInfo {
+                    name: name.to_string(),
+                    target_hash: target.to_string(),
+                    annotated,
+                });
+            }
+            push_decoration(
+                &mut refs.decorations,
+                target,
+                Decoration::Tag {
+                    name: name.to_string(),
+                    annotated,
+                },
+            );
+            refs.ref_by_hash
+                .entry(target.to_string())
+                .or_insert_with(|| full_ref.to_string());
+        }
+    }
+
+    for decorations in refs.decorations.values_mut() {
+        decorations.sort_by_key(decoration_sort_key);
+    }
+    refs
+}
+
 impl GitRepo {
     /// Discover every ref in one pass, using the caller's HEAD OID when it is
     /// already known (as in `snapshot()`) to avoid a second `rev-parse`.
@@ -282,137 +463,18 @@ impl GitRepo {
 
     pub(crate) fn load_refs_with_head(&self, head_hash: Option<&str>) -> Result<RefIndex> {
         let root = self.root();
-        let merged = merged_refs(root, head_hash.is_some());
-        // `%(refname:short)` returns `heads/<name>` on a branch/tag name
-        // collision, so the full refname is split here. `%(upstream:track)` is
-        // localized by git, hence the C-locale helper. `%(upstream)` keeps the
-        // full ref; `%(upstream:short)` would emit `remotes/<remote>/<branch>`
-        // on a collision.
-        let format = format!(
-            "--format=%(refname)%1f%(objectname)%1f%(objecttype)%1f%(upstream)%1f%(upstream:track)%1f%(HEAD)%1f%(*objectname)%1f%(*objecttype)"
-        );
-        let raw = run_git_text_c_locale(root, ["for-each-ref", format.as_str()])?;
-        let remotes = remote_names(root);
-        let mut refs = RefIndex::default();
+        // `%(upstream:track)` is localized by git, hence the C-locale helper.
+        let raw = run_git_text_c_locale(root, full_ref_args())?;
+        Ok(parse_ref_index(root, &raw, head_hash, true))
+    }
 
-        if let Some(hash) = head_hash.filter(|hash| !hash.is_empty()) {
-            push_decoration(&mut refs.decorations, hash, Decoration::Head);
-            refs.ref_by_hash
-                .entry(hash.to_string())
-                .or_insert_with(|| "HEAD".to_string());
-        }
-
-        for line in raw.lines() {
-            let fields: Vec<&str> = line.split(UNIT).collect();
-            if fields.len() < 8 {
-                // Never let a malformed record invent a ref in the UI.
-                continue;
-            }
-            let full_ref = fields[0].trim();
-            let object = fields[1].trim();
-            let object_type = fields[2].trim();
-            if object.is_empty() {
-                continue;
-            }
-
-            if let Some(name) = full_ref.strip_prefix("refs/heads/") {
-                if name.is_empty() {
-                    continue;
-                }
-                let upstream = fields[3].trim();
-                let upstream_short = if upstream.is_empty() {
-                    None
-                } else {
-                    Some(short_ref_name(upstream).to_string())
-                };
-                let (ahead, behind) = parse_track_counts(fields[4]);
-                refs.branches.push(BranchInfo {
-                    name: name.to_string(),
-                    is_active: fields[5].trim() == "*",
-                    tip_hash: Some(object.to_string()),
-                    upstream: upstream_short.clone(),
-                    ahead,
-                    behind,
-                    // Only a batch `--merged HEAD` proof counts as merged.
-                    is_merged: merged.contains(full_ref),
-                    // Deferred: computing this per branch was the N+1 bottleneck.
-                    unmerged_count: 0,
-                });
-                push_decoration(
-                    &mut refs.decorations,
-                    object,
-                    Decoration::LocalBranch {
-                        name: name.to_string(),
-                        upstream: upstream_short,
-                    },
-                );
-                refs.ref_by_hash
-                    .entry(object.to_string())
-                    .or_insert_with(|| full_ref.to_string());
-            } else if let Some(short) = full_ref.strip_prefix("refs/remotes/") {
-                if short.is_empty() || short == "HEAD" || short.ends_with("/HEAD") {
-                    continue;
-                }
-                let Some((remote, name)) = split_remote_short(short, &remotes) else {
-                    continue;
-                };
-                if remote.is_empty() || name.is_empty() {
-                    continue;
-                }
-                refs.remote_branches.push(RemoteBranchInfo {
-                    remote: remote.clone(),
-                    name: name.clone(),
-                    full_name: short.to_string(),
-                    tip_hash: object.to_string(),
-                });
-                push_decoration(
-                    &mut refs.decorations,
-                    object,
-                    Decoration::RemoteBranch { remote, name },
-                );
-                refs.ref_by_hash
-                    .entry(object.to_string())
-                    .or_insert_with(|| full_ref.to_string());
-            } else if let Some(name) = full_ref.strip_prefix("refs/tags/") {
-                if name.is_empty() {
-                    continue;
-                }
-                // `for-each-ref` peels annotated tags for us; no per-tag
-                // `rev-parse`/`cat-file` subprocess is needed.
-                let (target, annotated) = if object_type == "commit" {
-                    (object, false)
-                } else if object_type == "tag" {
-                    let peeled = fields[6].trim();
-                    if fields[7].trim() != "commit" || peeled.is_empty() {
-                        continue;
-                    }
-                    (peeled, true)
-                } else {
-                    continue;
-                };
-                refs.tags.push(TagInfo {
-                    name: name.to_string(),
-                    target_hash: target.to_string(),
-                    annotated,
-                });
-                push_decoration(
-                    &mut refs.decorations,
-                    target,
-                    Decoration::Tag {
-                        name: name.to_string(),
-                        annotated,
-                    },
-                );
-                refs.ref_by_hash
-                    .entry(target.to_string())
-                    .or_insert_with(|| full_ref.to_string());
-            }
-        }
-
-        for decorations in refs.decorations.values_mut() {
-            decorations.sort_by_key(decoration_sort_key);
-        }
-        Ok(refs)
+    /// Decoration-only view for paged history. The caller already resolved
+    /// HEAD, so this avoids a second `rev-parse` and never requests
+    /// `--merged HEAD` or `%(upstream:track)`.
+    pub(crate) fn load_decorations_with_head(&self, head_hash: Option<&str>) -> Result<RefIndex> {
+        let root = self.root();
+        let raw = run_git_text(root, decoration_ref_args())?;
+        Ok(parse_ref_index(root, &raw, head_hash, false))
     }
 
     /// Local branches with tracking status and batch-derived merge information.
@@ -446,6 +508,14 @@ impl GitRepo {
         }
         let root = self.root();
         let full_ref = format!("refs/heads/{}", name);
+        // `rev-parse` also resolves rev-syntax (`main~1`, `main^{commit}`), so
+        // require a real local branch ref just like `checkout`/`delete` do.
+        if !ref_exists(root, &full_ref) {
+            return Err(GitError::new(
+                GitErrorKind::BranchNotFound,
+                format!("Branch '{}' no longer exists.", name),
+            ));
+        }
         let tip = tip_hash(root, &full_ref).ok_or_else(|| {
             GitError::new(
                 GitErrorKind::BranchNotFound,
@@ -453,11 +523,22 @@ impl GitRepo {
             )
         })?;
 
+        // A failing `merge-base` (e.g. unborn HEAD) means "not merged".
+        let is_merged = is_ancestor(root, &tip, "HEAD");
+        let unmerged_range = format!("HEAD..{}", full_ref);
+        let unmerged_count = match count_commits(root, &unmerged_range) {
+            Some(count) => count,
+            // With an unborn/orphan HEAD `HEAD..<ref>` is a bad revision;
+            // count the branch itself so the dialog still shows the real
+            // number of commits that would be lost.
+            None if !is_merged => count_commits(root, &full_ref).unwrap_or(0),
+            None => 0,
+        };
+
         Ok(BranchDeleteInfo {
             name: name.to_string(),
-            // A failing `merge-base` (e.g. unborn HEAD) means "not merged".
-            is_merged: is_ancestor(root, &tip, "HEAD"),
-            unmerged_count: count_commits(root, &format!("HEAD..{}", full_ref)).unwrap_or(0),
+            is_merged,
+            unmerged_count,
             has_remote: matching_remote_ref(root, name).is_some(),
         })
     }
@@ -582,7 +663,11 @@ impl GitRepo {
 
         let merged = is_ancestor(root, &tip, "HEAD");
         if !merged && !force {
-            let unmerged_count = count_commits(root, &format!("HEAD..{}", full_ref))
+            // `HEAD..<ref>` fails on an unborn/orphan HEAD; fall back to the
+            // branch's full commit count so the error is not misleadingly 0.
+            let unmerged_range = format!("HEAD..{}", full_ref);
+            let unmerged_count = count_commits(root, &unmerged_range)
+                .or_else(|| count_commits(root, &full_ref))
                 .unwrap_or(0);
             return Err(GitError::with_details(
                 GitErrorKind::Unmerged,
@@ -1362,5 +1447,63 @@ mod tests {
 
         let missing = repo.branch_delete_info("nope").expect_err("missing branch");
         assert_eq!(missing.kind, GitErrorKind::BranchNotFound);
+    }
+
+    /// `rev-parse --verify` happily resolves `refs/heads/main~1`; delete info
+    /// must reject rev-syntax just like checkout/delete, which verify the ref.
+    #[test]
+    fn branch_delete_info_rejects_rev_syntax() {
+        let tmp = TempRepo::new();
+        tmp.commit("a.txt", "a\n", "base");
+        tmp.commit("b.txt", "b\n", "second");
+        let repo = tmp.repo();
+
+        for rev in ["main~1", "main^", "main^{commit}"] {
+            let err = repo
+                .branch_delete_info(rev)
+                .expect_err("rev-syntax is not a branch name");
+            assert_eq!(err.kind, GitErrorKind::BranchNotFound, "rev: {rev}");
+            assert!(
+                err.message.contains("no longer exists"),
+                "unexpected message: {}",
+                err.message
+            );
+        }
+        // The real branch is still accepted (and fully merged).
+        let info = repo.branch_delete_info("main").expect("real branch");
+        assert!(info.is_merged);
+        assert_eq!(info.unmerged_count, 0);
+    }
+
+    /// An unborn HEAD makes `HEAD..refs/heads/main` fail; the delete dialog
+    /// must still see the branch's real commit count, and a non-forced delete
+    /// must report the same number instead of a misleading zero.
+    #[test]
+    fn orphan_head_counts_unmerged_commits_for_delete() {
+        let tmp = TempRepo::new();
+        tmp.commit("a.txt", "a\n", "base");
+        tmp.commit("b.txt", "b\n", "second");
+        tmp.git(&["checkout", "-q", "--orphan", "wip"]);
+        tmp.git(&["rm", "-q", "-rf", "."]);
+        assert_eq!(tmp.git(&["symbolic-ref", "HEAD"]), "refs/heads/wip");
+        let repo = tmp.repo();
+
+        let info = repo
+            .branch_delete_info("main")
+            .expect("delete info under an unborn HEAD");
+        assert!(!info.is_merged);
+        assert_eq!(info.unmerged_count, 2, "both main commits are unmerged");
+
+        let err = repo
+            .delete_branch("main", false, false)
+            .expect_err("unmerged branch under an orphan HEAD");
+        assert_eq!(err.kind, GitErrorKind::Unmerged);
+        assert!(
+            err.details
+                .as_deref()
+                .is_some_and(|details| details.contains("2")),
+            "delete error must report the real count: {err:?}"
+        );
+        assert!(tmp.has_ref("refs/heads/main"));
     }
 }
