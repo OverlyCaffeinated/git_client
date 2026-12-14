@@ -1,15 +1,20 @@
 //! `git-rpc` — a long-lived stdio bridge over [`git_core`] (GIT-54).
 //!
 //! One newline-delimited JSON request is read per stdin line. Requests are
-//! dispatched onto their own threads so a slow remote operation never blocks a
-//! local one, and responses are serialized under a shared stdout mutex so no
-//! two JSON lines can interleave. The command registry, camelCase parameter
-//! keys, watcher lifecycle and error envelope are the ones documented in
-//! `docs/CONTRACT.md` and implemented by `src-tauri/src/commands.rs`.
+//! dispatched onto a bounded pool of worker threads reading from a shared
+//! channel, so a burst of input cannot spawn unlimited threads or git
+//! subprocesses while a slow remote operation still never blocks a local one.
+//! Responses are serialized under a shared stdout mutex so no two JSON lines
+//! can interleave. The command registry, camelCase parameter keys, watcher
+//! lifecycle and error envelope are the ones documented in `docs/CONTRACT.md`
+//! and implemented by `src-tauri/src/commands.rs`.
 
+use std::any::Any;
 use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
@@ -53,7 +58,7 @@ fn error_response(id: Value, error: GitError) -> Value {
 
 /// Write exactly one complete JSON line. The lock covers the write *and* the
 /// flush, so concurrently finishing requests cannot interleave their bytes.
-fn write_response(stdout: &Arc<Mutex<io::Stdout>>, response: &Value) {
+fn write_response<W: Write>(stdout: &Arc<Mutex<W>>, response: &Value) {
     let line = serde_json::to_string(response).unwrap_or_else(|err| {
         // Our response shapes are always serializable; keep the frame valid
         // even if an unexpected value slips through.
@@ -68,6 +73,112 @@ fn write_response(stdout: &Arc<Mutex<io::Stdout>>, response: &Value) {
     if writeln!(stdout, "{line}").and_then(|_| stdout.flush()).is_err() {
         eprintln!("git-rpc: could not write response (stdout closed?)");
     }
+}
+
+/// A queued request ready for a worker. The `guard` keeps its id reserved from
+/// the moment [`prepare`] accepts the line until the worker has finished with
+/// it, so a duplicate id cannot slip in while the job sits in the queue.
+struct Job {
+    id: Value,
+    method: String,
+    params: serde_json::Map<String, Value>,
+    guard: InFlightGuard,
+}
+
+/// Shared receiver for the bounded worker pool. `mpsc::Receiver` is not
+/// `Clone`, so workers take turns locking it around a blocking `recv`.
+type JobReceiver = Arc<Mutex<mpsc::Receiver<Job>>>;
+
+/// Number of concurrent requests the daemon services at once. Extra requests
+/// queue in the channel instead of spawning more OS threads (and git
+/// subprocesses) without bound.
+const WORKER_COUNT: usize = 4;
+
+/// Pull a human-readable message out of a panic payload.
+fn panic_payload(payload: &dyn Any) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+/// Process one job. `dispatch` runs under `catch_unwind` so a panicking worker
+/// still emits an error response for its id instead of hanging the client
+/// forever. The response is built *before* the in-flight id is released, and
+/// the id is released *before* the response line is written, so a client that
+/// reads the response and immediately reuses the id cannot hit a spurious
+/// duplicate-in-flight error.
+fn handle_job<F, W>(job: Job, dispatch_fn: &F, stdout: &Arc<Mutex<W>>)
+where
+    F: Fn(&str, &serde_json::Map<String, Value>) -> Result<Value> + ?Sized,
+    W: Write,
+{
+    let Job {
+        id,
+        method,
+        params,
+        guard,
+    } = job;
+    let response = match catch_unwind(AssertUnwindSafe(|| dispatch_fn(&method, &params))) {
+        Ok(Ok(result)) => success_response(id, result),
+        Ok(Err(err)) => error_response(id, err),
+        Err(panic) => {
+            let message = panic_payload(panic.as_ref());
+            eprintln!("git-rpc: request {id} panicked: {message}");
+            error_response(
+                id,
+                GitError::new(
+                    GitErrorKind::Other,
+                    format!("Worker panicked while handling request: {message}"),
+                ),
+            )
+        }
+    };
+    // The response is fully built at this point; drop the guard before the
+    // line becomes visible to the client so the id is already reusable.
+    drop(guard);
+    write_response(stdout, &response);
+}
+
+/// Worker loop: drain jobs until the sender is dropped and the channel is
+/// empty, then exit. The receiver lock is held only while waiting for the next
+/// job, so different workers process different requests concurrently.
+fn worker_loop<F, W>(receiver: JobReceiver, stdout: Arc<Mutex<W>>, dispatch_fn: &F)
+where
+    F: Fn(&str, &serde_json::Map<String, Value>) -> Result<Value> + ?Sized,
+    W: Write,
+{
+    while let Ok(job) = {
+        let rx = lock(&receiver);
+        rx.recv()
+    } {
+        handle_job(job, dispatch_fn, &stdout);
+    }
+}
+
+/// Spawn `count` workers sharing one receiver. All workers exit once every
+/// sender is dropped and the queued jobs have been drained.
+fn spawn_workers<F, W>(
+    count: usize,
+    receiver: JobReceiver,
+    stdout: Arc<Mutex<W>>,
+    dispatch_fn: Arc<F>,
+) -> Vec<JoinHandle<()>>
+where
+    F: Fn(&str, &serde_json::Map<String, Value>) -> Result<Value> + Send + Sync + ?Sized + 'static,
+    W: Write + Send + 'static,
+{
+    (0..count)
+        .map(|_| {
+            let receiver = Arc::clone(&receiver);
+            let stdout = Arc::clone(&stdout);
+            let dispatch_fn = Arc::clone(&dispatch_fn);
+            thread::spawn(move || worker_loop(receiver, stdout, dispatch_fn.as_ref()))
+        })
+        .collect()
 }
 
 /// A parsed request: either an immediate protocol error or work for a thread.
@@ -384,12 +495,22 @@ fn main() {
     let stdout = Arc::new(Mutex::new(io::stdout()));
     let in_flight = Arc::new(Mutex::new(HashSet::<String>::new()));
 
+    // A fixed pool reads jobs from one channel. `prepare` (on this thread)
+    // validates requests in stdin order and enqueues dispatch work; workers
+    // pull from the queue in the same FIFO order and write to the shared,
+    // mutex-serialized stdout.
+    let (tx, rx) = mpsc::channel::<Job>();
+    let receiver: JobReceiver = Arc::new(Mutex::new(rx));
+    let dispatch_fn: Arc<
+        dyn Fn(&str, &serde_json::Map<String, Value>) -> Result<Value> + Send + Sync,
+    > = Arc::new({
+        let watchers = Arc::clone(&watchers);
+        move |method, params| dispatch(method, params, &watchers)
+    });
+    let workers = spawn_workers(WORKER_COUNT, receiver, Arc::clone(&stdout), dispatch_fn);
+
     let stdin = io::stdin();
-    let mut workers: Vec<JoinHandle<()>> = Vec::new();
-
     for line in stdin.lock().lines() {
-        workers.retain(|worker| !worker.is_finished());
-
         let line = match line {
             Ok(line) => line,
             Err(err) => {
@@ -409,25 +530,169 @@ fn main() {
                 params,
                 guard,
             } => {
-                let watchers = Arc::clone(&watchers);
-                let stdout = Arc::clone(&stdout);
-                workers.push(thread::spawn(move || {
-                    let _guard = guard;
-                    let response = match dispatch(&method, &params, &watchers) {
-                        Ok(result) => success_response(id, result),
-                        Err(err) => error_response(id, err),
-                    };
-                    write_response(&stdout, &response);
-                }));
+                let job = Job {
+                    id,
+                    method,
+                    params,
+                    guard,
+                };
+                if tx.send(job).is_err() {
+                    eprintln!("git-rpc: worker pool unavailable; dropping request");
+                    break;
+                }
             }
         }
     }
 
-    // EOF: let accepted requests finish so their responses are not lost, then
-    // exit cleanly with status 0.
+    // EOF (or a read error): drop the sender so the channel disconnects. Each
+    // worker drains every queued job before `recv` fails and it exits; join
+    // them all so no accepted request's response is lost.
+    drop(tx);
     for worker in workers {
         if worker.join().is_err() {
-            eprintln!("git-rpc: a worker panicked");
+            eprintln!("git-rpc: a worker panicked outside request handling");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    /// Reserve an id exactly as `prepare` does and wrap it in a guard.
+    fn make_job(id: &str, in_flight: &Arc<Mutex<HashSet<String>>>) -> Job {
+        let key = id.to_string();
+        assert!(
+            lock(in_flight).insert(key.clone()),
+            "test id must not already be in flight"
+        );
+        Job {
+            id: Value::String(id.to_string()),
+            method: "test_method".to_string(),
+            params: serde_json::Map::new(),
+            guard: InFlightGuard {
+                ids: Arc::clone(in_flight),
+                key,
+            },
+        }
+    }
+
+    /// A writer that notices if the id is still reserved when stdout sees the
+    /// response bytes — i.e. whether the guard was dropped too late.
+    struct ReuseCheckingWriter {
+        bytes: Vec<u8>,
+        in_flight: Arc<Mutex<HashSet<String>>>,
+        id: String,
+        flagged_during_write: bool,
+    }
+
+    impl Write for ReuseCheckingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if lock(&self.in_flight).contains(&self.id) {
+                self.flagged_during_write = true;
+            }
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn worker_panic_becomes_error_response_and_releases_id() {
+        let in_flight = Arc::new(Mutex::new(HashSet::new()));
+        let writer = Arc::new(Mutex::new(Vec::new()));
+        let job = make_job("panicking-id", &in_flight);
+
+        let panicking = |_: &str, _: &serde_json::Map<String, Value>| -> Result<Value> {
+            panic!("boom in dispatch")
+        };
+        handle_job(job, &panicking, &writer);
+
+        let output = String::from_utf8(lock(&writer).clone()).expect("utf-8 response");
+        let response: Value = serde_json::from_str(output.trim()).expect("one JSON line");
+        assert_eq!(response["id"], "panicking-id");
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["error"]["kind"], "other");
+        assert!(response["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("boom in dispatch"));
+        assert!(
+            !lock(&in_flight).contains("panicking-id"),
+            "a panicking worker must still release its id"
+        );
+    }
+
+    #[test]
+    fn in_flight_id_is_released_before_the_response_is_written() {
+        let in_flight = Arc::new(Mutex::new(HashSet::new()));
+        let writer = Arc::new(Mutex::new(ReuseCheckingWriter {
+            bytes: Vec::new(),
+            in_flight: Arc::clone(&in_flight),
+            id: "reused-id".to_string(),
+            flagged_during_write: false,
+        }));
+        let job = make_job("reused-id", &in_flight);
+        let ok = |_: &str, _: &serde_json::Map<String, Value>| -> Result<Value> {
+            Ok(Value::String("done".to_string()))
+        };
+        handle_job(job, &ok, &writer);
+
+        assert!(
+            !lock(&writer).flagged_during_write,
+            "the id must be removed from in-flight before stdout sees the response"
+        );
+        assert!(!lock(&in_flight).contains("reused-id"));
+        // The same id can be registered again immediately after the response.
+        let _again = make_job("reused-id", &in_flight);
+    }
+
+    #[test]
+    fn worker_pool_never_exceeds_configured_concurrency() {
+        const WORKERS: usize = 2;
+        const REQUESTS: usize = 12;
+
+        let in_flight = Arc::new(Mutex::new(HashSet::new()));
+        let writer = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = mpsc::channel::<Job>();
+        let receiver: JobReceiver = Arc::new(Mutex::new(rx));
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let dispatch_fn: Arc<
+            dyn Fn(&str, &serde_json::Map<String, Value>) -> Result<Value> + Send + Sync,
+        > = {
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            Arc::new(move |_method, _params| {
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(current, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(2));
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(Value::String("ok".to_string()))
+            })
+        };
+
+        let workers = spawn_workers(WORKERS, receiver, Arc::clone(&writer), dispatch_fn);
+        for index in 0..REQUESTS {
+            let job = make_job(&format!("id-{index}"), &in_flight);
+            tx.send(job).expect("queue job");
+        }
+        drop(tx);
+        for worker in workers {
+            worker.join().expect("worker should not panic");
+        }
+
+        let peak = max_active.load(Ordering::SeqCst);
+        assert!(peak <= WORKERS, "peak concurrency {peak} exceeds {WORKERS}");
+        assert!(peak >= 1, "some work should have overlapped");
+        assert!(lock(&in_flight).is_empty(), "every guard must be released");
+        let output = String::from_utf8(lock(&writer).clone()).expect("utf-8 output");
+        assert_eq!(output.lines().count(), REQUESTS, "no response lost");
     }
 }

@@ -68,14 +68,15 @@ async function main(): Promise<void> {
     const second = host.invoke<string>('head_label', { path: '/repo-b' });
 
     assert.equal(port.listenerCount, 1);
-    assert.equal(api.posted.length, 2);
-    assert.deepEqual(api.posted[0], {
+    assert.equal(api.posted.length, 3);
+    assert.deepEqual(api.posted[0], { type: 'ready' });
+    assert.deepEqual(api.posted[1], {
       type: 'rpc',
       id: 1,
       method: 'get_snapshot',
       params: { path: '/repo-a' },
     });
-    assert.deepEqual(api.posted[1], {
+    assert.deepEqual(api.posted[2], {
       type: 'rpc',
       id: 2,
       method: 'head_label',
@@ -159,12 +160,13 @@ async function main(): Promise<void> {
     });
     const first = host.openDirectoryDialog('Open Git repository');
     const second = host.openDirectoryDialog('Pick another');
-    assert.deepEqual(api.posted[0], {
+    assert.deepEqual(api.posted[0], { type: 'ready' });
+    assert.deepEqual(api.posted[1], {
       type: 'openDirectoryDialog',
       id: 1,
       title: 'Open Git repository',
     });
-    assert.deepEqual(api.posted[1], {
+    assert.deepEqual(api.posted[2], {
       type: 'openDirectoryDialog',
       id: 2,
       title: 'Pick another',
@@ -207,12 +209,42 @@ async function main(): Promise<void> {
       getMessagePort: () => port,
     });
     await host.openFileInEditor?.('/repo', 'src/main.ts', 12);
-    assert.deepEqual(api.posted[0], {
+    assert.deepEqual(api.posted[0], { type: 'ready' });
+    assert.deepEqual(api.posted[1], {
       type: 'openFileInEditor',
       repoPath: '/repo',
       relativePath: 'src/main.ts',
       line: 12,
     });
+  }
+
+  /* 7. Readiness is announced once, as soon as the message listener attaches. */
+  {
+    const port = fakePort();
+    const api = fakeApi();
+    const host = createVsCodeHost({
+      getVsCodeApi: api.acquire,
+      getMessagePort: () => port,
+    });
+
+    // No method call needed: attaching the listener is enough to announce it.
+    assert.equal(port.listenerCount, 1);
+    assert.deepEqual(api.posted, [{ type: 'ready' }]);
+
+    // Later subscriptions and RPCs never repeat the handshake.
+    const unsubscribe = host.subscribeHostEvents(() => {});
+    void host.invoke('head_label', { path: '/repo' });
+    assert.deepEqual(
+      api.posted.filter((message) => message.type === 'ready'),
+      [{ type: 'ready' }],
+    );
+
+    // A folder pushed on the strength of that handshake is not lost.
+    port.emit({ type: 'workspaceFolders', folders: ['/workspace'] });
+    const seen: unknown[] = [];
+    host.subscribeHostEvents((event) => seen.push(event));
+    assert.deepEqual(seen, [{ type: 'workspaceFolders', folders: ['/workspace'] }]);
+    unsubscribe();
   }
 
   console.log('host-vscode bridge tests passed');
