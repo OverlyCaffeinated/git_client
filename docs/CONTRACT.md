@@ -93,9 +93,11 @@ impl GitRepo {
     pub fn worktree_status(&self) -> Result<WorkingTreeStatus>;
 }
 ```
-Parse `git status --porcelain=v1 -z --untracked-files=all`. Map XY codes into
-`staged`, `unstaged`, `untracked`. Renames carry `old_path`. Set
+Parse `git status --porcelain=v1 -z --untracked-files=normal`. Map XY codes
+into `staged`, `unstaged`, `untracked`. A wholly untracked directory arrives as
+a single `dir/` entry (no recursive walk). Renames carry `old_path`. Set
 `has_conflicts` when any code contains `U`/`AA`/`DD`. Stable sort by path.
+`get_status(path)` exposes this parser as a standalone command.
 
 ### `staging.rs` — GIT-21 (owner: Worker B)
 ```rust
@@ -110,7 +112,10 @@ impl GitRepo {
 ```
 Use `git add -- <paths>`, `git restore --staged -- <paths>`, `git add -A`,
 `git restore --staged .`, `git diff --cached` / `git diff`. For untracked file
-previews, show a synthetic "Untracked file — content preview" hunk from disk.
+previews, show a synthetic "Untracked file — content preview" hunk from disk;
+a collapsed `dir/` entry gets a notice instead (never `fs::File::open` on a
+directory). `stage_files` uses `--literal-pathspecs add --` so `dir/` stages
+the whole directory.
 
 ### `commit.rs` — GIT-22 (owner: Worker B)
 ```rust
@@ -163,10 +168,15 @@ impl RepoWatcher {
 
 ## Tauri command layer (`src-tauri/src/commands.rs`, owner: Me)
 
-Commands mirror the methods above and always return a fresh `RepoSnapshot`
-where useful:
+Commands mirror the methods above and return a fresh `RepoSnapshot` where
+useful. As of GIT-63 `RepoSnapshot.status` is `WorkingTreeStatus | null`: the UI
+asks for `includeStatus: false` on open/refresh and fills it in through the
+standalone `get_status(path)` command after paint. `get_status` returns
+`WorkingTreeStatus`; staging commands return only `WorkingTreeStatus`;
+history/ref/sync mutations return `void` and the UI performs a single scoped
+`get_snapshot` refresh afterwards:
 `open_repository(path, opts?)`, `validate_path(path)`,
-`get_snapshot(path, opts?)`, `get_history_page(path, opts)`,
+`get_snapshot(path, opts?)`, `get_status(path)`, `get_history_page(path, opts)`,
 `get_commit_detail(path, hash)`, `get_branch_delete_info(path, name)`,
 `get_commit_diff(path, hash)`, `get_working_diff(path, staged)`,
 `checkout_branch(path, name)`, `create_branch(path, opts)`,
@@ -188,7 +198,7 @@ interface HistoryOptions {
   anchorHash?: string | null; // pin the tip for drift-free 'currentBranch' paging
 }
 interface SnapshotOptions extends HistoryOptions {
-  includeStatus?: boolean | null; // default true; reserved for callers that only need refs
+  includeStatus?: boolean | null; // default true; UI passes false, then calls getStatus
 }
 interface HistoryPage {
   commits: CommitSummary[];
@@ -302,7 +312,8 @@ async fn push_remote(path: String, state: State<_, WatcherState>) -> Result<Repo
 
 Each uses `blocking_with_clean`: the network I/O runs on the blocking pool and
 `WatcherState` is refreshed so the next external-change poll is not confused by
-our own sync. Each returns a fresh `RepoSnapshot`.
+our own sync. Each returns `void`; the UI then issues one scoped snapshot
+refresh (GIT-63).
 
 ### Frontend (`ui/src/api.ts`)
 
@@ -325,7 +336,7 @@ pushRemote(path: string): Promise<RepoSnapshot>   // invoke('push_remote', { pat
 - **`git-core`** is UI- and host-agnostic. It owns `GitRepo`, every view model,
   `GitError`, and — since GIT-53 — the shared watcher lifecycle
   (`git_core::WatcherState`, re-exported from `git-core/src/lib.rs`).
-- **Desktop host:** `src-tauri` registers the 21 commands below with Tauri and
+- **Desktop host:** `src-tauri` registers the 22 commands below with Tauri and
   manages one `git_core::WatcherState` via `State`. The UI calls them through
   `@tauri-apps/api/core`'s `invoke`.
 - **VS Code host (planned):** a long-lived `git-rpc` process speaks the
@@ -404,30 +415,31 @@ spec: no `jsonrpc` version field, no `error.code`/`error.message` object, no
 notifications, and no batch requests. See `docs/adr/0002-dual-host-vscode.md`
 for the decision and rationale.
 
-### Command registry (all 21, names and params from `ui/src/api.ts`)
+### Command registry (all 22, names and params from `ui/src/api.ts`)
 
 | `method` | JS export (`ui/src/api.ts`) | `params` keys (camelCase) | `result` |
 | --- | --- | --- | --- |
 | `open_repository` | `openRepository` | `path`, `opts` (optional) | `RepoSnapshot` |
 | `validate_path` | `validatePath` | `path` | `RepoValidation` |
 | `get_snapshot` | `getSnapshot` | `path`, `opts` (optional) | `RepoSnapshot` |
+| `get_status` | `getStatus` | `path` | `WorkingTreeStatus` |
 | `check_external_changes` | `checkExternalChanges` | `path` | `boolean` |
 | `get_commit_diff` | `getCommitDiff` | `path`, `hash` | `FileDiff[]` |
 | `get_working_diff` | `getWorkingDiff` | `path`, `staged` | `FileDiff[]` |
 | `get_history_page` | `getHistoryPage` | `path`, `opts` | `HistoryPage` |
 | `get_commit_detail` | `getCommitDetail` | `path`, `hash` | `CommitSummary \| null` |
 | `get_branch_delete_info` | `getBranchDeleteInfo` | `path`, `name` | `BranchDeleteInfo` |
-| `checkout_branch` | `checkoutBranch` | `path`, `name` | `RepoSnapshot` |
-| `create_branch` | `createBranch` | `path`, `opts` | `RepoSnapshot` |
-| `delete_branch` | `deleteBranch` | `path`, `name`, `force`, `deleteRemote` | `RepoSnapshot` |
-| `fetch_remote` | `fetchRemote` | `path` | `RepoSnapshot` |
-| `pull_remote` | `pullRemote` | `path` | `RepoSnapshot` |
-| `push_remote` | `pushRemote` | `path` | `RepoSnapshot` |
-| `stage_files` | `stageFiles` | `path`, `paths` | `RepoSnapshot` |
-| `unstage_files` | `unstageFiles` | `path`, `paths` | `RepoSnapshot` |
-| `stage_all` | `stageAll` | `path` | `RepoSnapshot` |
-| `unstage_all` | `unstageAll` | `path` | `RepoSnapshot` |
-| `commit` | `commitChanges` | `path`, `opts` | `RepoSnapshot` |
+| `checkout_branch` | `checkoutBranch` | `path`, `name` | `void` |
+| `create_branch` | `createBranch` | `path`, `opts` | `void` |
+| `delete_branch` | `deleteBranch` | `path`, `name`, `force`, `deleteRemote` | `void` |
+| `fetch_remote` | `fetchRemote` | `path` | `void` |
+| `pull_remote` | `pullRemote` | `path` | `void` |
+| `push_remote` | `pushRemote` | `path` | `void` |
+| `stage_files` | `stageFiles` | `path`, `paths` | `WorkingTreeStatus` |
+| `unstage_files` | `unstageFiles` | `path`, `paths` | `WorkingTreeStatus` |
+| `stage_all` | `stageAll` | `path` | `WorkingTreeStatus` |
+| `unstage_all` | `unstageAll` | `path` | `WorkingTreeStatus` |
+| `commit` | `commitChanges` | `path`, `opts` | `void` |
 | `head_label` | `headLabel` | `path` | `string` |
 
 Note the one intentional name mismatch: the Rust command and wire method are

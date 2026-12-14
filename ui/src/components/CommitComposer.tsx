@@ -11,6 +11,8 @@ export interface CommitComposerProps {
   identityOk?: boolean;
   /** Merge conflicts must be resolved before committing. */
   hasConflicts?: boolean;
+  /** Working-tree status is still loading: block commit and explain why. */
+  statusLoading?: boolean;
   /**
    * In-flight commit state, owned by the parent so it stays accurate across
    * tab remounts. Single source of truth for the submitting UI.
@@ -130,6 +132,7 @@ export function CommitComposer({
   stagedCount,
   identityOk = true,
   hasConflicts = false,
+  statusLoading = false,
   submitting = false,
   onCommit,
 }: CommitComposerProps) {
@@ -145,9 +148,11 @@ export function CommitComposer({
     stagedCount > 0 &&
     identityOk &&
     !hasConflicts &&
+    !statusLoading &&
     !submitting;
 
   const guidance: string[] = [];
+  if (statusLoading) guidance.push('Loading working-tree status…');
   if (hasConflicts) guidance.push('Resolve all merge conflicts before committing.');
   if (submitting) guidance.push('A commit is already in progress. Please wait.');
   if (!identityOk) guidance.push('Configure git user.name and user.email to enable committing.');
@@ -204,7 +209,7 @@ export function CommitComposer({
           value={summary}
           placeholder="Short description of the change"
           maxLength={200}
-          disabled={submitting}
+          disabled={submitting || statusLoading}
           onChange={(event) => setSummary(event.target.value)}
           aria-required="true"
         />
@@ -226,7 +231,7 @@ export function CommitComposer({
           style={styles.textarea}
           value={description}
           placeholder="Add more detail about this change…"
-          disabled={submitting}
+          disabled={submitting || statusLoading}
           onChange={(event) => setDescription(event.target.value)}
         />
       </div>

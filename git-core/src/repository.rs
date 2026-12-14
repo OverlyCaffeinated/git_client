@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{GitError, GitErrorKind, Result};
 use crate::history::filter_decorations;
-use crate::model::{HeadInfo, RepoSnapshot, RepoValidation, SnapshotOptions, WorkingTreeStatus};
+use crate::model::{HeadInfo, RepoSnapshot, RepoValidation, SnapshotOptions};
 use crate::util::{is_git_repo, repo_root, run_git_checked, run_git_text, short_hash};
 use crate::GitRepo;
 
@@ -146,10 +146,12 @@ impl GitRepo {
         }
         let decorations = filter_decorations(refs.decorations, &loaded);
 
+        // Skipping the scan leaves `status` null on the wire. The UI paints the
+        // timeline first and then fills this in via the `get_status` command.
         let status = if opts.include_status() {
-            self.worktree_status()?
+            Some(self.worktree_status()?)
         } else {
-            WorkingTreeStatus::default()
+            None
         };
         let (ahead, behind) = if head.unborn || head.detached {
             (0, 0)
@@ -355,6 +357,10 @@ mod tests {
         assert_eq!(full.history_limit, HistoryOptions::DEFAULT_LIMIT);
         assert!(!full.has_more_commits);
         assert_eq!(full.history_anchor.as_deref(), Some(second.as_str()));
+        assert!(
+            full.status.is_some(),
+            "the default snapshot still includes working-tree status"
+        );
 
         let paged = t
             .repo
@@ -370,8 +376,10 @@ mod tests {
         assert_eq!(paged.history_limit, 1);
         assert_eq!(paged.history_scope, HistoryScope::CurrentBranch);
         assert_eq!(paged.history_anchor.as_deref(), Some(second.as_str()));
-        assert!(paged.status.staged.is_empty());
-        assert!(paged.status.untracked.is_empty());
+        assert!(
+            paged.status.is_none(),
+            "include_status=false must skip the working-tree scan entirely"
+        );
         assert!(
             !paged.decorations.contains_key(&first),
             "decorations for unloaded commits must be filtered out"

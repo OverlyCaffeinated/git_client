@@ -75,6 +75,7 @@ pub fn run() {
             commands::open_repository,
             commands::validate_path,
             commands::get_snapshot,
+            commands::get_status,
             commands::get_history_page,
             commands::get_commit_detail,
             commands::get_branch_delete_info,

@@ -266,7 +266,8 @@ fn staging_and_commit_round_trip_through_the_commands() {
         "stage_files",
         json!({ "path": path, "paths": ["staged.txt"] }),
     ));
-    let staged = result["status"]["staged"].as_array().expect("staged array");
+    // Staging commands return only WorkingTreeStatus — no full snapshot.
+    let staged = result["staged"].as_array().expect("staged array");
     assert_eq!(staged.len(), 1);
     assert_eq!(staged[0]["path"], "staged.txt");
 
@@ -274,15 +275,13 @@ fn staging_and_commit_round_trip_through_the_commands() {
         "unstage_files",
         json!({ "path": path, "paths": ["staged.txt"] }),
     ));
-    assert_eq!(result["status"]["staged"].as_array().map(Vec::len), Some(0));
-    assert_eq!(
-        result["status"]["untracked"].as_array().map(Vec::len),
-        Some(1)
-    );
+    assert_eq!(result["staged"].as_array().map(Vec::len), Some(0));
+    assert_eq!(result["untracked"].as_array().map(Vec::len), Some(1));
 
     let result = assert_ok(&client.send("stage_all", json!({ "path": path })));
-    assert_eq!(result["status"]["staged"].as_array().map(Vec::len), Some(1));
+    assert_eq!(result["staged"].as_array().map(Vec::len), Some(1));
 
+    // History/ref mutations return void; the UI does one scoped refresh.
     let result = assert_ok(&client.send(
         "commit",
         json!({
@@ -290,9 +289,14 @@ fn staging_and_commit_round_trip_through_the_commands() {
             "opts": { "summary": "Add staged file", "description": "with a body" }
         }),
     ));
+    assert_eq!(result, Value::Null);
+    let result = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
     assert_eq!(result["commits"].as_array().map(Vec::len), Some(1));
     assert_eq!(result["commits"][0]["subject"], "Add staged file");
-    assert_eq!(result["status"]["staged"].as_array().map(Vec::len), Some(0));
+    assert_eq!(
+        result["status"]["staged"].as_array().map(Vec::len),
+        Some(0)
+    );
 
     let result = assert_ok(&client.send("head_label", json!({ "path": path })));
     assert_eq!(result, "main");
@@ -472,10 +476,15 @@ fn history_page_scopes_and_paginates_over_stdio() {
     assert_eq!(snapshot["hasMoreCommits"], true);
     assert_eq!(snapshot["historyAnchor"], third);
     assert_eq!(snapshot["commits"].as_array().map(Vec::len), Some(2));
-    assert_eq!(
-        snapshot["status"]["untracked"].as_array().map(Vec::len),
-        Some(0)
+    assert!(
+        snapshot["status"].is_null(),
+        "includeStatus=false must leave status null for the async get_status call"
     );
+
+    // The standalone command fills in exactly the same status shape.
+    let status = assert_ok(&client.send("get_status", json!({ "path": path })));
+    assert_eq!(status["staged"].as_array().map(Vec::len), Some(0));
+    assert_eq!(status["untracked"].as_array().map(Vec::len), Some(0));
     assert!(
         snapshot["decorations"].get(&first).is_none(),
         "unloaded tag must not be serialized in the snapshot"

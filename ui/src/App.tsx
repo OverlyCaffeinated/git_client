@@ -9,7 +9,14 @@ import {
 import * as api from './api';
 import { host } from './host';
 import { useApp } from './store';
-import type { FileDiff, GraphConnection, GraphLayout, GraphRow, RepoSnapshot } from './types';
+import type {
+  FileDiff,
+  GraphConnection,
+  GraphLayout,
+  GraphRow,
+  RepoSnapshot,
+  WorkingTreeStatus,
+} from './types';
 
 import { TopBar, type SyncOperation } from './components/TopBar';
 import { Sidebar } from './components/Sidebar';
@@ -53,6 +60,33 @@ function errorMessage(error: unknown): string {
 
 function errorDetails(error: unknown): string | undefined {
   return errorText(asError(error).details);
+}
+
+/** Staging commands return only WorkingTreeStatus (GIT-63). */
+function isWorkingTreeStatus(value: unknown): value is WorkingTreeStatus {
+  if (!value || typeof value !== 'object') return false;
+  const status = value as Partial<WorkingTreeStatus>;
+  return (
+    Array.isArray(status.staged) &&
+    Array.isArray(status.unstaged) &&
+    Array.isArray(status.untracked)
+  );
+}
+
+/** A command may return a bare RepoSnapshot or an OperationResult wrapper. */
+function snapshotFrom(value: unknown): RepoSnapshot | null {
+  if (!value || typeof value !== 'object') return null;
+  const wrapper = value as { snapshot?: unknown };
+  if (
+    wrapper.snapshot &&
+    typeof wrapper.snapshot === 'object' &&
+    'commits' in wrapper.snapshot &&
+    'head' in wrapper.snapshot
+  ) {
+    return wrapper.snapshot as RepoSnapshot;
+  }
+  if ('commits' in value && 'head' in value) return value as RepoSnapshot;
+  return null;
 }
 
 /* ---------- Branch dialogs (GIT-37) ---------- */
@@ -218,6 +252,9 @@ export default function App() {
     loadMore,
     refresh,
     refreshTab,
+    applyStatus,
+    applySnapshot,
+    ensureStatus,
     openRepo,
     newTab,
     closeTab,
@@ -295,27 +332,28 @@ export default function App() {
   );
 
   const layout = useMemo(() => computeGraphLayout(snapshot), [snapshot]);
-  const stagedCount = snapshot?.status.staged.length ?? 0;
-  const hasConflicts = snapshot?.status.hasConflicts ?? false;
+  const status = snapshot?.status ?? null;
+  const stagedCount = status?.staged.length ?? 0;
+  const hasConflicts = status?.hasConflicts ?? false;
+  const statusLoading = !!snapshot && status === null;
   const stagedSignature =
-    snapshot?.status.staged.map((file) => `${file.path}:${file.status}`).join('\u0000') ?? '';
+    status?.staged.map((file) => `${file.path}:${file.status}`).join('\u0000') ?? '';
 
   // A selection only makes sense while its file is still in the section it was
   // picked from. Deriving this instead of trusting the raw state keeps the diff
   // side and scope correct even on the render where a refresh moves the file
   // between the staged and unstaged sections.
   const effectiveSelection = useMemo(() => {
-    if (!selectedWorkingFile || !snapshot) return null;
+    if (!selectedWorkingFile || !status) return null;
     const section = selectedWorkingFile.staged
-      ? snapshot.status.staged
-      : [...snapshot.status.unstaged, ...snapshot.status.untracked];
+      ? status.staged
+      : [...status.unstaged, ...status.untracked];
     return section.some((file) => file.path === selectedWorkingFile.path)
       ? selectedWorkingFile
       : null;
-  }, [selectedWorkingFile, snapshot]);
+  }, [selectedWorkingFile, status]);
 
-  const workingStaged =
-    effectiveSelection?.staged ?? (snapshot ? snapshot.status.staged.length > 0 : true);
+  const workingStaged = effectiveSelection?.staged ?? (status ? status.staged.length > 0 : true);
   const visibleWorkingDiff = useMemo(
     () =>
       showAllWorkingFiles || !effectiveSelection
@@ -441,8 +479,20 @@ export default function App() {
       const originTabId = activeTabId;
       const originPath = repoPath;
       try {
-        await action(originPath);
-        await refreshTab(originTabId);
+        const result = await action(originPath);
+        if (isWorkingTreeStatus(result)) {
+          // Staging touched only the index: merge status, keep the snapshot.
+          applyStatus(originTabId, result);
+        } else {
+          const snap = snapshotFrom(result);
+          if (snap) {
+            // One snapshot was computed by the backend — use it directly.
+            applySnapshot(originTabId, snap);
+          } else {
+            // Void / OperationResult: exactly one scoped refresh, never two.
+            await refreshTab(originTabId);
+          }
+        }
         if (success) pushToast('success', success);
         return true;
       } catch (error) {
@@ -450,7 +500,7 @@ export default function App() {
         return false;
       }
     },
-    [repoPath, activeTabId, refreshTab, pushToast],
+    [repoPath, activeTabId, applyStatus, applySnapshot, refreshTab, pushToast],
   );
 
   const handleRefresh = useCallback(() => {
@@ -553,8 +603,10 @@ export default function App() {
       syncInFlight.current[originTabId] = true;
       setSyncingTabs((prev) => ({ ...prev, [originTabId]: operation }));
       try {
-        await call(originPath);
-        await refreshTab(originTabId);
+        const result = await call(originPath);
+        const snap = snapshotFrom(result);
+        if (snap) applySnapshot(originTabId, snap);
+        else await refreshTab(originTabId); // one scoped refresh only
         pushToast('success', success);
       } catch (error) {
         pushToast('error', errorMessage(error), errorDetails(error));
@@ -563,7 +615,7 @@ export default function App() {
         setSyncingTabs((prev) => ({ ...prev, [originTabId]: null }));
       }
     },
-    [activeTabId, repoPath, refreshTab, pushToast],
+    [activeTabId, repoPath, applySnapshot, refreshTab, pushToast],
   );
 
   const handleFetch = useCallback(() => {
@@ -750,7 +802,9 @@ export default function App() {
   const handleCommitShortcut = useCallback(() => {
     setRightTab('changes');
     setFocusCommitSummary(true);
-  }, []);
+    // Reveal status if it is still pending, without blocking the focus jump.
+    ensureStatus();
+  }, [ensureStatus]);
 
   useEffect(() => {
     if (!focusCommitSummary || rightTab !== 'changes') return;
@@ -939,6 +993,7 @@ export default function App() {
                     key={activeTabId}
                     stagedCount={stagedCount}
                     hasConflicts={hasConflicts}
+                    statusLoading={statusLoading}
                     submitting={committing}
                     onCommit={handleCommit}
                   />

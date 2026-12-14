@@ -248,7 +248,9 @@ pub struct RepoSnapshot {
     pub branches: Vec<BranchInfo>,
     pub remote_branches: Vec<RemoteBranchInfo>,
     pub tags: Vec<TagInfo>,
-    pub status: WorkingTreeStatus,
+    /// `None` when the snapshot skipped the working-tree scan (`includeStatus:
+    /// false`); the UI then loads it asynchronously via `get_status`.
+    pub status: Option<WorkingTreeStatus>,
     pub ahead: usize,
     pub behind: usize,
     /// True when more commits exist beyond the loaded history window.

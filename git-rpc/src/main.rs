@@ -389,6 +389,10 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             })?;
             to_value(snapshot)
         }
+        "get_status" => {
+            let path = param_string(params, "path")?;
+            to_value(GitRepo::open(&path)?.get_status()?)
+        }
         "validate_path" => {
             let path = param_string(params, "path")?;
             to_value(GitRepo::validate(&path))
@@ -428,41 +432,39 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
         "checkout_branch" => {
             let path = param_string(params, "path")?;
             let name = param_string(params, "name")?;
-            let snapshot = blocking_with_clean(watchers, || {
+            blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
                 repo.checkout_branch(&name)?;
-                let snapshot = repo.snapshot()?;
-                Ok((repo.root().to_path_buf(), snapshot))
+                Ok((repo.root().to_path_buf(), ()))
             })?;
-            to_value(snapshot)
+            // One scoped refresh happens in the UI after this succeeds.
+            to_value(())
         }
         "create_branch" => {
             let path = param_string(params, "path")?;
             let opts = param_value::<BranchOptions>(params, "opts")?;
-            let snapshot = blocking_with_clean(watchers, || {
+            blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
                 repo.create_branch(&opts)?;
-                let snapshot = repo.snapshot()?;
-                Ok((repo.root().to_path_buf(), snapshot))
+                Ok((repo.root().to_path_buf(), ()))
             })?;
-            to_value(snapshot)
+            to_value(())
         }
         "delete_branch" => {
             let path = param_string(params, "path")?;
             let name = param_string(params, "name")?;
             let force = param_bool(params, "force")?;
             let delete_remote = param_bool(params, "deleteRemote")?;
-            let snapshot = blocking_with_clean(watchers, || {
+            blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
                 repo.delete_branch(&name, force, delete_remote)?;
-                let snapshot = repo.snapshot()?;
-                Ok((repo.root().to_path_buf(), snapshot))
+                Ok((repo.root().to_path_buf(), ()))
             })?;
-            to_value(snapshot)
+            to_value(())
         }
         "fetch_remote" | "pull_remote" | "push_remote" => {
             let path = param_string(params, "path")?;
-            let snapshot = blocking_with_clean(watchers, || {
+            blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
                 match method {
                     "fetch_remote" => repo.fetch()?,
@@ -470,52 +472,52 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
                     "push_remote" => repo.push()?,
                     _ => unreachable!("matched by the outer arm"),
                 }
-                let snapshot = repo.snapshot()?;
-                Ok((repo.root().to_path_buf(), snapshot))
+                Ok((repo.root().to_path_buf(), ()))
             })?;
-            to_value(snapshot)
+            to_value(())
         }
+        // Staging changes only the index: return the new status, not a full
+        // snapshot, so no commit history or ref list is re-walked.
         "stage_files" | "unstage_files" => {
             let path = param_string(params, "path")?;
             let paths = param_strings(params, "paths")?;
             let staging = method == "stage_files";
-            let snapshot = blocking_with_clean(watchers, || {
+            let status = blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
                 if staging {
                     repo.stage_files(&paths)?;
                 } else {
                     repo.unstage_files(&paths)?;
                 }
-                let snapshot = repo.snapshot()?;
-                Ok((repo.root().to_path_buf(), snapshot))
+                let status = repo.get_status()?;
+                Ok((repo.root().to_path_buf(), status))
             })?;
-            to_value(snapshot)
+            to_value(status)
         }
         "stage_all" | "unstage_all" => {
             let path = param_string(params, "path")?;
             let staging = method == "stage_all";
-            let snapshot = blocking_with_clean(watchers, || {
+            let status = blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
                 if staging {
                     repo.stage_all()?;
                 } else {
                     repo.unstage_all()?;
                 }
-                let snapshot = repo.snapshot()?;
-                Ok((repo.root().to_path_buf(), snapshot))
+                let status = repo.get_status()?;
+                Ok((repo.root().to_path_buf(), status))
             })?;
-            to_value(snapshot)
+            to_value(status)
         }
         "commit" => {
             let path = param_string(params, "path")?;
             let opts = param_value::<CommitOptions>(params, "opts")?;
-            let snapshot = blocking_with_clean(watchers, || {
+            blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
                 repo.commit(&opts)?;
-                let snapshot = repo.snapshot()?;
-                Ok((repo.root().to_path_buf(), snapshot))
+                Ok((repo.root().to_path_buf(), ()))
             })?;
-            to_value(snapshot)
+            to_value(())
         }
         "head_label" => {
             let path = param_string(params, "path")?;

@@ -10,7 +10,13 @@ import {
 } from 'react';
 import * as api from './api';
 import { host } from './host';
-import type { Decoration, HistoryScope, RepoSnapshot, Toast } from './types';
+import type {
+  Decoration,
+  HistoryScope,
+  RepoSnapshot,
+  Toast,
+  WorkingTreeStatus,
+} from './types';
 
 export type { Toast } from './types';
 
@@ -59,6 +65,12 @@ export interface AppState {
   refresh(): Promise<void>;
   /** Refresh a specific tab — mutations must reload the tab they started in. */
   refreshTab(id: string): Promise<void>;
+  /** Merge a status-only result from a staging mutation (no history re-walk). */
+  applyStatus(id: string, status: WorkingTreeStatus): void;
+  /** Apply the one snapshot a mutation / refresh returned, as-is. */
+  applySnapshot(id: string, snapshot: RepoSnapshot): void;
+  /** Load a tab's status on demand (opening Changes / Mod+Enter). */
+  ensureStatus(id?: string): void;
   /** Switch history scope for the active tab and reload page 1. */
   setHistoryScope(scope: HistoryScope): Promise<void>;
   /** Append the next history page to a tab's loaded window. */
@@ -203,6 +215,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const inFlightRef = useRef<Record<string, number>>({});
   const pollInFlightRef = useRef<Record<string, boolean>>({});
   const loadMoreRequestRef = useRef<Record<string, number>>({});
+  // Working-tree status is fetched separately from the snapshot. Each tab keeps
+  // its own request generation / in-flight marker so a slow status response
+  // from a previous repository never lands on a newer snapshot.
+  const statusRequestRef = useRef<Record<string, number>>({});
+  const statusInFlightRef = useRef<Record<string, boolean>>({});
 
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0];
 
@@ -238,6 +255,55 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setToasts((prev) => [...prev, toastFromError(error)].slice(-8));
   }, []);
 
+  /** Invalidate any status fetch still tied to the previous snapshot. */
+  const invalidateStatus = useCallback((id: string) => {
+    statusRequestRef.current[id] = (statusRequestRef.current[id] ?? 0) + 1;
+    statusInFlightRef.current[id] = false;
+  }, []);
+
+  /** Fetch working-tree status off the paint path and merge into one tab. */
+  const loadStatus = useCallback(
+    async (id: string, path: string) => {
+      if (statusInFlightRef.current[id]) return;
+      const requestId = (statusRequestRef.current[id] ?? 0) + 1;
+      statusRequestRef.current[id] = requestId;
+      statusInFlightRef.current[id] = true;
+      try {
+        const status = await api.getStatus(path);
+        if (requestId !== statusRequestRef.current[id] || !tabExists(id)) return;
+        commitTabs(
+          tabsRef.current.map((tab) =>
+            tab.id === id && tab.snapshot
+              ? { ...tab, snapshot: { ...tab.snapshot, status } }
+              : tab,
+          ),
+        );
+      } catch (error) {
+        if (requestId !== statusRequestRef.current[id]) return;
+        reportError(error);
+      } finally {
+        // A superseded request must not clear the in-flight flag of the newer
+        // one that replaced it.
+        if (requestId === statusRequestRef.current[id]) {
+          if (tabExists(id)) statusInFlightRef.current[id] = false;
+          else delete statusInFlightRef.current[id];
+        }
+      }
+    },
+    [commitTabs, reportError, tabExists],
+  );
+
+  /** Called when the Changes tab opens or Mod+Enter is pressed. */
+  const ensureStatus = useCallback(
+    (id?: string) => {
+      const tabId = id ?? activeTabIdRef.current;
+      const tab = tabsRef.current.find((item) => item.id === tabId);
+      if (!tab?.repoPath || !tab.snapshot || tab.snapshot.status) return;
+      void loadStatus(tabId, tab.repoPath);
+    },
+    [loadStatus],
+  );
+
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((toast) => toast.id !== id));
   }, []);
@@ -248,8 +314,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const setDetailTab = useCallback(
-    (tab: DetailTab) => updateTab(activeTabIdRef.current, { detailTab: tab }),
-    [updateTab],
+    (tab: DetailTab) => {
+      updateTab(activeTabIdRef.current, { detailTab: tab });
+      // Opening Changes (or pressing Mod+Enter) asks for status if it is still
+      // pending, without blocking the render of the tab itself.
+      if (tab === 'changes') ensureStatus();
+    },
+    [ensureStatus, updateTab],
   );
 
   /** Refresh one tab by id. Used by the active tab and the background poll. */
@@ -261,9 +332,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     ) => {
       const requestId = (requestIdRef.current[tabId] ?? 0) + 1;
       requestIdRef.current[tabId] = requestId;
-      // A refresh/reopen replaces the window, so any page append already in
-      // flight must be discarded instead of landing on the new snapshot.
+      // A refresh/reopen replaces the window, so any page append or status
+      // fetch already in flight must be discarded instead of landing later.
       loadMoreRequestRef.current[tabId] = (loadMoreRequestRef.current[tabId] ?? 0) + 1;
+      invalidateStatus(tabId);
       beginRequest(tabId);
       try {
         const tab = tabsRef.current.find((item) => item.id === tabId);
@@ -281,18 +353,27 @@ export function AppProvider({ children }: { children: ReactNode }) {
           scope: overrides?.scope ?? tab?.historyScope ?? 'currentBranch',
           limit,
           anchorHash: overrides?.anchorHash ?? null,
+          // The working-tree scan is moved off the snapshot's critical path.
+          includeStatus: false,
         });
         if (requestId !== requestIdRef.current[tabId] || !tabExists(tabId)) return;
-        updateTab(tabId, {
-          snapshot: snap,
-          repoPath: snap.path || path,
-          selectedHash: defaultHash(
-            snap,
-            tabsRef.current.find((item) => item.id === tabId)?.selectedHash ?? null,
+        const current = tabsRef.current.find((item) => item.id === tabId);
+        if (!current) return;
+        commitTabs(
+          tabsRef.current.map((item) =>
+            item.id === tabId
+              ? {
+                  ...item,
+                  snapshot: snap,
+                  repoPath: snap.path || path,
+                  selectedHash: defaultHash(snap, current.selectedHash),
+                  ...paginationFromSnapshot(snap),
+                  loadingMore: false,
+                }
+              : item,
           ),
-          ...paginationFromSnapshot(snap),
-          loadingMore: false,
-        });
+        );
+        if (snap.status == null) void loadStatus(tabId, snap.path || path);
       } catch (error) {
         if (requestId !== requestIdRef.current[tabId]) return;
         reportError(error);
@@ -302,7 +383,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (tabExists(tabId)) endRequest(tabId);
       }
     },
-    [beginRequest, endRequest, reportError, tabExists, updateTab],
+    [beginRequest, commitTabs, endRequest, invalidateStatus, loadStatus, reportError, tabExists],
   );
 
   /** Switch the active tab between HEAD-only and all-refs history (GIT-62). */
@@ -398,6 +479,48 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [load],
   );
 
+  /** Apply a mutation's single returned snapshot without a second refresh. */
+  const applySnapshot = useCallback(
+    (id: string, snapshot: RepoSnapshot) => {
+      const current = tabsRef.current.find((item) => item.id === id);
+      if (!current) return;
+      invalidateStatus(id);
+      commitTabs(
+        tabsRef.current.map((item) =>
+          item.id === id
+            ? {
+                ...item,
+                snapshot,
+                repoPath: snapshot.path || current.repoPath,
+                selectedHash: defaultHash(snapshot, current.selectedHash),
+                ...paginationFromSnapshot(snapshot),
+                loadingMore: false,
+              }
+            : item,
+        ),
+      );
+      if (snapshot.status == null) {
+        void loadStatus(id, snapshot.path || current.repoPath || '');
+      }
+    },
+    [commitTabs, invalidateStatus, loadStatus],
+  );
+
+  /** Staging only changes the index: merge status, leave history/refs intact. */
+  const applyStatus = useCallback(
+    (id: string, status: WorkingTreeStatus) => {
+      if (!tabExists(id)) return;
+      commitTabs(
+        tabsRef.current.map((item) =>
+          item.id === id && item.snapshot
+            ? { ...item, snapshot: { ...item.snapshot, status } }
+            : item,
+        ),
+      );
+    },
+    [commitTabs, tabExists],
+  );
+
   const selectTab = useCallback(
     (id: string) => {
       if (id === activeTabIdRef.current || !tabExists(id)) return;
@@ -419,6 +542,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       delete inFlightRef.current[id];
       delete pollInFlightRef.current[id];
       delete loadMoreRequestRef.current[id];
+      delete statusRequestRef.current[id];
+      delete statusInFlightRef.current[id];
 
       if (current.length === 1) {
         const fresh = makeTab();
@@ -457,9 +582,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const requestId = (requestIdRef.current[tabId] ?? 0) + 1;
       requestIdRef.current[tabId] = requestId;
       loadMoreRequestRef.current[tabId] = (loadMoreRequestRef.current[tabId] ?? 0) + 1;
+      invalidateStatus(tabId);
       beginRequest(tabId);
       try {
-        const result = await api.openRepository(target);
+        const result = await api.openRepository(target, { includeStatus: false });
         if (requestId !== requestIdRef.current[tabId] || !tabExists(tabId)) return;
         const snap = snapshotFrom(result);
         // Compare only AFTER the backend resolves the canonical root: a
@@ -478,14 +604,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
           return;
         }
         if (snap) {
-          updateTab(tabId, {
-            snapshot: snap,
-            repoPath: canonical,
-            selectedHash: defaultHash(snap, null),
-            detailTab: 'inspector',
-            ...paginationFromSnapshot(snap),
-            loadingMore: false,
-          });
+          commitTabs(
+            tabsRef.current.map((item) =>
+              item.id === tabId
+                ? {
+                    ...item,
+                    snapshot: snap,
+                    repoPath: canonical,
+                    selectedHash: defaultHash(snap, null),
+                    detailTab: 'inspector' as DetailTab,
+                    ...paginationFromSnapshot(snap),
+                    loadingMore: false,
+                  }
+                : item,
+            ),
+          );
+          if (snap.status == null) void loadStatus(tabId, canonical);
         } else {
           updateTab(tabId, { repoPath: target });
           void load(tabId, target);
@@ -500,8 +634,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [
       beginRequest,
       closeTab,
+      commitTabs,
       endRequest,
+      invalidateStatus,
       load,
+      loadStatus,
       pushToast,
       reportError,
       selectTab,
@@ -577,7 +714,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           // repository is skipped silently — no toast, no dangling empty tab.
           let fetched: RepoSnapshot | null = null;
           try {
-            fetched = snapshotFrom(await api.openRepository(path));
+            fetched = snapshotFrom(await api.openRepository(path, { includeStatus: false }));
           } catch {
             continue;
           }
@@ -615,6 +752,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           }
 
           // The snapshot is already here — no second RPC, no request races.
+          invalidateStatus(tabId);
           commitTabs(
             tabsRef.current.map((tab) =>
               tab.id === tabId
@@ -631,6 +769,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
                 : tab,
             ),
           );
+          if (snapshot.status == null) void loadStatus(tabId, canonical);
 
           openedRootsRef.current.add(key);
           if (!firstTabId) firstTabId = tabId;
@@ -645,7 +784,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       disposed = true;
       unsubscribe();
     };
-  }, [commitTabs]);
+  }, [commitTabs, invalidateStatus, loadStatus]);
 
   const value = useMemo<AppState>(
     () => ({
@@ -665,6 +804,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       historyAnchor: activeTab.historyAnchor,
       refresh,
       refreshTab,
+      applyStatus,
+      applySnapshot,
+      ensureStatus,
       setHistoryScope,
       loadMore,
       openRepo,
@@ -683,6 +825,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       toasts,
       refresh,
       refreshTab,
+      applyStatus,
+      applySnapshot,
+      ensureStatus,
       setHistoryScope,
       loadMore,
       openRepo,

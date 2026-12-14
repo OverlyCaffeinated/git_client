@@ -27,7 +27,16 @@ export function OpenFileButton({
   className,
 }: OpenFileButtonProps): ReactElement | null {
   const openFile = host.openFileInEditor;
-  if (typeof openFile !== 'function' || !repoPath || !relativePath) return null;
+  // `--untracked-files=normal` emits collapsed directories ending in '/';
+  // there is no single file to reveal in the editor for those entries.
+  if (
+    typeof openFile !== 'function' ||
+    !repoPath ||
+    !relativePath ||
+    relativePath.endsWith('/')
+  ) {
+    return null;
+  }
 
   const handleClick = (event: MouseEvent<HTMLButtonElement>): void => {
     // Diff headers can live inside clickable rows / dialogs; don't trigger them.

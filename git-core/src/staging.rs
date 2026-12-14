@@ -121,7 +121,7 @@ impl GitRepo {
     fn untracked_previews(&self) -> Result<Vec<FileDiff>> {
         let output = run_git(
             self.root(),
-            ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            ["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
         )?;
         let mut previews = Vec::new();
         for record in output.stdout.split(|&byte| byte == 0) {
@@ -142,6 +142,24 @@ impl GitRepo {
         // Never follow the link: showing its destination as content would
         // leak files outside the work tree, and broken links would vanish.
         let meta = fs::symlink_metadata(&full).ok()?;
+
+        // `--untracked-files=normal` reports a wholly untracked directory as a
+        // single `dir/` record. Never try to open it as a file: return a clear
+        // notice and let the user stage the directory with a literal pathspec.
+        if path.ends_with('/') || meta.file_type().is_dir() {
+            return Some(FileDiff {
+                path: path.to_string(),
+                old_path: None,
+                status: FileStatus::Untracked,
+                is_binary: false,
+                old_size: None,
+                new_size: None,
+                hunks: Vec::new(),
+                truncated: false,
+                total_lines: 0,
+                notice: Some("Untracked directory — stage it to inspect individual files.".into()),
+            });
+        }
 
         if meta.file_type().is_symlink() {
             let target = fs::read_link(&full).ok()?;
@@ -433,6 +451,68 @@ mod tests {
         t.repo.unstage_files(&[]).expect("unstage empty");
         // Also works before the first commit.
         assert!(t.repo.head_info().expect("head").unborn);
+    }
+
+    #[test]
+    fn stage_files_stages_collapsed_untracked_directory_literally() {
+        let t = TestRepo::new();
+        t.write("tracked.txt", b"base\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "base"]);
+
+        // --untracked-files=normal reports `newdir/` as one entry. Staging that
+        // exact literal pathspec must pick up every file inside the directory.
+        t.write("newdir/one.txt", b"one\n");
+        t.write("newdir/nested/two.txt", b"two\n");
+        t.write("keep-untracked.txt", b"keep\n");
+
+        let status = t.repo.worktree_status().expect("status");
+        assert!(
+            status.untracked.iter().any(|c| c.path == "newdir/"),
+            "expected collapsed directory entry, got {:?}",
+            status.untracked
+        );
+
+        t.repo
+            .stage_files(&paths(&["newdir/"]))
+            .expect("stage directory by literal pathspec");
+
+        let status = t.repo.worktree_status().expect("status after stage");
+        let staged: Vec<_> = status.staged.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(staged, vec!["newdir/nested/two.txt", "newdir/one.txt"]);
+        assert!(!status
+            .untracked
+            .iter()
+            .any(|c| c.path.starts_with("newdir")));
+        assert!(status
+            .untracked
+            .iter()
+            .any(|c| c.path == "keep-untracked.txt"));
+    }
+
+    #[test]
+    fn working_diff_notices_collapsed_untracked_directories() {
+        let t = TestRepo::new();
+        t.write("newdir/one.txt", b"one\n");
+        t.write("newdir/two.txt", b"two\n");
+        t.write("note.txt", b"note\n");
+
+        let diff = t.repo.working_diff(false).expect("working diff");
+        let dir = diff
+            .iter()
+            .find(|f| f.path == "newdir/")
+            .expect("directory preview");
+        assert_eq!(dir.status, FileStatus::Untracked);
+        assert!(dir.hunks.is_empty(), "a directory has no content hunks");
+        assert_eq!(
+            dir.notice.as_deref(),
+            Some("Untracked directory — stage it to inspect individual files.")
+        );
+        assert!(
+            diff.iter().all(|f| f.path != "newdir/one.txt"),
+            "normal mode must not enumerate files inside the untracked directory"
+        );
+        assert!(diff.iter().any(|f| f.path == "note.txt"));
     }
 
     #[test]

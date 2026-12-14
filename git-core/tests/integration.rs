@@ -130,7 +130,12 @@ fn empty_repo_stages_and_creates_initial_commit_visible_in_timeline() {
     let empty = repo.snapshot().unwrap();
     assert!(empty.commits.is_empty());
     assert!(empty.decorations.is_empty());
-    assert!(empty.status.staged.is_empty());
+    assert!(empty
+        .status
+        .as_ref()
+        .expect("default snapshot includes status")
+        .staged
+        .is_empty());
 
     write_text(fixture.path(), "readme.txt", "hello world\n");
     repo.stage_files(&["readme.txt".to_string()]).unwrap();
@@ -178,7 +183,12 @@ fn empty_repo_stages_and_creates_initial_commit_visible_in_timeline() {
     let snapshot = repo.refresh().unwrap();
     assert_eq!(snapshot.commits.len(), 1);
     assert_eq!(snapshot.commits[0].hash, committed.hash);
-    assert!(snapshot.status.staged.is_empty());
+    assert!(snapshot
+        .status
+        .as_ref()
+        .expect("default snapshot includes status")
+        .staged
+        .is_empty());
     assert_eq!(
         snapshot.head.short_hash.as_deref(),
         Some(committed.short_hash.as_str())
@@ -719,9 +729,13 @@ fn staging_partial_staging_validation_and_refresh_snapshot() {
         snapshot.head.branch.as_deref(),
         Some(fixture.branch.as_str())
     );
-    assert!(snapshot.status.staged.is_empty());
-    assert!(snapshot.status.unstaged.is_empty());
-    assert!(snapshot.status.untracked.is_empty());
+    let status = snapshot
+        .status
+        .as_ref()
+        .expect("default snapshot includes status");
+    assert!(status.staged.is_empty());
+    assert!(status.unstaged.is_empty());
+    assert!(status.untracked.is_empty());
     assert_eq!(
         git_text(root, &["log", "-1", "--format=%s"]),
         "Batch changes"

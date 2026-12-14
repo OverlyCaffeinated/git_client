@@ -179,7 +179,9 @@ export interface RepoSnapshot {
   branches: BranchInfo[];
   remoteBranches: RemoteBranchInfo[];
   tags: TagInfo[];
-  status: WorkingTreeStatus;
+  /** Null when the snapshot skipped the scan (`includeStatus: false`); it is
+   * filled in right after paint by `getStatus`. */
+  status: WorkingTreeStatus | null;
   ahead: number;
   behind: number;
   /** True when more commits exist beyond the loaded history window. */
