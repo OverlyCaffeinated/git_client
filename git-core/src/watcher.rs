@@ -490,12 +490,16 @@ mod tests {
         #[test]
         fn observe_evicts_least_recently_used_at_capacity() {
             let state = WatcherState::new();
-            let now = Instant::now();
+            // Anchor on `base` and use only positive offsets: subtracting from
+            // `Instant::now()` would panic on a fresh CI VM with < 15 min uptime.
+            let base = Instant::now();
+            let now = base + Duration::from_secs((MAX_WATCHERS + 1) as u64);
 
-            // Fill to capacity; repo-0 is the oldest, repo-31 the newest. All
-            // are younger than the TTL so only the LRU rule can evict them.
+            // Fill to capacity; repo-0 is the oldest (at `base`), repo-31 the
+            // newest. All are younger than the TTL relative to `now`, so only
+            // the LRU rule can evict them.
             for i in 0..MAX_WATCHERS {
-                let used = now - Duration::from_secs((MAX_WATCHERS - i) as u64);
+                let used = base + Duration::from_secs(i as u64);
                 assert!(state.observe_at(&key(&format!("repo-{i}")), format!("fp-{i}"), used));
             }
             assert_eq!(state.entries().len(), MAX_WATCHERS);
@@ -516,18 +520,20 @@ mod tests {
         #[test]
         fn observe_expires_entries_older_than_ttl() {
             let state = WatcherState::new();
-            let now = Instant::now();
+            // Anchor on `base` and express every other instant as a positive
+            // offset; subtracting WATCHER_TTL (15 min) from `Instant::now()`
+            // panics on fresh CI VMs whose uptime is under 15 minutes.
+            let base = Instant::now();
+            let now = base + WATCHER_TTL + Duration::from_secs(1);
             let stale = key("stale");
             let boundary = key("boundary");
             let fresh = key("fresh");
 
-            state.observe_at(
-                &stale,
-                "old".into(),
-                now - WATCHER_TTL - Duration::from_secs(1),
-            );
-            state.observe_at(&boundary, "edge".into(), now - WATCHER_TTL);
-            state.observe_at(&fresh, "current".into(), now - Duration::from_secs(30));
+            // `stale` is older than the TTL, `boundary` is exactly at it and
+            // must be retained, and `fresh` is well within it.
+            state.observe_at(&stale, "old".into(), base);
+            state.observe_at(&boundary, "edge".into(), base + Duration::from_secs(1));
+            state.observe_at(&fresh, "current".into(), base + WATCHER_TTL);
 
             assert!(state.observe_at(&fresh, "next".into(), now));
 
