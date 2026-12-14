@@ -373,8 +373,13 @@ export function StagingPanel({
   }, [selectedKeys, validKeys]);
 
   useEffect(() => {
+    // A refresh reloads status asynchronously; while it is null there is no
+    // file list to validate against. Keep the checked keys so a background
+    // poll cannot silently discard the user's batch selection, and prune only
+    // once a real status has arrived.
+    if (snapshot.status === null) return;
     setSelectedKeys((previous) => (previous.size === activeKeys.size ? previous : activeKeys));
-  }, [activeKeys]);
+  }, [activeKeys, snapshot.status]);
 
   const clearSide = (staged: boolean) => {
     const prefix = staged ? 's:' : 'u:';

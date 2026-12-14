@@ -428,11 +428,15 @@ export default function App() {
   }, [activeTabId, repoPath]);
 
   useEffect(() => {
-    if (selectedWorkingFile && !effectiveSelection) {
+    // A background refresh briefly has no status (it is fetched separately).
+    // Keep the user's file selection until a real status is available to
+    // validate it against; the repo/tab-switch effect above resets it when the
+    // repository actually changes.
+    if (selectedWorkingFile && status && !effectiveSelection) {
       setSelectedWorkingFile(null);
       setShowAllWorkingFiles(false);
     }
-  }, [selectedWorkingFile, effectiveSelection]);
+  }, [selectedWorkingFile, effectiveSelection, status]);
 
   // Working-tree diff for the Changes tab. `snapshot` is replaced on every
   // refresh (including the external-change poller), so staged, unstaged and
@@ -484,12 +488,12 @@ export default function App() {
         const result = await action(originPath);
         if (isWorkingTreeStatus(result)) {
           // Staging touched only the index: merge status, keep the snapshot.
-          applyStatus(originTabId, result);
+          applyStatus(originTabId, result, originPath);
         } else {
           const snap = snapshotFrom(result);
           if (snap) {
             // One snapshot was computed by the backend — use it directly.
-            applySnapshot(originTabId, snap);
+            applySnapshot(originTabId, snap, originPath);
           } else {
             // Void / OperationResult: exactly one scoped refresh, never two.
             await refreshTab(originTabId);
@@ -570,11 +574,15 @@ export default function App() {
 
   const handleCommit = useCallback(
     async (summary: string, description: string): Promise<boolean> => {
-      // Block duplicate submissions and commits during conflict resolution.
-      // The composer disables its button for these cases too; this guard keeps
-      // the invariant even if the handler is invoked another way.
+      // Block duplicate submissions, conflict resolution, and commits while
+      // working-tree status is still loading. The composer keeps its inputs
+      // enabled during that window, so this handler is the submission guard.
+      // The composer disables its button for these cases too; this keeps the
+      // invariant even if the handler is invoked another way.
       const tabId = activeTabId;
-      if (commitInFlight.current[tabId] || !repoPath || hasConflicts) return false;
+      if (commitInFlight.current[tabId] || !repoPath || hasConflicts || statusLoading) {
+        return false;
+      }
       commitInFlight.current[tabId] = true;
       setCommittingTabs((prev) => ({ ...prev, [tabId]: true }));
       try {
@@ -587,7 +595,7 @@ export default function App() {
         setCommittingTabs((prev) => ({ ...prev, [tabId]: false }));
       }
     },
-    [repoPath, activeTabId, hasConflicts, runMutation],
+    [repoPath, activeTabId, hasConflicts, statusLoading, runMutation],
   );
 
   // Every remote sync captures its originating tab and path before the IPC
@@ -607,7 +615,7 @@ export default function App() {
       try {
         const result = await call(originPath);
         const snap = snapshotFrom(result);
-        if (snap) applySnapshot(originTabId, snap);
+        if (snap) applySnapshot(originTabId, snap, originPath);
         else await refreshTab(originTabId); // one scoped refresh only
         pushToast('success', success);
       } catch (error) {

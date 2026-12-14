@@ -65,10 +65,14 @@ export interface AppState {
   refresh(): Promise<void>;
   /** Refresh a specific tab — mutations must reload the tab they started in. */
   refreshTab(id: string): Promise<void>;
-  /** Merge a status-only result from a staging mutation (no history re-walk). */
-  applyStatus(id: string, status: WorkingTreeStatus): void;
+  /**
+   * Merge a status-only result from a staging mutation (no history re-walk).
+   * `originPath` is the repo the mutation started in: results from a tab that
+   * has since been switched to another repo must be dropped.
+   */
+  applyStatus(id: string, status: WorkingTreeStatus, originPath: string): void;
   /** Apply the one snapshot a mutation / refresh returned, as-is. */
-  applySnapshot(id: string, snapshot: RepoSnapshot): void;
+  applySnapshot(id: string, snapshot: RepoSnapshot, originPath: string): void;
   /** Load a tab's status on demand (opening Changes / Mod+Enter). */
   ensureStatus(id?: string): void;
   /** Switch history scope for the active tab and reload page 1. */
@@ -206,8 +210,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
 
   // Refs give callbacks the latest state without forcing effect teardown.
+  // tabsRef is committed synchronously by updateTabs (the only writer to
+  // `tabs`), so no render-time assignment may overwrite it with stale state.
   const tabsRef = useRef(tabs);
-  tabsRef.current = tabs;
   const activeTabIdRef = useRef(activeTabId);
   activeTabIdRef.current = activeTabId;
 
@@ -223,17 +228,24 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0];
 
-  const updateTab = useCallback((id: string, patch: Partial<RepoTab>) => {
-    setTabs((prev) =>
-      prev.map((tab) => (tab.id === id ? { ...tab, ...patch } : tab)),
-    );
-  }, []);
-
-  /** Keep the ref in step with state so sequential callers never see stale tabs. */
-  const commitTabs = useCallback((next: RepoTab[]) => {
+  /**
+   * The single funnel for every tab transition. Deriving the next array from
+   * the ref (instead of React's pending state) keeps same-tick callers from
+   * clobbering each other, and updating the ref synchronously means an async
+   * callback can never merge into a stale tab list before the next render.
+   */
+  const updateTabs = useCallback((update: (previous: RepoTab[]) => RepoTab[]) => {
+    const next = update(tabsRef.current);
     tabsRef.current = next;
     setTabs(next);
   }, []);
+
+  const updateTab = useCallback(
+    (id: string, patch: Partial<RepoTab>) => {
+      updateTabs((prev) => prev.map((tab) => (tab.id === id ? { ...tab, ...patch } : tab)));
+    },
+    [updateTabs],
+  );
 
   const beginRequest = useCallback((id: string) => {
     inFlightRef.current[id] = (inFlightRef.current[id] ?? 0) + 1;
@@ -254,13 +266,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const releaseLoadMore = useCallback(
     (id: string) => {
       if (!tabExists(id)) return;
-      commitTabs(
-        tabsRef.current.map((item) =>
-          item.id === id ? { ...item, loadingMore: false } : item,
-        ),
+      updateTabs((prev) =>
+        prev.map((item) => (item.id === id ? { ...item, loadingMore: false } : item)),
       );
     },
-    [commitTabs, tabExists],
+    [tabExists, updateTabs],
   );
 
   const pushToast = useCallback((kind: string, message: string, details?: string) => {
@@ -287,8 +297,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       try {
         const status = await api.getStatus(path);
         if (requestId !== statusRequestRef.current[id] || !tabExists(id)) return;
-        commitTabs(
-          tabsRef.current.map((tab) =>
+        updateTabs((prev) =>
+          prev.map((tab) =>
             tab.id === id && tab.snapshot
               ? { ...tab, snapshot: { ...tab.snapshot, status } }
               : tab,
@@ -306,7 +316,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
       }
     },
-    [commitTabs, reportError, tabExists],
+    [reportError, tabExists, updateTabs],
   );
 
   /** Called when the Changes tab opens or Mod+Enter is pressed. */
@@ -376,26 +386,31 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (requestId !== requestIdRef.current[tabId] || !tabExists(tabId)) return;
         const current = tabsRef.current.find((item) => item.id === tabId);
         if (!current) return;
-        commitTabs(
-          tabsRef.current.map((item) =>
+        const nextPath = snap.path || path;
+        // A refresh asks for `includeStatus: false`. Keep the status already
+        // shown for THIS repo while the standalone fetch is in flight so the
+        // staging selections and the commit composer do not flicker/reset.
+        // A tab reopened on another repo must never inherit the old status.
+        const sameRepo = current.repoPath === nextPath && current.snapshot?.path === snap.path;
+        const carriedStatus = sameRepo ? current.snapshot?.status ?? null : null;
+        updateTabs((prev) =>
+          prev.map((item) =>
             item.id === tabId
               ? {
                   ...item,
-                  snapshot: snap,
-                  repoPath: snap.path || path,
+                  snapshot: carriedStatus ? { ...snap, status: carriedStatus } : snap,
+                  repoPath: nextPath,
                   selectedHash: defaultHash(snap, current.selectedHash),
                   ...paginationFromSnapshot(snap),
+                  // The snapshot reports the expanded refresh depth; keep the
+                  // tab's configured page size instead of inflating it.
+                  historyLimit: pageSize,
                   loadingMore: false,
                 }
               : item,
           ),
-          ...paginationFromSnapshot(snap),
-          // The snapshot reports the expanded refresh depth; keep the tab's
-          // configured per-page size instead of inflating it on every refresh.
-          historyLimit: pageSize,
-          loadingMore: false,
-        });
-        if (snap.status == null) void loadStatus(tabId, snap.path || path);
+        );
+        if (snap.status == null) void loadStatus(tabId, nextPath);
       } catch (error) {
         if (requestId !== requestIdRef.current[tabId]) return;
         reportError(error);
@@ -410,14 +425,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
     },
     [
       beginRequest,
-      commitTabs,
       endRequest,
       invalidateStatus,
       loadStatus,
       releaseLoadMore,
       reportError,
       tabExists,
-      updateTab,
+      updateTabs,
     ],
   );
 
@@ -448,8 +462,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       // Claim the page synchronously through the ref. React's state update is
       // asynchronous, so without this a second click in the same tick would
       // pass the guard and issue a duplicate request.
-      commitTabs(
-        current.map((item) => (item.id === tabId ? { ...item, loadingMore: true } : item)),
+      updateTabs((prev) =>
+        prev.map((item) => (item.id === tabId ? { ...item, loadingMore: true } : item)),
       );
       const requestId = (loadMoreRequestRef.current[tabId] ?? 0) + 1;
       loadMoreRequestRef.current[tabId] = requestId;
@@ -461,10 +475,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
           anchorHash: tab.historyAnchor,
         });
         if (requestId !== loadMoreRequestRef.current[tabId] || !tabExists(tabId)) return;
-        // Build the next window from the ref, not from React's pending state,
-        // so a refresh that started after this request cannot truncate it.
-        commitTabs(
-          tabsRef.current.map((item) => {
+        // Build the next window from the committed ref, not from React's
+        // pending state, so a concurrent tab transition is never overwritten.
+        updateTabs((prev) =>
+          prev.map((item) => {
             if (item.id !== tabId || !item.snapshot) return item;
             const seen = new Set(item.snapshot.commits.map((commit) => commit.hash));
             const fresh = (page.commits ?? []).filter((commit) => !seen.has(commit.hash));
@@ -497,7 +511,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         releaseLoadMore(tabId);
       }
     },
-    [commitTabs, releaseLoadMore, reportError, tabExists],
+    [releaseLoadMore, reportError, tabExists, updateTabs],
   );
 
   const refresh = useCallback(async () => {
@@ -517,17 +531,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   /** Apply a mutation's single returned snapshot without a second refresh. */
   const applySnapshot = useCallback(
-    (id: string, snapshot: RepoSnapshot) => {
+    (id: string, snapshot: RepoSnapshot, originPath: string) => {
       const current = tabsRef.current.find((item) => item.id === id);
-      if (!current) return;
+      // The tab may have been switched to a different repo while the mutation
+      // was in flight. Never land another repo's result on it, and do not
+      // cancel the status fetch the new repo may already have started.
+      if (!current || current.repoPath !== originPath) return;
       invalidateStatus(id);
-      commitTabs(
-        tabsRef.current.map((item) =>
+      const nextPath = snapshot.path || current.repoPath;
+      updateTabs((prev) =>
+        prev.map((item) =>
           item.id === id
             ? {
                 ...item,
                 snapshot,
-                repoPath: snapshot.path || current.repoPath,
+                repoPath: nextPath,
                 selectedHash: defaultHash(snapshot, current.selectedHash),
                 ...paginationFromSnapshot(snapshot),
                 loadingMore: false,
@@ -535,26 +553,28 @@ export function AppProvider({ children }: { children: ReactNode }) {
             : item,
         ),
       );
-      if (snapshot.status == null) {
-        void loadStatus(id, snapshot.path || current.repoPath || '');
-      }
+      if (snapshot.status == null) void loadStatus(id, nextPath || '');
     },
-    [commitTabs, invalidateStatus, loadStatus],
+    [invalidateStatus, loadStatus, updateTabs],
   );
 
   /** Staging only changes the index: merge status, leave history/refs intact. */
   const applyStatus = useCallback(
-    (id: string, status: WorkingTreeStatus) => {
-      if (!tabExists(id)) return;
-      commitTabs(
-        tabsRef.current.map((item) =>
+    (id: string, status: WorkingTreeStatus, originPath: string) => {
+      const current = tabsRef.current.find((item) => item.id === id);
+      if (!current || current.repoPath !== originPath) return;
+      // A getStatus started before this staging command may still be in flight;
+      // supersede it so its older result cannot overwrite this fresh status.
+      invalidateStatus(id);
+      updateTabs((prev) =>
+        prev.map((item) =>
           item.id === id && item.snapshot
             ? { ...item, snapshot: { ...item.snapshot, status } }
             : item,
         ),
       );
     },
-    [commitTabs, tabExists],
+    [invalidateStatus, updateTabs],
   );
 
   const selectTab = useCallback(
@@ -583,28 +603,28 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
       if (current.length === 1) {
         const fresh = makeTab();
-        setTabs([fresh]);
+        updateTabs(() => [fresh]);
         setActiveTabId(fresh.id);
         return;
       }
       const remaining = current.filter((tab) => tab.id !== id);
-      setTabs(remaining);
+      updateTabs(() => remaining);
       if (activeTabIdRef.current === id) {
         const neighbour = remaining[Math.min(index, remaining.length - 1)];
         setActiveTabId(neighbour.id);
       }
     },
-    [],
+    [updateTabs],
   );
 
   const newTab = useCallback(() => {
     const tab = makeTab();
     // Update the ref now: callers that create several tabs in one turn (e.g.
     // workspace folder auto-open) must not race on React's async state update.
-    commitTabs([...tabsRef.current, tab]);
+    updateTabs((prev) => [...prev, tab]);
     setActiveTabId(tab.id);
     return tab.id;
-  }, [commitTabs]);
+  }, [updateTabs]);
 
   const openRepo = useCallback(
     async (path: string, targetTabId?: string) => {
@@ -642,8 +662,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
           return;
         }
         if (snap) {
-          commitTabs(
-            tabsRef.current.map((item) =>
+          updateTabs((prev) =>
+            prev.map((item) =>
               item.id === tabId
                 ? {
                     ...item,
@@ -674,7 +694,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [
       beginRequest,
       closeTab,
-      commitTabs,
       endRequest,
       invalidateStatus,
       load,
@@ -685,6 +704,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       selectTab,
       tabExists,
       updateTab,
+      updateTabs,
     ],
   );
 
@@ -792,14 +812,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
             tabId = empty.id;
           } else {
             const fresh = makeTab();
-            commitTabs([...tabsRef.current, fresh]);
+            updateTabs((prev) => [...prev, fresh]);
             tabId = fresh.id;
           }
 
           // The snapshot is already here — no second RPC, no request races.
           invalidateStatus(tabId);
-          commitTabs(
-            tabsRef.current.map((tab) =>
+          updateTabs((prev) =>
+            prev.map((tab) =>
               tab.id === tabId
                 ? {
                     ...tab,
@@ -829,7 +849,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       disposed = true;
       unsubscribe();
     };
-  }, [commitTabs, invalidateStatus, loadStatus]);
+  }, [invalidateStatus, loadStatus, updateTabs]);
 
   const value = useMemo<AppState>(
     () => ({
