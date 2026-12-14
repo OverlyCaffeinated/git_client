@@ -60,10 +60,164 @@
   --graph-6: #ff9f43;
   --graph-7: #8b949e;
 
+  /* SVG graph strokes (GraphCanvas.tsx). These match the inline fallbacks so
+     the desktop dark theme is pixel-identical; VS Code overrides them below. */
+  --graph-selected-ring: #ffffff;
+  --graph-node-border: #0d1117;
+
   --shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
   --radius: 8px;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+
+/* ============================================================
+   GIT-57 — VS Code host theme integration
+
+   `main.tsx` sets `data-host` on <html> from the active HostBridge. The base
+   `:root` above stays untouched so the Tauri desktop dark theme is unchanged;
+   these overrides only apply inside a VS Code webview. VS Code injects the
+   current theme's `--vscode-*` variables (and changes them live when the user
+   switches themes), so semantic app colors adapt to Dark+, Light+ and High
+   Contrast automatically. The fallback values are the original dark values.
+   ============================================================ */
+:root[data-host="vscode"] {
+  /* Let native controls (inputs, scrollbars) follow the active VS Code theme.
+     VS Code marks the webview body with `vscode-dark` / `vscode-light` /
+     `vscode-high-contrast[-light]`. */
+  color-scheme: light;
+
+  --bg: var(--vscode-editor-background, #0b0f14);
+  --bg-panel: var(--vscode-sideBar-background, #0f141b);
+  --bg-elevated: var(--vscode-editorWidget-background, #141b24);
+  --bg-row: var(--vscode-list-inactiveSelectionBackground, #151c25);
+  --bg-row-hover: var(--vscode-list-hoverBackground, #1c2632);
+  --bg-input: var(--vscode-input-background, #090d12);
+
+  --border: var(--vscode-panel-border, #232c38);
+  --text: var(--vscode-editor-foreground, #e6edf3);
+  --text-muted: var(--vscode-descriptionForeground, #9aa8b8);
+  --accent: var(--vscode-focusBorder, #58a6ff);
+  --accent-strong: var(--vscode-button-background, #2f7fd4);
+
+  --green: var(--vscode-gitDecoration-addedResourceForeground, #3fb950);
+  --red: var(--vscode-gitDecoration-deletedResourceForeground, #f85149);
+  --amber: var(--vscode-gitDecoration-modifiedResourceForeground, #d29922);
+  /* No dedicated VS Code purple/cyan theme color exists; fall back to the
+     theme foreground in high-contrast themes instead of a pale pastel. */
+  --purple: var(--vscode-gitDecoration-submoduleResourceForeground, var(--text));
+  --cyan: var(--vscode-terminal-ansiBrightCyan, var(--text));
+
+  /* Derived tokens used by the diff, badges, skeletons and toasts. Without
+     these, components using legacy/dark-derived colors would stay dark-on-light
+     in a Light+ or light High Contrast theme. */
+  --border-strong: var(--vscode-panel-border, #324054);
+  --border-subtle: var(--vscode-panel-border, #232c38);
+  --row-border: var(--vscode-panel-border, #232c38);
+  --text-dim: var(--vscode-descriptionForeground, #6c7c8f);
+  --text-faint: var(--vscode-editorLineNumber-foreground, #6e7681);
+  /* Active selection is a saturated, opaque fill in Light+ (e.g. #0060c0).
+     Using it behind `var(--text)` (or `var(--accent)`) made selected rows and
+     soft badges unreadable. A translucent accent tint stays subtle in both
+     light and dark themes and keeps the normal foreground readable. */
+  --accent-soft: color-mix(in srgb, var(--accent) 16%, transparent);
+  --green-soft: var(--vscode-diffEditor-insertedTextBackground, rgba(63, 185, 80, 0.13));
+  --red-soft: var(--vscode-diffEditor-removedTextBackground, rgba(248, 81, 73, 0.13));
+  --amber-soft: var(--vscode-inputValidation-warningBackground, rgba(210, 153, 34, 0.14));
+  --purple-soft: var(--vscode-list-inactiveSelectionBackground, rgba(163, 113, 247, 0.14));
+  --cyan-soft: var(--vscode-list-inactiveSelectionBackground, rgba(57, 197, 207, 0.13));
+  --skeleton: var(--vscode-list-inactiveSelectionBackground, #30363d);
+  --notice-bg: var(--vscode-textBlockQuote-background, rgba(88, 166, 255, 0.08));
+  --surface-2: var(--vscode-editorWidget-background, #161b22);
+  --row-selected-bg: color-mix(in srgb, var(--accent) 16%, transparent);
+  --shadow: 0 16px 40px rgba(0, 0, 0, 0.28);
+
+  /* Graph strokes: the ring follows the theme focus border (visible on light
+     and high-contrast backgrounds) and node borders blend into the editor. */
+  --graph-selected-ring: var(--vscode-focusBorder, #ffffff);
+  --graph-node-border: var(--vscode-editor-background, #0d1117);
+}
+
+:root[data-host="vscode"] body.vscode-dark,
+:root[data-host="vscode"] body.vscode-high-contrast,
+:root[data-host="vscode"].vscode-dark,
+:root[data-host="vscode"].vscode-high-contrast { color-scheme: dark; }
+:root[data-host="vscode"] body.vscode-light,
+:root[data-host="vscode"] body.vscode-high-contrast-light,
+:root[data-host="vscode"].vscode-light,
+:root[data-host="vscode"].vscode-high-contrast-light { color-scheme: light; }
+
+/* A few legacy components set status colors as inline styles; remap those to
+   theme-aware tokens in the webview only (inline styles need !important). */
+:root[data-host="vscode"] .diff-status-badge,
+:root[data-host="vscode"] .full-diff-badge:not(.full-diff-badge--all) {
+  color: var(--text) !important;
+}
+/* DiffView renders `diff-line-add` / `diff-line-del` (single hyphen); the old
+   `--add`/`--del` selectors never matched, so the inline pale pastels won. */
+:root[data-host="vscode"] .diff-counts > span:first-child,
+:root[data-host="vscode"] .diff-line-add .diff-prefix { color: var(--green) !important; }
+:root[data-host="vscode"] .diff-counts > span:last-child,
+:root[data-host="vscode"] .diff-line-del .diff-prefix { color: var(--red) !important; }
+
+/* The app button style assumes white text on a strong accent; VS Code's button
+   foreground is theme-aware, so use it instead in the webview. */
+:root[data-host="vscode"] .btn--primary,
+:root[data-host="vscode"] .app-mark { color: var(--vscode-button-foreground, #fff) !important; }
+
+/* Primary chrome in the desktop theme is hardcoded dark. In a VS Code Light+
+   or High Contrast Light webview those surfaces must follow the active theme,
+   otherwise white/black text sits on the wrong background. The desktop rules
+   above are untouched, so the Tauri dark theme stays identical. */
+:root[data-host="vscode"] .tabbar {
+  background: var(--vscode-editorGroupHeader-tabsBackground, var(--bg-panel));
+}
+:root[data-host="vscode"] .topbar {
+  background: linear-gradient(180deg, var(--bg-elevated), var(--bg));
+}
+:root[data-host="vscode"] .empty-host {
+  background: radial-gradient(circle at 50% 40%, var(--bg-elevated) 0%, var(--bg) 65%);
+}
+
+/* Pale pastel foregrounds were tuned for a dark canvas. Use theme-provided
+   foregrounds (with --text as a high-contrast fallback) so badges and danger
+   actions remain legible on light backgrounds. */
+:root[data-host="vscode"] .head-pill:not(.head-pill--empty),
+:root[data-host="vscode"] .decoration--head,
+:root[data-host="vscode"] .decoration-head,
+:root[data-host="vscode"] .badge-a,
+:root[data-host="vscode"] .status-added,
+:root[data-host="vscode"] [data-status="added"] .status-badge {
+  color: var(--vscode-gitDecoration-addedResourceForeground, var(--text));
+}
+:root[data-host="vscode"] .head-pill--detached,
+:root[data-host="vscode"] .badge-t,
+:root[data-host="vscode"] .status-type-changed,
+:root[data-host="vscode"] [data-status="typeChanged"] .status-badge {
+  color: var(--vscode-inputValidation-warningForeground, var(--text));
+}
+:root[data-host="vscode"] .btn--danger,
+:root[data-host="vscode"] .context-item--danger,
+:root[data-host="vscode"] .badge-d,
+:root[data-host="vscode"] .status-deleted,
+:root[data-host="vscode"] [data-status="deleted"] .status-badge,
+:root[data-host="vscode"] .badge-x,
+:root[data-host="vscode"] .status-conflict,
+:root[data-host="vscode"] [data-status="conflict"] .status-badge {
+  color: var(--vscode-errorForeground, var(--red));
+}
+:root[data-host="vscode"] .decoration--tag,
+:root[data-host="vscode"] .decoration-tag,
+:root[data-host="vscode"] .badge-r,
+:root[data-host="vscode"] .status-renamed,
+:root[data-host="vscode"] [data-status="renamed"] .status-badge {
+  color: var(--vscode-gitDecoration-submoduleResourceForeground, var(--text));
+}
+:root[data-host="vscode"] .decoration--remote-branch,
+:root[data-host="vscode"] .decoration-remote,
+:root[data-host="vscode"] .badge-c,
+:root[data-host="vscode"] .badge-u {
+  color: var(--vscode-terminal-ansiBrightCyan, var(--text));
 }
 
 * { box-sizing: border-box; }

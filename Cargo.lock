@@ -1039,6 +1039,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "git-rpc"
+version = "0.1.2"
+dependencies = [
+ "git-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "glib"
 version = "0.22.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"

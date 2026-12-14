@@ -1,9 +1,16 @@
 import * as React from 'react';
+import { OpenFileButton } from '../OpenFileButton';
 import type { DiffLine, DiffHunk, FileDiff } from '../types';
 
 export interface DiffViewProps {
   files: FileDiff[];
   loading: boolean;
+  /**
+   * Absolute repo root used by the "Open file" action. Optional: when absent
+   * (or when the host cannot open files) no button is rendered, so all existing
+   * callers keep their current UI.
+   */
+  repoPath?: string | null;
   /** Stable DOM id per file section, used by the full-diff modal to scroll. */
   fileId?: (file: FileDiff, index: number) => string;
   /** Files whose patch body is collapsed (full-diff modal). */
@@ -223,7 +230,7 @@ function HunkView({ hunk }: { hunk: DiffHunk }): React.ReactElement {
  * We show an honest notice pointing users to `git diff` instead.
  */
 export const DiffView = (props: DiffViewProps): React.ReactElement => {
-  const { files, loading, fileId, collapsedPaths, onToggleCollapse } = props;
+  const { files, loading, repoPath, fileId, collapsedPaths, onToggleCollapse } = props;
 
   if (loading) return <LoadingSkeleton />;
 
@@ -239,6 +246,9 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
         const { additions, deletions } = countFileChanges(file);
         const isRename = Boolean(file.oldPath) && file.oldPath !== file.path;
         const pathLabel = isRename ? `${file.oldPath} → ${file.path}` : file.path;
+        // Reveal the first hunk when possible; the host treats missing/invalid
+        // lines as "open at the top of the file".
+        const firstLine = file.hunks?.[0]?.newStart;
         const notices: string[] = [];
         if (file.isBinary) {
           const oldSize = file.oldSize == null ? '?' : String(file.oldSize);
@@ -299,6 +309,11 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
                 <span style={{ color: 'var(--text-faint, #6e7681)' }}> </span>
                 <span style={{ color: '#ff7b72' }}>−{deletions}</span>
               </span>
+              <OpenFileButton
+                repoPath={repoPath}
+                relativePath={file.path}
+                line={firstLine && firstLine > 0 ? firstLine : undefined}
+              />
               {onToggleCollapse && (
                 <button
                   type="button"

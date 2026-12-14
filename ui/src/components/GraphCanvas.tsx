@@ -361,7 +361,11 @@ export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
               cy={y}
               r={NODE_RADIUS}
               fill={color}
-              stroke={selected ? '#ffffff' : 'var(--graph-node-border, #0d1117)'}
+              stroke={
+                selected
+                  ? 'var(--graph-selected-ring, #ffffff)'
+                  : 'var(--graph-node-border, #0d1117)'
+              }
               strokeWidth={selected ? 2 : 1.5}
             />
 

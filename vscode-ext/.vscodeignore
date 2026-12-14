@@ -1,0 +1,11 @@
+# Ship only runtime assets: dist/, media/, bin/, package.json and LICENSE.
+# Source, tests and build tooling are not needed inside the .vsix.
+src/**
+tests/**
+scripts/**
+tsconfig.json
+package-lock.json
+*.vsix
+**/*.map
+.vscode/**
+.github/**

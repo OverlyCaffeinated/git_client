@@ -21,7 +21,7 @@ pub mod watcher;
 
 pub use error::{GitError, GitErrorKind, Result};
 pub use model::*;
-pub use watcher::RepoWatcher;
+pub use watcher::{RepoWatcher, WatcherState};
 
 use std::path::PathBuf;
 

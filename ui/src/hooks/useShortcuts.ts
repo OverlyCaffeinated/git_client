@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { isShortcutEnabled, type ShortcutHostKind } from './shortcutPolicy';
 
 export interface ShortcutHandlers {
   onOpen?: () => void;
@@ -54,21 +55,36 @@ function isEditableTarget(target: EventTarget | null): boolean {
  * e.g. when a modal or shortcuts overlay is open) every shortcut except Esc is
  * suppressed so background actions cannot fire behind a dialog. Esc remains
  * active so the active dialog can still be dismissed.
+ *
+ * `hostKind` selects the shortcut policy. In a VS Code webview, Mod-based
+ * single-key chords owned by the workbench are ignored entirely (no
+ * `preventDefault`, so VS Code still handles them), while the safe navigation,
+ * '?', Esc and Mod+Enter shortcuts keep working. Tauri defaults to the original,
+ * unrestricted behavior.
  */
-export function useShortcuts(handlers: ShortcutHandlers, enabled = true): void {
+export function useShortcuts(
+  handlers: ShortcutHandlers,
+  enabled = true,
+  hostKind: ShortcutHostKind = 'tauri',
+): void {
   const handlersRef = useRef(handlers);
   handlersRef.current = handlers;
+  const hostKindRef = useRef(hostKind);
+  hostKindRef.current = hostKind;
   const isMac = useRef(detectMac()).current;
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       const current = handlersRef.current;
+      const host = hostKindRef.current;
 
       // Esc works everywhere, including inside fields and while shortcuts
       // are otherwise disabled, so a modal can always be dismissed.
       if (event.key === 'Escape') {
-        current.onEscape?.();
-        return;
+        if (isShortcutEnabled(host, 'escape')) {
+          current.onEscape?.();
+          return;
+        }
       }
 
       // A modal (e.g. shortcuts cheat sheet or branch dialog) owns the keyboard while open.
@@ -84,30 +100,37 @@ export function useShortcuts(handlers: ShortcutHandlers, enabled = true): void {
       if (mod && !event.shiftKey && !event.altKey && !(isMac ? event.ctrlKey : event.metaKey)) {
         switch (event.key.toLowerCase()) {
           case 'o':
+            if (!isShortcutEnabled(host, 'open')) break;
             event.preventDefault();
             current.onOpen?.();
             return;
           case 'r':
+            if (!isShortcutEnabled(host, 'refresh')) break;
             event.preventDefault();
             current.onRefresh?.();
             return;
           case 'b':
+            if (!isShortcutEnabled(host, 'newBranch')) break;
             event.preventDefault();
             current.onNewBranch?.();
             return;
           case 'enter':
+            if (!isShortcutEnabled(host, 'commit')) break;
             event.preventDefault();
             current.onCommit?.();
             return;
           case 'h':
+            if (!isShortcutEnabled(host, 'jumpHead')) break;
             event.preventDefault();
             current.onJumpHead?.();
             return;
           case 't':
+            if (!isShortcutEnabled(host, 'newTab')) break;
             event.preventDefault();
             current.onNewTab?.();
             return;
           case 'w':
+            if (!isShortcutEnabled(host, 'closeTab')) break;
             event.preventDefault();
             current.onCloseTab?.();
             return;
@@ -117,23 +140,29 @@ export function useShortcuts(handlers: ShortcutHandlers, enabled = true): void {
       }
 
       if (!event.ctrlKey && !event.metaKey && !event.altKey && (event.key === '?' || (event.key === '/' && event.shiftKey))) {
-        event.preventDefault();
-        current.onToggleShortcuts?.();
-        return;
+        if (isShortcutEnabled(host, 'toggleShortcuts')) {
+          event.preventDefault();
+          current.onToggleShortcuts?.();
+          return;
+        }
       }
 
       // On macOS `mod` is Cmd only; check Ctrl explicitly as well so Ctrl+J /
       // Ctrl+K (browser downloads / search) never move the commit selection.
       if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
         if (event.key === 'ArrowDown' || event.key.toLowerCase() === 'j') {
-          event.preventDefault();
-          current.onNavigate?.(1);
-          return;
+          if (isShortcutEnabled(host, 'navigateDown')) {
+            event.preventDefault();
+            current.onNavigate?.(1);
+            return;
+          }
         }
         if (event.key === 'ArrowUp' || event.key.toLowerCase() === 'k') {
-          event.preventDefault();
-          current.onNavigate?.(-1);
-          return;
+          if (isShortcutEnabled(host, 'navigateUp')) {
+            event.preventDefault();
+            current.onNavigate?.(-1);
+            return;
+          }
         }
       }
     };
