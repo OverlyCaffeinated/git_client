@@ -14,6 +14,7 @@ import * as vscode from 'vscode';
 import { randomBytes } from 'node:crypto';
 import { existsSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { resolveRepoFile } from './pathSafety';
 import { RpcClient } from './rpcClient';
 
 const VIEW_TYPE = 'overlyCaffeinatedGit.client';
@@ -260,9 +261,20 @@ export class GitClientPanel {
 
   private async openFile(message: Record<string, unknown>): Promise<void> {
     const { repoPath, relativePath } = message;
-    if (typeof repoPath !== 'string' || typeof relativePath !== 'string') return;
+    // Reject traversal (../), absolute paths and malformed messages before any
+    // VS Code API call — the webview must only open files inside the repo root.
+    const filePath =
+      typeof repoPath === 'string' && typeof relativePath === 'string'
+        ? resolveRepoFile(repoPath, relativePath)
+        : null;
+    if (!filePath) {
+      void vscode.window.showWarningMessage(
+        `${VIEW_TITLE}: refused to open a file outside the repository.`,
+      );
+      return;
+    }
     try {
-      const uri = vscode.Uri.joinPath(vscode.Uri.file(repoPath), relativePath);
+      const uri = vscode.Uri.file(filePath);
       const document = await vscode.workspace.openTextDocument(uri);
       const editor = await vscode.window.showTextDocument(document);
       if (typeof message.line === 'number' && message.line > 0) {

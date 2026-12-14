@@ -16,11 +16,13 @@ ui/.vite/
 *.local
 ui/tests/.graphWindow.test.cjs
 ui/tests/.hostVscode.test.cjs
+ui/tests/.shortcuts.test.cjs
 
 # VS Code extension build output (generated from ui/dist-vscode)
 vscode-ext/dist/
 vscode-ext/media/
 vscode-ext/tests/.rpcClient.test.cjs
+vscode-ext/tests/.pathSafety.test.cjs
 
 # Tauri generated files (icons/config are source; gen/ is regenerated)
 src-tauri/gen/

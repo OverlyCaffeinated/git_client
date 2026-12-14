@@ -425,7 +425,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
 
         {(files.length > 0 || loading) && (
           <div style={{ maxHeight: 360, overflow: 'auto', border: '1px solid var(--border, #30363d)', borderRadius: 6 }}>
-            <DiffView files={visibleFiles} loading={loading} />
+            <DiffView files={visibleFiles} loading={loading} repoPath={snapshot.path} />
           </div>
         )}
       </section>

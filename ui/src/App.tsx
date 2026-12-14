@@ -765,6 +765,7 @@ export default function App() {
       onNavigate: moveSelection,
     },
     !modalsOpen,
+    host.kind,
   );
 
   return (
@@ -914,7 +915,7 @@ export default function App() {
                       </button>
                     </div>
                   )}
-                  <DiffView files={visibleWorkingDiff} loading={diffLoading} />
+                  <DiffView files={visibleWorkingDiff} loading={diffLoading} repoPath={repoPath} />
                 </div>
               )}
             </div>
@@ -927,7 +928,7 @@ export default function App() {
       )}
 
       <ErrorToasts toasts={toasts} onDismiss={dismissToast} />
-      <ShortcutsOverlay open={shortcutsOpen} onClose={closeShortcuts} />
+      <ShortcutsOverlay open={shortcutsOpen} onClose={closeShortcuts} hostKind={host.kind} />
       {fullDiff && (
         <FullDiffModal
           open
@@ -935,6 +936,7 @@ export default function App() {
           subtitle={fullDiffSubtitle}
           files={fullDiff.kind === 'working' ? workingDiff : fullDiffFiles}
           loading={fullDiff.kind === 'working' ? diffLoading : fullDiffLoading}
+          repoPath={repoPath}
           initialPath={fullDiffInitialPath}
           onClose={closeFullDiff}
         />

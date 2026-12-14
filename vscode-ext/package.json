@@ -38,7 +38,7 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "esbuild tests/rpcClient.test.ts --bundle --platform=node --format=cjs --outfile=tests/.rpcClient.test.cjs --log-level=error && node tests/.rpcClient.test.cjs",
+    "test": "esbuild tests/rpcClient.test.ts --bundle --platform=node --format=cjs --outfile=tests/.rpcClient.test.cjs --log-level=error && node tests/.rpcClient.test.cjs && esbuild tests/pathSafety.test.ts --bundle --platform=node --format=cjs --outfile=tests/.pathSafety.test.cjs --log-level=error && node tests/.pathSafety.test.cjs",
     "vscode:prepublish": "npm run build",
     "package": "npm run build"
   },
