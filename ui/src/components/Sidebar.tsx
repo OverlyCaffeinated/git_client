@@ -1,5 +1,11 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { RepoSnapshot } from '../types';
+import {
+  buildLocalBranchTree,
+  buildRemoteBranchTree,
+  collectActiveAncestors,
+  flattenTree,
+} from './branchTree';
 
 export interface SidebarProps {
   snapshot: RepoSnapshot;
@@ -88,9 +94,54 @@ function ShowMore({ remaining, onClick }: { remaining: number; onClick(): void }
   );
 }
 
+/** Indent nested folders/leaves by 14px per level on top of the base padding. */
+const indentFor = (depth: number): number => 8 + depth * 14;
+
+interface RefFolderProps {
+  name: string;
+  fullPath: string;
+  count: number;
+  hasActiveDescendant: boolean;
+  isOpen: boolean;
+  depth: number;
+  onToggle(): void;
+}
+
+function RefFolder({
+  name,
+  fullPath,
+  count,
+  hasActiveDescendant,
+  isOpen,
+  depth,
+  onToggle,
+}: RefFolderProps) {
+  return (
+    <button
+      type="button"
+      className="ref-folder"
+      aria-expanded={isOpen}
+      title={fullPath}
+      style={{ paddingLeft: indentFor(depth) }}
+      onClick={onToggle}
+    >
+      <span className="ref-folder-chevron" aria-hidden="true">{isOpen ? '▾' : '▸'}</span>
+      <span className="ref-folder-name">{name}</span>
+      {!isOpen && hasActiveDescendant && (
+        <span className="ref-folder-active" title="Checked-out branch inside">✓</span>
+      )}
+      <span className="ref-folder-count">{count}</span>
+    </button>
+  );
+}
+
 interface RefRowProps {
+  /** Short name shown in the row (leaf segment for grouped branches). */
   label: string;
   icon: string;
+  /** Full ref name used for the tooltip; defaults to `label`. */
+  title?: string;
+  depth?: number;
   active?: boolean;
   selected?: boolean;
   badges?: ReactNode;
@@ -107,6 +158,8 @@ interface RefRowProps {
 function RefRow({
   label,
   icon,
+  title,
+  depth = 0,
   active = false,
   selected = false,
   badges,
@@ -119,9 +172,11 @@ function RefRow({
   onDelete,
   onMenu,
 }: RefRowProps) {
+  const rowTitle = title ?? label;
   return (
     <div
       className={`ref-row${active ? ' ref-row--active' : ''}${selected ? ' ref-row--selected' : ''}${hash ? '' : ' ref-row--empty'}`}
+      style={{ paddingLeft: indentFor(depth) }}
       onClick={() => hash && onSelect(hash)}
       onContextMenu={(event) => {
         event.preventDefault();
@@ -130,7 +185,7 @@ function RefRow({
         event.stopPropagation();
         onMenu(event.clientX, event.clientY);
       }}
-      title={hash ? `${label} — click to inspect ${hash.slice(0, 8)}` : label}
+      title={hash ? `${rowTitle} — click to inspect ${hash.slice(0, 8)}` : rowTitle}
     >
       <span className="ref-icon" aria-hidden="true">{icon}</span>
       <span className="ref-name">{label}</span>
@@ -179,6 +234,14 @@ function RefRow({
   );
 }
 
+/** Folder keys whose active branch should be revealed on open / repo switch. */
+function initialExpandedFolders(snapshot: RepoSnapshot): Set<string> {
+  return new Set([
+    ...collectActiveAncestors(buildLocalBranchTree(snapshot.branches ?? [])),
+    ...collectActiveAncestors(buildRemoteBranchTree(snapshot.remoteBranches ?? [])),
+  ]);
+}
+
 export function Sidebar({
   snapshot,
   selectedHash,
@@ -202,9 +265,14 @@ export function Sidebar({
     tags: (snapshot.tags?.length ?? 0) <= AUTO_COLLAPSE_ABOVE,
   }));
 
-  // A different repository (or reopening this tab) gets fresh sections: big
-  // remote/tag lists start closed so the sidebar never mounts tens of thousands
-  // of rows on first paint.
+  // Only the ancestors of the checked-out branch start open; everything else
+  // is collapsed so large prefixed lists don't mount thousands of rows.
+  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() =>
+    initialExpandedFolders(snapshot),
+  );
+
+  // A different repository (or reopening this tab) gets fresh sections and
+  // folder state, re-expanding the new repo's active branch ancestors.
   useEffect(() => {
     if (prevRepoRef.current === repoKey) return;
     prevRepoRef.current = repoKey;
@@ -214,7 +282,8 @@ export function Sidebar({
       tags: (snapshot.tags?.length ?? 0) <= AUTO_COLLAPSE_ABOVE,
     });
     setLimits(initialLimits());
-  }, [repoKey, snapshot.remoteBranches, snapshot.tags]);
+    setExpandedFolders(initialExpandedFolders(snapshot));
+  }, [repoKey, snapshot.branches, snapshot.remoteBranches, snapshot.tags]);
 
   useEffect(() => {
     if (!menu) return;
@@ -247,6 +316,10 @@ export function Sidebar({
     [snapshot.tags, deferredFilter],
   );
 
+  // Memoize tree construction on the (filtered) ref arrays.
+  const localTree = useMemo(() => buildLocalBranchTree(localBranches), [localBranches]);
+  const remoteTree = useMemo(() => buildRemoteBranchTree(remoteBranches), [remoteBranches]);
+
   const hasAnyRefs =
     (snapshot.branches?.length ?? 0) +
       (snapshot.remoteBranches?.length ?? 0) +
@@ -258,8 +331,30 @@ export function Sidebar({
   // preferences are untouched and return when the filter is cleared.
   const hasFilter = deferredFilter.trim().length > 0;
 
+  // Flatten only rows that are currently visible. Collapsed folders contribute
+  // just their own row; while filtering, every folder with matches opens
+  // temporarily via derived state (the saved map is never overwritten).
+  const localRows = useMemo(
+    () => flattenTree(localTree, expandedFolders, { expandAll: hasFilter }),
+    [localTree, expandedFolders, hasFilter],
+  );
+  const remoteRows = useMemo(
+    () => flattenTree(remoteTree, expandedFolders, { expandAll: hasFilter }),
+    [remoteTree, expandedFolders, hasFilter],
+  );
+
   const toggle = (key: keyof typeof sections) =>
     setSections((prev) => ({ ...prev, [key]: !prev[key] }));
+
+  // Toggling one folder leaves every descendant's saved state untouched, so
+  // collapsing and reopening a parent restores the child folders exactly.
+  const toggleFolder = (key: string) =>
+    setExpandedFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
 
   const openMenu = (
     event: { clientX: number; clientY: number },
@@ -300,45 +395,55 @@ export function Sidebar({
               open={sections.local}
               onToggle={() => toggle('local')}
             >
-              {localBranches.slice(0, limits.local).map((branch) => {
-                // tipHash is already O(1) on the ref — no decoration scan.
-                const hash = branch.tipHash;
-                const badges = (
-                  <>
-                    {branch.ahead > 0 && <span className="ref-badge ahead">↑{branch.ahead}</span>}
-                    {branch.behind > 0 && <span className="ref-badge behind">↓{branch.behind}</span>}
-                  </>
-                );
-                return (
+              {localRows.slice(0, limits.local).map(({ node, depth }) =>
+                node.kind === 'folder' ? (
+                  <RefFolder
+                    key={node.key}
+                    name={node.name}
+                    fullPath={node.path}
+                    count={node.count}
+                    hasActiveDescendant={node.hasActiveDescendant}
+                    isOpen={hasFilter || expandedFolders.has(node.key)}
+                    depth={depth}
+                    onToggle={() => toggleFolder(node.key)}
+                  />
+                ) : (
                   <RefRow
-                    key={`local-${branch.name}`}
-                    label={branch.name}
+                    key={node.key}
+                    label={node.name}
+                    title={node.fullName}
+                    depth={depth}
                     icon="⑂"
-                    active={branch.isActive}
-                    selected={hash !== null && hash === selectedHash}
-                    badges={badges}
-                    hash={hash}
-                    canCheckout={!branch.isActive}
-                    canDelete={!branch.isActive}
+                    active={node.branch.isActive}
+                    selected={node.branch.tipHash !== null && node.branch.tipHash === selectedHash}
+                    badges={(
+                      <>
+                        {node.branch.ahead > 0 && <span className="ref-badge ahead">↑{node.branch.ahead}</span>}
+                        {node.branch.behind > 0 && <span className="ref-badge behind">↓{node.branch.behind}</span>}
+                      </>
+                    )}
+                    hash={node.branch.tipHash}
+                    canCheckout={!node.branch.isActive}
+                    canDelete={!node.branch.isActive}
                     onSelect={onSelect}
-                    onCheckout={() => onCheckout(branch.name)}
+                    onCheckout={() => onCheckout(node.branch.name)}
                     onNewBranch={onNewBranch}
-                    onDelete={() => onDelete(branch.name)}
+                    onDelete={() => onDelete(node.branch.name)}
                     onMenu={(x, y) =>
                       openMenu(
                         { clientX: x, clientY: y },
-                        branch.name,
-                        branch.isActive ? null : branch.name,
-                        branch.isActive ? null : branch.name,
-                        hash ?? branch.name,
+                        node.branch.name,
+                        node.branch.isActive ? null : node.branch.name,
+                        node.branch.isActive ? null : node.branch.name,
+                        node.branch.tipHash ?? node.branch.name,
                       )
                     }
                   />
-                );
-              })}
-              {localBranches.length > limits.local && (
+                ),
+              )}
+              {localRows.length > limits.local && (
                 <ShowMore
-                  remaining={localBranches.length - limits.local}
+                  remaining={localRows.length - limits.local}
                   onClick={() => setLimits((prev) => ({ ...prev, local: prev.local + REF_WINDOW }))}
                 />
               )}
@@ -351,36 +456,48 @@ export function Sidebar({
               open={sections.remote || (hasFilter && remoteBranches.length > 0)}
               onToggle={() => toggle('remote')}
             >
-              {remoteBranches.slice(0, limits.remote).map((branch) => {
-                const hash = branch.tipHash;
-                return (
+              {remoteRows.slice(0, limits.remote).map(({ node, depth }) =>
+                node.kind === 'folder' ? (
+                  <RefFolder
+                    key={node.key}
+                    name={node.name}
+                    fullPath={node.path}
+                    count={node.count}
+                    hasActiveDescendant={node.hasActiveDescendant}
+                    isOpen={hasFilter || expandedFolders.has(node.key)}
+                    depth={depth}
+                    onToggle={() => toggleFolder(node.key)}
+                  />
+                ) : (
                   <RefRow
-                    key={`remote-${branch.fullName}`}
-                    label={branch.fullName}
+                    key={node.key}
+                    label={node.name}
+                    title={node.fullName}
+                    depth={depth}
                     icon="◎"
-                    selected={hash !== null && hash === selectedHash}
-                    hash={hash}
+                    selected={node.branch.tipHash !== null && node.branch.tipHash === selectedHash}
+                    hash={node.branch.tipHash}
                     canCheckout
                     canDelete={false}
                     onSelect={onSelect}
-                    onCheckout={() => onCheckout(branch.fullName)}
+                    onCheckout={() => onCheckout(node.branch.fullName)}
                     onNewBranch={onNewBranch}
                     onDelete={() => undefined}
                     onMenu={(x, y) =>
                       openMenu(
                         { clientX: x, clientY: y },
-                        branch.fullName,
-                        branch.fullName,
+                        node.branch.fullName,
+                        node.branch.fullName,
                         null,
-                        hash ?? branch.fullName,
+                        node.branch.tipHash ?? node.branch.fullName,
                       )
                     }
                   />
-                );
-              })}
-              {remoteBranches.length > limits.remote && (
+                ),
+              )}
+              {remoteRows.length > limits.remote && (
                 <ShowMore
-                  remaining={remoteBranches.length - limits.remote}
+                  remaining={remoteRows.length - limits.remote}
                   onClick={() => setLimits((prev) => ({ ...prev, remote: prev.remote + REF_WINDOW }))}
                 />
               )}
