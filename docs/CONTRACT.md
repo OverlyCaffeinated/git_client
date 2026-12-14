@@ -503,6 +503,31 @@ sees them.
 | extension → webview | `{ type: 'openDirectoryDialogResult', id, ok, path }` | `path: null` means cancelled; `ok: false` may carry `error`. |
 | webview → extension | `{ type: 'openFileInEditor', repoPath, relativePath, line? }` | No reply required. |
 | extension → webview | `{ type: 'hostEvent', event: { type: 'workspaceFolders', folders } }` | A bare `{ type: 'workspaceFolders', folders }` is also accepted. The store opens each folder in a tab and deduplicates replays. |
+| extension → webview | `{ type: 'hostEvent', event: { type: 'config', config } }` | Pushed on `{ type: 'ready' }` and on `onDidChangeConfiguration`. Bare `{ type: 'config', config }` is also accepted. Replayed to late subscribers. |
+| extension → webview | `{ type: 'hostEvent', event: { type: 'visibility', visible } }` | Pushed on `{ type: 'ready' }` and on `panel.onDidChangeViewState`. The store pauses polling while hidden. Replayed to late subscribers. |
+| webview → extension | `{ type: 'openSettings' }` | Ask the extension to run `workbench.action.openSettings` for the `overlyCaffeinatedGit` section. No reply required. |
+
+### GIT-65 lightweight configuration
+
+The VS Code manifest contributes three settings under the `overlyCaffeinatedGit`
+namespace; the shared UI reads the same values from Tauri host storage:
+
+- `overlyCaffeinatedGit.pageSize` — `number`, default `1000`, range `100..5000`.
+- `overlyCaffeinatedGit.pollIntervalSeconds` — `number`, default `5`, range
+  `0..300`; `0` disables auto-refresh.
+- `overlyCaffeinatedGit.defaultHistoryScope` — `"currentBranch"` or
+  `"allBranches"`, default `"currentBranch"`. The wire/UI scope name for
+  `"allBranches"` is `"allRefs"` (see `HistoryScope` above).
+
+The config event's `config` object uses the setting keys directly:
+`{ pageSize, pollIntervalSeconds, defaultHistoryScope }`. Tauri persists the
+same preferences through `HostBridge.setStoredValue`, read back on startup.
+Polling touches only the active tab, is suppressed while `document.hidden` or
+the VS Code webview is hidden, and switching tabs runs a single
+`check_external_changes` that reloads only when it reports a real change.
+`RepoWatcher` caches its resolved git/common dirs after the first fingerprint
+and uses a bounded fingerprint (no recursive loose-ref reads), so steady-state
+polls spawn no `git rev-parse` subprocesses.
 
 Webview persistence uses `vscode.getState()`/`setState()` (all UI keys live in
 one state object) because `localStorage` is blocked in VS Code webviews. The

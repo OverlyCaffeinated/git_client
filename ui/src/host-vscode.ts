@@ -6,14 +6,17 @@
  *
  *   { type: 'ready' }                                -> extension
  *   { type: 'rpc', id, method, params }              -> extension
+ *   { type: 'openSettings' }                         -> extension
  *   { type: 'rpcResult', id, ok, result | error }    <- extension
+ *   { type: 'hostEvent', event: { type: 'config', config } }      <- extension
+ *   { type: 'hostEvent', event: { type: 'visibility', visible } } <- extension
  *
  * The failure payload is the exact serialized `GitError` from `git-core`; it
  * is rejected as-is so the shared UI can render its friendly/hint/details
  * fields exactly as the desktop host does.
  */
 import type { GitError } from './types';
-import type { HostBridge, HostEvent } from './host';
+import type { HostBridge, HostConfig, HostEvent } from './host';
 
 /** Minimal subset of the VS Code Webview API used by the UI. */
 export interface VsCodeApi {
@@ -64,6 +67,24 @@ function messageData(value: unknown): Record<string, unknown> | null {
   return null;
 }
 
+/** Copy only the recognized, finite numeric config fields from a host event. */
+function configFrom(value: Record<string, unknown>): HostConfig {
+  const config: HostConfig = {};
+  if (typeof value.pageSize === 'number' && Number.isFinite(value.pageSize)) {
+    config.pageSize = value.pageSize;
+  }
+  if (
+    typeof value.pollIntervalSeconds === 'number' &&
+    Number.isFinite(value.pollIntervalSeconds)
+  ) {
+    config.pollIntervalSeconds = value.pollIntervalSeconds;
+  }
+  if (typeof value.defaultHistoryScope === 'string') {
+    config.defaultHistoryScope = value.defaultHistoryScope;
+  }
+  return config;
+}
+
 /**
  * Accept the documented `{ type: 'hostEvent', event: ... }` envelope as well
  * as a bare `{ type: 'workspaceFolders', folders }` message so the extension
@@ -72,14 +93,29 @@ function messageData(value: unknown): Record<string, unknown> | null {
 function hostEventFrom(data: Record<string, unknown>): HostEvent | null {
   const candidate =
     data.type === 'hostEvent' && isRecord(data.event) ? data.event : data;
-  const type = candidate.type;
-  if (type !== 'workspaceFolders' && type !== 'initialWorkspaceFolders') return null;
-  const rawFolders = candidate.folders ?? candidate.paths;
-  if (!Array.isArray(rawFolders)) return null;
-  const folders = rawFolders
-    .filter((folder): folder is string => typeof folder === 'string' && folder.trim().length > 0)
-    .map((folder) => folder.trim());
-  return { type: 'workspaceFolders', folders };
+  if (candidate.type === 'workspaceFolders' || candidate.type === 'initialWorkspaceFolders') {
+    const rawFolders = candidate.folders ?? candidate.paths;
+    if (!Array.isArray(rawFolders)) return null;
+    const folders = rawFolders
+      .filter(
+        (folder): folder is string =>
+          typeof folder === 'string' && folder.trim().length > 0,
+      )
+      .map((folder) => folder.trim());
+    return { type: 'workspaceFolders', folders };
+  }
+  if (candidate.type === 'visibility') {
+    return typeof candidate.visible === 'boolean'
+      ? { type: 'visibility', visible: candidate.visible }
+      : null;
+  }
+  if (candidate.type === 'config' && isRecord(candidate.config)) {
+    const config = configFrom(candidate.config);
+    // Ignore an event with no recognized fields so a malformed message cannot
+    // reset the UI's effective config to an empty object.
+    return Object.keys(config).length > 0 ? { type: 'config', config } : null;
+  }
+  return null;
 }
 
 /**
@@ -100,11 +136,17 @@ export function createVsCodeHost(options: VsCodeHostOptions = {}): HostBridge {
   const pendingRpc = new Map<number, PendingRequest>();
   const pendingDialogs = new Map<number, PendingRequest>();
   const listeners = new Set<(event: HostEvent) => void>();
-  let lastWorkspaceFolders: HostEvent | null = null;
+  let lastWorkspaceFolders: Extract<HostEvent, { type: 'workspaceFolders' }> | undefined;
+  let lastConfig: Extract<HostEvent, { type: 'config' }> | undefined;
+  let lastVisibility: Extract<HostEvent, { type: 'visibility' }> | undefined;
   let nextId = 1;
 
   const emit = (event: HostEvent): void => {
+    // All host events are replayable: the extension pushes them on `{ ready }`
+    // which can arrive before React mounts a subscriber.
     if (event.type === 'workspaceFolders') lastWorkspaceFolders = event;
+    else if (event.type === 'config') lastConfig = event;
+    else lastVisibility = event;
     for (const listener of listeners) listener(event);
   };
 
@@ -210,8 +252,11 @@ export function createVsCodeHost(options: VsCodeHostOptions = {}): HostBridge {
 
     subscribeHostEvents(listener: (event: HostEvent) => void): () => void {
       listeners.add(listener);
-      // The extension may push folders before React has mounted: replay them.
+      // The extension may push folders/config/visibility before React has
+      // mounted: replay every known event so a late subscriber sees them.
       if (lastWorkspaceFolders) listener(lastWorkspaceFolders);
+      if (lastConfig) listener(lastConfig);
+      if (lastVisibility) listener(lastVisibility);
       return () => {
         listeners.delete(listener);
       };
@@ -228,6 +273,10 @@ export function createVsCodeHost(options: VsCodeHostOptions = {}): HostBridge {
         relativePath,
         ...(line === undefined ? {} : { line }),
       });
+    },
+
+    openSettings(): void {
+      post({ type: 'openSettings' });
     },
   };
 }
@@ -260,6 +309,9 @@ export const host: HostBridge = {
   },
   openFileInEditor(repoPath: string, relativePath: string, line?: number): Promise<void> {
     return instance().openFileInEditor?.(repoPath, relativePath, line) ?? Promise.resolve();
+  },
+  openSettings(): void {
+    instance().openSettings?.();
   },
 };
 

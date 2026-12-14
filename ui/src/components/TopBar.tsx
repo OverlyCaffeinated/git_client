@@ -32,13 +32,34 @@ export function TopBar({
   onPush,
   syncing = null,
 }: TopBarProps) {
-  const { repoPath, openRepo, loading, historyScope, setHistoryScope } = useApp();
+  const {
+    repoPath,
+    openRepo,
+    loading,
+    historyScope,
+    setHistoryScope,
+    config,
+    setConfig,
+    openHostSettings,
+  } = useApp();
   const [pathInput, setPathInput] = useState(repoPath ?? snapshot?.path ?? '');
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const pathInputRef = useRef<HTMLInputElement | null>(null);
+  const settingsRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setPathInput(repoPath ?? snapshot?.path ?? '');
   }, [repoPath, snapshot?.path]);
+
+  // Dismiss the settings popover when clicking anywhere outside it.
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!settingsRef.current?.contains(event.target as Node)) setSettingsOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+  }, [settingsOpen]);
 
   const head = snapshot?.head;
   const headText = !head || head.unborn
@@ -221,6 +242,93 @@ export function TopBar({
         >
           <span aria-hidden="true">↻</span> Refresh
         </button>
+        <div className="settings-wrap" ref={settingsRef}>
+          <button
+            className="btn btn--icon"
+            type="button"
+            onClick={() => setSettingsOpen((open) => !open)}
+            aria-expanded={settingsOpen}
+            aria-label="Settings"
+            title="Settings: auto-refresh, interval, page size and default scope"
+          >
+            ⚙
+          </button>
+          {settingsOpen && (
+            <div
+              className="settings-popover"
+              role="dialog"
+              aria-label="Settings"
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') setSettingsOpen(false);
+              }}
+            >
+              <div className="settings-title">Settings</div>
+              <label className="settings-row">
+                <span>Auto-refresh</span>
+                <input
+                  type="checkbox"
+                  checked={config.autoRefresh}
+                  onChange={(event) => setConfig({ autoRefresh: event.target.checked })}
+                />
+              </label>
+              <label className="settings-row">
+                <span>Interval (seconds)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={300}
+                  step={1}
+                  value={config.pollIntervalSeconds}
+                  onChange={(event) =>
+                    setConfig({ pollIntervalSeconds: Number(event.target.value) })
+                  }
+                />
+              </label>
+              <label className="settings-row">
+                <span>Page size</span>
+                <input
+                  type="number"
+                  min={100}
+                  max={5000}
+                  step={100}
+                  value={config.pageSize}
+                  onChange={(event) => setConfig({ pageSize: Number(event.target.value) })}
+                />
+              </label>
+              <label className="settings-row">
+                <span>Default scope</span>
+                <select
+                  value={config.defaultScope === 'allRefs' ? 'allBranches' : 'currentBranch'}
+                  onChange={(event) =>
+                    setConfig({
+                      defaultScope:
+                        event.target.value === 'allBranches' ? 'allRefs' : 'currentBranch',
+                    })
+                  }
+                >
+                  <option value="currentBranch">Current branch</option>
+                  <option value="allBranches">All branches</option>
+                </select>
+              </label>
+              {openHostSettings && (
+                <button
+                  className="btn btn--ghost btn--small"
+                  type="button"
+                  onClick={openHostSettings}
+                >
+                  Open VS Code Settings
+                </button>
+              )}
+              <button
+                className="btn btn--small"
+                type="button"
+                onClick={() => setSettingsOpen(false)}
+              >
+                Done
+              </button>
+            </div>
+          )}
+        </div>
         <button
           className="btn btn--icon"
           type="button"

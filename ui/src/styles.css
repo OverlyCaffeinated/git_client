@@ -504,6 +504,36 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 .sync-badge--ahead { background: var(--green-soft); color: var(--green); }
 .sync-badge--behind { background: var(--amber-soft); color: var(--amber); }
 
+/* Settings popover (GIT-65): lightweight preferences anchored to the gear. */
+.settings-wrap { position: relative; display: inline-flex; }
+.settings-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  width: 232px;
+  padding: 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-panel, #131b25);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+}
+.settings-title { font-size: 12px; font-weight: 650; color: var(--text); }
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+.settings-row input[type="number"] { width: 78px; padding: 4px 6px; font-size: 11px; }
+.settings-row select { padding: 4px 6px; font-size: 11px; }
+.settings-popover .btn { justify-content: center; }
+
 @media (max-width: 960px) {
   .topbar-git-actions { gap: 4px; }
   .topbar-git-actions .btn { padding: 5px 8px; }

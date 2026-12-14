@@ -25,6 +25,71 @@ export type DetailTab = 'inspector' | 'changes';
 /** Page size for a freshly opened repository (the backend clamps to 5000). */
 export const DEFAULT_HISTORY_LIMIT = 1000;
 export const MAX_HISTORY_LIMIT = 5000;
+export const MIN_HISTORY_LIMIT = 100;
+/** Seconds between external-change polls; 0 disables auto-refresh (GIT-65). */
+export const DEFAULT_POLL_INTERVAL_SECONDS = 5;
+export const MAX_POLL_INTERVAL_SECONDS = 300;
+export const SETTINGS_STORAGE_KEY = 'git.settings.config';
+
+/** User-facing preferences, shared by the VS Code settings and Tauri popover. */
+export interface AppConfig {
+  pageSize: number;
+  pollIntervalSeconds: number;
+  defaultScope: HistoryScope;
+  autoRefresh: boolean;
+}
+
+export const DEFAULT_CONFIG: AppConfig = {
+  pageSize: DEFAULT_HISTORY_LIMIT,
+  pollIntervalSeconds: DEFAULT_POLL_INTERVAL_SECONDS,
+  defaultScope: 'currentBranch',
+  autoRefresh: true,
+};
+
+/** VS Code exposes 'allBranches'; the wire/UI scope is 'allRefs'. */
+function scopeFromHost(value: unknown): HistoryScope | null {
+  if (value === 'allBranches' || value === 'allRefs') return 'allRefs';
+  if (value === 'currentBranch') return 'currentBranch';
+  return null;
+}
+
+function clampNumber(value: unknown, fallback: number, min: number, max: number): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.min(max, Math.max(min, Math.round(value)))
+    : fallback;
+}
+
+/** Coerce a partial (host event or stored JSON) into a valid AppConfig. */
+function parseConfig(value: unknown, base: AppConfig): AppConfig {
+  if (!value || typeof value !== 'object') return base;
+  const raw = value as Record<string, unknown>;
+  const pageSize = clampNumber(
+    raw.pageSize ?? raw.historyLimit,
+    base.pageSize,
+    MIN_HISTORY_LIMIT,
+    MAX_HISTORY_LIMIT,
+  );
+  const pollIntervalSeconds = clampNumber(
+    raw.pollIntervalSeconds ?? raw.interval,
+    base.pollIntervalSeconds,
+    0,
+    MAX_POLL_INTERVAL_SECONDS,
+  );
+  const defaultScope =
+    scopeFromHost(raw.defaultHistoryScope ?? raw.defaultScope) ?? base.defaultScope;
+  const autoRefresh =
+    typeof raw.autoRefresh === 'boolean' ? raw.autoRefresh : base.autoRefresh;
+  return { pageSize, pollIntervalSeconds, defaultScope, autoRefresh };
+}
+
+function loadStoredConfig(): AppConfig {
+  try {
+    const raw = host.getStoredValue(SETTINGS_STORAGE_KEY);
+    return raw ? parseConfig(JSON.parse(raw), DEFAULT_CONFIG) : { ...DEFAULT_CONFIG };
+  } catch {
+    return { ...DEFAULT_CONFIG };
+  }
+}
 
 /** All state that belongs to one open repository tab (GIT-45). */
 export interface RepoTab {
@@ -62,6 +127,12 @@ export interface AppState {
   hasMoreCommits: boolean;
   loadingMore: boolean;
   historyAnchor: string | null;
+  /** Preferences (page size, auto-refresh, interval, default scope). */
+  config: AppConfig;
+  /** Update preferences from the in-app settings popover (persists in-app). */
+  setConfig(patch: Partial<AppConfig>): void;
+  /** Open the host's own settings surface when available (VS Code). */
+  openHostSettings(): void;
   refresh(): Promise<void>;
   /** Refresh a specific tab — mutations must reload the tab they started in. */
   refreshTab(id: string): Promise<void>;
@@ -106,7 +177,7 @@ function makeToast(kind: string, message: string, details?: string): Toast {
   };
 }
 
-function makeTab(): RepoTab {
+function makeTab(config: AppConfig = DEFAULT_CONFIG): RepoTab {
   tabSequence += 1;
   return {
     id: `tab-${tabSequence}`,
@@ -115,8 +186,8 @@ function makeTab(): RepoTab {
     selectedHash: null,
     loading: false,
     detailTab: 'inspector',
-    historyScope: 'currentBranch',
-    historyLimit: DEFAULT_HISTORY_LIMIT,
+    historyScope: config.defaultScope,
+    historyLimit: config.pageSize,
     hasMoreCommits: false,
     loadingMore: false,
     historyAnchor: null,
@@ -201,7 +272,8 @@ function defaultHash(snapshot: RepoSnapshot | null, previous: string | null): st
 const AppContext = createContext<AppState | null>(null);
 
 export function AppProvider({ children }: { children: ReactNode }) {
-  const [tabs, setTabs] = useState<RepoTab[]>(() => [makeTab()]);
+  const [config, setConfigState] = useState<AppConfig>(() => loadStoredConfig());
+  const [tabs, setTabs] = useState<RepoTab[]>(() => [makeTab(config)]);
   const [activeTabId, setActiveTabId] = useState(() => tabs[0].id);
   const [toasts, setToasts] = useState<Toast[]>([]);
 
@@ -210,6 +282,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
   tabsRef.current = tabs;
   const activeTabIdRef = useRef(activeTabId);
   activeTabIdRef.current = activeTabId;
+  const configRef = useRef(config);
+  configRef.current = config;
+  /** VS Code webview visibility; Tauri leaves it at true. */
+  const webviewVisibleRef = useRef(true);
 
   const requestIdRef = useRef<Record<string, number>>({});
   const inFlightRef = useRef<Record<string, number>>({});
@@ -246,6 +322,40 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [updateTab]);
 
   const tabExists = useCallback((id: string) => tabsRef.current.some((tab) => tab.id === id), []);
+
+  /**
+   * Merge preferences (from the popover or a host event). `persist` is false
+   * for host-pushed VS Code settings, which stay authoritative in VS Code;
+   * in-app changes are written through the HostBridge storage seam.
+   */
+  const applyConfig = useCallback((incoming: Partial<AppConfig>, persist = true) => {
+    const previous = configRef.current;
+    const next = parseConfig({ ...previous, ...incoming }, previous);
+    configRef.current = next;
+    setConfigState(next);
+    if (persist) {
+      try {
+        host.setStoredValue(SETTINGS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Storage may be unavailable; the in-memory config still applies.
+      }
+    }
+    // Keep open tabs on the new defaults when they were still using the old
+    // ones (a page depth the user paged to is never overwritten).
+    setTabs((current) =>
+      current.map((tab) => {
+        const historyLimit = tab.historyLimit === previous.pageSize ? next.pageSize : tab.historyLimit;
+        const historyScope = tab.historyScope === previous.defaultScope ? next.defaultScope : tab.historyScope;
+        return historyLimit === tab.historyLimit && historyScope === tab.historyScope
+          ? tab
+          : { ...tab, historyLimit, historyScope };
+      }),
+    );
+  }, []);
+
+  const openHostSettings = useCallback(() => {
+    host.openSettings?.();
+  }, []);
 
   const pushToast = useCallback((kind: string, message: string, details?: string) => {
     setToasts((prev) => [...prev, makeToast(kind, message, details)].slice(-8));
@@ -386,6 +496,41 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [beginRequest, commitTabs, endRequest, invalidateStatus, loadStatus, reportError, tabExists],
   );
 
+  /**
+   * A single cheap external-change check for one tab: refresh only when the
+   * backend reports a real change. Used by polling and by tab/visibility
+   * returns in place of an unconditional full `load()` (GIT-65).
+   */
+  const checkTab = useCallback(
+    async (id: string) => {
+      const tab = tabsRef.current.find((item) => item.id === id);
+      if (!tab?.repoPath || tab.loading || pollInFlightRef.current[id]) return;
+      if ((inFlightRef.current[id] ?? 0) > 0) return;
+      pollInFlightRef.current[id] = true;
+      const requestIdAtStart = requestIdRef.current[id] ?? 0;
+      const path = tab.repoPath;
+      try {
+        const changed = await api.checkExternalChanges(path);
+        if (
+          changed &&
+          tabExists(id) &&
+          (inFlightRef.current[id] ?? 0) === 0 &&
+          requestIdRef.current[id] === requestIdAtStart
+        ) {
+          void load(id, path);
+        }
+      } catch {
+        // A transient watcher error must never break polling or navigation.
+      } finally {
+        if (tabExists(id)) pollInFlightRef.current[id] = false;
+        else delete pollInFlightRef.current[id];
+      }
+    },
+    [load, tabExists],
+  );
+
+  const checkActiveTab = useCallback(() => checkTab(activeTabIdRef.current), [checkTab]);
+
   /** Switch the active tab between HEAD-only and all-refs history (GIT-62). */
   const setHistoryScope = useCallback(
     async (scope: HistoryScope) => {
@@ -525,10 +670,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     (id: string) => {
       if (id === activeTabIdRef.current || !tabExists(id)) return;
       setActiveTabId(id);
-      const tab = tabsRef.current.find((item) => item.id === id);
-      if (tab?.repoPath && !tab.loading) void load(id, tab.repoPath);
+      // Returning to a tab only refreshes if something actually changed.
+      void checkTab(id);
     },
-    [load, tabExists],
+    [checkTab, tabExists],
   );
 
   const closeTab = useCallback(
@@ -546,7 +691,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       delete statusInFlightRef.current[id];
 
       if (current.length === 1) {
-        const fresh = makeTab();
+        const fresh = makeTab(configRef.current);
         setTabs([fresh]);
         setActiveTabId(fresh.id);
         return;
@@ -562,7 +707,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const newTab = useCallback(() => {
-    const tab = makeTab();
+    const tab = makeTab(configRef.current);
     // Update the ref now: callers that create several tabs in one turn (e.g.
     // workspace folder auto-open) must not race on React's async state update.
     commitTabs([...tabsRef.current, tab]);
@@ -647,39 +792,30 @@ export function AppProvider({ children }: { children: ReactNode }) {
     ],
   );
 
-  // Poll every tab with a repository so inactive tabs stay reasonably fresh.
-  // Each tab has its own in-flight and request-order guards.
+  // Poll ONLY the active tab, and only while both the window/document and (in
+  // VS Code) the webview panel are visible. A zero interval or an auto-refresh
+  // toggle disables polling entirely (GIT-65).
   useEffect(() => {
+    const { autoRefresh, pollIntervalSeconds } = config;
+    if (!autoRefresh || pollIntervalSeconds <= 0) return;
     const timer = window.setInterval(() => {
-      for (const tab of tabsRef.current) {
-        if (!tab.repoPath || pollInFlightRef.current[tab.id]) continue;
-        if ((inFlightRef.current[tab.id] ?? 0) > 0) continue;
-        pollInFlightRef.current[tab.id] = true;
-        const requestIdAtStart = requestIdRef.current[tab.id] ?? 0;
-        void api
-          .checkExternalChanges(tab.repoPath)
-          .then((changed) => {
-            if (
-              changed &&
-              tabExists(tab.id) &&
-              (inFlightRef.current[tab.id] ?? 0) === 0 &&
-              requestIdRef.current[tab.id] === requestIdAtStart
-            ) {
-              void load(tab.id, tab.repoPath ?? '');
-            }
-          })
-          .catch(() => {
-            // A transient watcher error must never break the UI.
-          })
-          .finally(() => {
-            // A tab closed mid-poll must not reappear in the bookkeeping map.
-            if (tabExists(tab.id)) pollInFlightRef.current[tab.id] = false;
-            else delete pollInFlightRef.current[tab.id];
-          });
-      }
-    }, 2500);
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (!webviewVisibleRef.current) return;
+      void checkActiveTab();
+    }, pollIntervalSeconds * 1000);
     return () => window.clearInterval(timer);
-  }, [load, tabExists]);
+  }, [config.autoRefresh, config.pollIntervalSeconds, checkActiveTab]);
+
+  // Returning to a visible window/document does one cheap check instead of a
+  // blind full reload, matching the tab-switch and webview-return behaviour.
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVisibility = () => {
+      if (!document.hidden) void checkActiveTab();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [checkActiveTab]);
 
   // The VS Code host pushes its workspace folders on startup. Handle them one
   // at a time: validate first so a non-Git folder never creates a tab or an
@@ -700,7 +836,28 @@ export function AppProvider({ children }: { children: ReactNode }) {
     };
 
     const unsubscribe = host.subscribeHostEvents((event) => {
-      if (event.type !== 'workspaceFolders' || disposed) return;
+      if (disposed) return;
+
+      if (event.type === 'config') {
+        const incoming: Partial<AppConfig> = {};
+        if (typeof event.config.pageSize === 'number') incoming.pageSize = event.config.pageSize;
+        if (typeof event.config.pollIntervalSeconds === 'number') {
+          incoming.pollIntervalSeconds = event.config.pollIntervalSeconds;
+        }
+        const scope = scopeFromHost(event.config.defaultHistoryScope);
+        if (scope) incoming.defaultScope = scope;
+        // VS Code settings are authoritative; don't write them back to state.
+        applyConfig(incoming, false);
+        return;
+      }
+
+      if (event.type === 'visibility') {
+        webviewVisibleRef.current = event.visible;
+        if (event.visible) void checkActiveTab();
+        return;
+      }
+
+      if (event.type !== 'workspaceFolders') return;
 
       void (async () => {
         let firstTabId: string | null = null;
@@ -746,7 +903,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           if (empty) {
             tabId = empty.id;
           } else {
-            const fresh = makeTab();
+            const fresh = makeTab(configRef.current);
             commitTabs([...tabsRef.current, fresh]);
             tabId = fresh.id;
           }
@@ -784,7 +941,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       disposed = true;
       unsubscribe();
     };
-  }, [commitTabs, invalidateStatus, loadStatus]);
+  }, [applyConfig, checkActiveTab, commitTabs, invalidateStatus, loadStatus]);
 
   const value = useMemo<AppState>(
     () => ({
@@ -802,6 +959,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       hasMoreCommits: activeTab.hasMoreCommits,
       loadingMore: activeTab.loadingMore,
       historyAnchor: activeTab.historyAnchor,
+      config,
+      setConfig: applyConfig,
+      openHostSettings,
       refresh,
       refreshTab,
       applyStatus,
@@ -823,6 +983,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       activeTabId,
       activeTab,
       toasts,
+      config,
+      applyConfig,
+      openHostSettings,
       refresh,
       refreshTab,
       applyStatus,

@@ -14,7 +14,14 @@ import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { GitClientPanel } from '../src/webviewPanel';
 import type { RpcClient } from '../src/rpcClient';
-import { Uri, window, workspace, type FakePanel, type FakeWebview } from './vscodeMock';
+import {
+  commands,
+  Uri,
+  window,
+  workspace,
+  type FakePanel,
+  type FakeWebview,
+} from './vscodeMock';
 
 const tempRoots: string[] = [];
 
@@ -88,7 +95,7 @@ test('asset URIs use the directory findAssets actually discovered', () => {
   GitClientPanel.disposeCurrent();
 });
 
-test('workspace folders are pushed only on the UI ready message', async () => {
+test('ready pushes workspace folders, config and visibility (no startup retries)', async () => {
   GitClientPanel.disposeCurrent();
   const view = show(makeExtension(true)).webview;
 
@@ -98,6 +105,73 @@ test('workspace folders are pushed only on the UI ready message', async () => {
   await Promise.resolve();
   assert.deepEqual(view.posted, [
     { type: 'hostEvent', event: { type: 'workspaceFolders', folders: [] } },
+    {
+      type: 'hostEvent',
+      event: {
+        type: 'config',
+        config: {
+          pageSize: 1000,
+          pollIntervalSeconds: 5,
+          defaultHistoryScope: 'currentBranch',
+        },
+      },
+    },
+    { type: 'hostEvent', event: { type: 'visibility', visible: true } },
+  ]);
+  GitClientPanel.disposeCurrent();
+});
+
+test('setting and view-state changes are pushed live to the webview', async () => {
+  GitClientPanel.disposeCurrent();
+  workspace.configuration = {};
+  const panel = show(makeExtension(true));
+  const view = panel.webview;
+  view.fire({ type: 'ready' });
+  await Promise.resolve();
+  view.posted.length = 0;
+
+  // getConfiguration('overlyCaffeinatedGit').get(key) uses unprefixed keys.
+  workspace.configuration['pageSize'] = 250;
+  workspace.configuration['pollIntervalSeconds'] = 0;
+  workspace.configuration['defaultHistoryScope'] = 'allBranches';
+  workspace.changeConfiguration('overlyCaffeinatedGit');
+  await Promise.resolve();
+  assert.deepEqual(view.posted, [
+    {
+      type: 'hostEvent',
+      event: {
+        type: 'config',
+        config: { pageSize: 250, pollIntervalSeconds: 0, defaultHistoryScope: 'allBranches' },
+      },
+    },
+  ]);
+
+  // An unrelated settings change must not spam the webview.
+  view.posted.length = 0;
+  workspace.changeConfiguration('some.other.extension');
+  await Promise.resolve();
+  assert.deepEqual(view.posted, []);
+
+  // Hidden panels pause polling; returning to the foreground resumes it.
+  panel.setVisible(false);
+  panel.setVisible(true);
+  assert.deepEqual(view.posted, [
+    { type: 'hostEvent', event: { type: 'visibility', visible: false } },
+    { type: 'hostEvent', event: { type: 'visibility', visible: true } },
+  ]);
+
+  workspace.configuration = {};
+  GitClientPanel.disposeCurrent();
+});
+
+test('openSettings asks VS Code to reveal the extension settings', async () => {
+  GitClientPanel.disposeCurrent();
+  commands.executed.length = 0;
+  const view = show(makeExtension(true)).webview;
+  view.fire({ type: 'openSettings' });
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  assert.deepEqual(commands.executed, [
+    { command: 'workbench.action.openSettings', args: ['overlyCaffeinatedGit'] },
   ]);
   GitClientPanel.disposeCurrent();
 });
@@ -141,6 +215,22 @@ test('manifest places the icon on the command and keeps the palette title short'
   for (const entries of Object.values(manifest.contributes.menus) as Record<string, unknown>[][]) {
     for (const entry of entries) assert.equal('icon' in entry, false);
   }
+
+  const configuration = manifest.contributes.configuration;
+  assert.equal(configuration.title, 'Overly Caffeinated Git');
+  const props = configuration.properties;
+  assert.equal(props['overlyCaffeinatedGit.pageSize'].type, 'number');
+  assert.equal(props['overlyCaffeinatedGit.pageSize'].default, 1000);
+  assert.equal(props['overlyCaffeinatedGit.pageSize'].minimum, 100);
+  assert.equal(props['overlyCaffeinatedGit.pageSize'].maximum, 5000);
+  assert.equal(props['overlyCaffeinatedGit.pollIntervalSeconds'].default, 5);
+  assert.equal(props['overlyCaffeinatedGit.pollIntervalSeconds'].minimum, 0);
+  assert.equal(props['overlyCaffeinatedGit.pollIntervalSeconds'].maximum, 300);
+  assert.deepEqual(props['overlyCaffeinatedGit.defaultHistoryScope'].enum, [
+    'currentBranch',
+    'allBranches',
+  ]);
+  assert.equal(props['overlyCaffeinatedGit.defaultHistoryScope'].default, 'currentBranch');
 });
 
 test('openFile rejects a symlink inside the repo that points outside it', async () => {

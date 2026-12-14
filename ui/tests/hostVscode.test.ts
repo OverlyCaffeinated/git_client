@@ -247,6 +247,81 @@ async function main(): Promise<void> {
     unsubscribe();
   }
 
+  /* 8. Config and visibility host events are parsed and replayed on subscribe. */
+  {
+    const port = fakePort();
+    const api = fakeApi();
+    const host = createVsCodeHost({
+      getVsCodeApi: api.acquire,
+      getMessagePort: () => port,
+    });
+
+    port.emit({
+      type: 'hostEvent',
+      event: {
+        type: 'config',
+        config: {
+          pageSize: 250,
+          pollIntervalSeconds: 0,
+          defaultHistoryScope: 'allBranches',
+        },
+      },
+    });
+    port.emit({ type: 'hostEvent', event: { type: 'visibility', visible: false } });
+
+    const seen: unknown[] = [];
+    const unsubscribe = host.subscribeHostEvents((event) => seen.push(event));
+    assert.deepEqual(seen, [
+      {
+        type: 'config',
+        config: {
+          pageSize: 250,
+          pollIntervalSeconds: 0,
+          defaultHistoryScope: 'allBranches',
+        },
+      },
+      { type: 'visibility', visible: false },
+    ]);
+
+    // Later updates arrive live, including the bare (unwrapped) envelope.
+    port.emit({ type: 'visibility', visible: true });
+    port.emit({
+      type: 'config',
+      config: {
+        pageSize: 5000,
+        pollIntervalSeconds: 300,
+        defaultHistoryScope: 'currentBranch',
+      },
+    });
+    assert.deepEqual(seen[2], { type: 'visibility', visible: true });
+    assert.deepEqual(seen[3], {
+      type: 'config',
+      config: {
+        pageSize: 5000,
+        pollIntervalSeconds: 300,
+        defaultHistoryScope: 'currentBranch',
+      },
+    });
+
+    // Malformed fields are ignored instead of crashing the bridge.
+    port.emit({ type: 'config', config: { pageSize: 'big' } });
+    port.emit({ type: 'visibility', visible: 'yes' });
+    assert.equal(seen.length, 4);
+    unsubscribe();
+  }
+
+  /* 9. openSettings forwards a request to the extension. */
+  {
+    const port = fakePort();
+    const api = fakeApi();
+    const host = createVsCodeHost({
+      getVsCodeApi: api.acquire,
+      getMessagePort: () => port,
+    });
+    host.openSettings?.();
+    assert.deepEqual(api.posted, [{ type: 'ready' }, { type: 'openSettings' }]);
+  }
+
   console.log('host-vscode bridge tests passed');
 }
 

@@ -6,9 +6,12 @@
  *                        { type: 'openDirectoryDialog', id, title }
  *                        { type: 'ready' }
  *                        { type: 'openFileInEditor', repoPath, relativePath, line? }
+ *                        { type: 'openSettings' }
  *   extension → webview: { type: 'rpcResult', id, ok, result | error }
  *                        { type: 'openDirectoryDialogResult', id, ok, path | error }
  *                        { type: 'hostEvent', event: { type: 'workspaceFolders', folders } }
+ *                        { type: 'hostEvent', event: { type: 'config', config } }
+ *                        { type: 'hostEvent', event: { type: 'visibility', visible } }
  */
 import * as vscode from 'vscode';
 import { randomBytes } from 'node:crypto';
@@ -19,6 +22,32 @@ import { RpcClient } from './rpcClient';
 
 const VIEW_TYPE = 'overlyCaffeinatedGit.client';
 const VIEW_TITLE = 'Overly Caffeinated Git';
+/** Settings namespace contributed in package.json (GIT-65). */
+const CONFIG_SECTION = 'overlyCaffeinatedGit';
+
+/** The exact config shape the shared UI consumes. */
+export interface ExtensionConfig {
+  pageSize: number;
+  pollIntervalSeconds: number;
+  defaultHistoryScope: 'currentBranch' | 'allBranches';
+}
+
+function clampSetting(value: unknown, fallback: number, min: number, max: number): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.min(max, Math.max(min, Math.round(value)))
+    : fallback;
+}
+
+/** Read and validate VS Code settings, mirroring the manifest bounds. */
+export function readConfiguration(): ExtensionConfig {
+  const settings = vscode.workspace.getConfiguration(CONFIG_SECTION);
+  const scope = settings.get<string>('defaultHistoryScope');
+  return {
+    pageSize: clampSetting(settings.get<number>('pageSize'), 1000, 100, 5000),
+    pollIntervalSeconds: clampSetting(settings.get<number>('pollIntervalSeconds'), 5, 0, 300),
+    defaultHistoryScope: scope === 'allBranches' ? 'allBranches' : 'currentBranch',
+  };
+}
 
 interface GitErrorLike {
   kind: string;
@@ -121,6 +150,21 @@ export class GitClientPanel {
       this.disposables,
     );
     this.panel.onDidDispose(() => this.onPanelDisposed(), undefined, this.disposables);
+    // `retainContextWhenHidden` keeps the webview JS alive in the background,
+    // so the UI must be told explicitly when to pause/resume polling (GIT-65).
+    this.panel.onDidChangeViewState(
+      (event) => this.sendVisibility(event.webviewPanel.visible),
+      undefined,
+      this.disposables,
+    );
+    // Setting changes are pushed live; the UI does not need a reload.
+    vscode.workspace.onDidChangeConfiguration(
+      (event) => {
+        if (event.affectsConfiguration(CONFIG_SECTION)) this.sendConfig();
+      },
+      undefined,
+      this.disposables,
+    );
     this.panel.webview.html = this.buildHtml();
     // Workspace folders are pushed when the UI posts `{ type: 'ready' }` (see
     // the `case 'ready'` handler) — no blind startup retries needed.
@@ -226,10 +270,18 @@ export class GitClientPanel {
       }
       case 'ready': {
         this.sendWorkspaceFolders();
+        this.sendConfig();
+        this.sendVisibility(this.panel.visible);
         return;
       }
       case 'openFileInEditor': {
         void this.openFile(message);
+        return;
+      }
+      case 'openSettings': {
+        void vscode.commands
+          .executeCommand('workbench.action.openSettings', CONFIG_SECTION)
+          .then(undefined, () => undefined);
         return;
       }
       default:
@@ -254,6 +306,22 @@ export class GitClientPanel {
     this.post({
       type: 'hostEvent',
       event: { type: 'workspaceFolders', folders: this.workspaceFolders() },
+    });
+  }
+
+  /** Push the current VS Code settings to the shared UI. */
+  private sendConfig(): void {
+    this.post({
+      type: 'hostEvent',
+      event: { type: 'config', config: readConfiguration() },
+    });
+  }
+
+  /** Tell the UI whether polling should be active for this webview. */
+  private sendVisibility(visible: boolean): void {
+    this.post({
+      type: 'hostEvent',
+      event: { type: 'visibility', visible },
     });
   }
 
