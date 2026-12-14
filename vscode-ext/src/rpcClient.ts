@@ -73,7 +73,13 @@ export class RpcClient {
   private child: RpcProcess | null = null;
   private readonly pending = new Map<number, PendingRequest>();
   private nextId = 1;
-  private buffer = '';
+  /**
+   * Complete chunks accumulated since the last newline, in arrival order.
+   * A newline is searched only in the newly arrived chunk; the array is joined
+   * once, when a complete frame is ready. This keeps framing O(total bytes)
+   * instead of rescanning an ever-growing buffer on every pipe chunk.
+   */
+  private pendingChunks: string[] = [];
   private disposed = false;
   private stopping = false;
 
@@ -127,7 +133,7 @@ export class RpcClient {
     this.disposed = true;
     const child = this.child;
     this.child = null;
-    this.buffer = '';
+    this.pendingChunks = [];
     this.stopping = true;
     if (child) {
       try {
@@ -176,7 +182,9 @@ export class RpcClient {
     }
 
     this.child = child;
-    this.buffer = '';
+    this.pendingChunks = [];
+    // `setEncoding('utf8')` makes Node's stream decoder reassemble multi-byte
+    // characters that a pipe splits across chunk boundaries before we see them.
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     // Capture `child` in every listener so events from a dead process cannot
@@ -201,13 +209,27 @@ export class RpcClient {
 
   private onStdout(child: RpcProcess, chunk: string | Buffer): void {
     if (this.child !== child) return;
-    this.buffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-    let newline = this.buffer.indexOf('\n');
+    const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+
+    // Only the new chunk is scanned for delimiters. Each byte is visited once
+    // by `indexOf`, and a frame's pieces are joined exactly once when its
+    // newline arrives — no quadratic rescan of the accumulated prefix.
+    let start = 0;
+    let newline = text.indexOf('\n', start);
     while (newline !== -1) {
-      const line = this.buffer.slice(0, newline).trim();
-      this.buffer = this.buffer.slice(newline + 1);
+      const segments = this.pendingChunks;
+      segments.push(text.slice(start, newline));
+      const line = segments.join('').trim();
+      this.pendingChunks = [];
       if (line) this.handleLine(line);
-      newline = this.buffer.indexOf('\n');
+      start = newline + 1;
+      newline = text.indexOf('\n', start);
+    }
+    if (start < text.length) {
+      // A trailing fragment (possibly the start of a multi-chunk frame, or a
+      // split multi-byte character already decoded by `setEncoding`) is kept
+      // verbatim for the next chunk.
+      this.pendingChunks.push(text.slice(start));
     }
   }
 
@@ -256,7 +278,7 @@ export class RpcClient {
   private onExit(child: RpcProcess, code: number | null, signal: string | null): void {
     if (this.child !== child) return;
     this.child = null;
-    this.buffer = '';
+    this.pendingChunks = [];
     if (this.stopping) {
       this.stopping = false;
       return;

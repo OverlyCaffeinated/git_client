@@ -42,6 +42,14 @@ function reply(child: FakeProcess, id: number, result: unknown): void {
   child.stdout.write(`${JSON.stringify({ id, ok: true, result })}\n`);
 }
 
+/** Split a wire buffer at a fixed size plus any explicitly requested offsets. */
+function chunkBuffer(buffer: Buffer, size: number, extraCuts: number[] = []): Buffer[] {
+  const cuts = new Set<number>([0, buffer.length, ...extraCuts]);
+  for (let offset = size; offset < buffer.length; offset += size) cuts.add(offset);
+  const sorted = [...cuts].sort((a, b) => a - b);
+  return sorted.slice(0, -1).map((start, index) => buffer.subarray(start, sorted[index + 1]));
+}
+
 test('correlates responses by id even when they arrive out of order', async () => {
   const { client, processes } = harness();
   const first = client.call<{ path: string }>('open_repository', { path: '/one' });
@@ -85,6 +93,69 @@ test('buffers partial NDJSON frames and ignores malformed lines', async () => {
 
   assert.equal(await pending, 42);
   assert.ok(logs.some((line) => line.includes('malformed response')));
+  client.dispose();
+});
+
+test('frames multiple lines in one chunk and rejoins split UTF-8 characters', async () => {
+  const { client, processes, logs } = harness();
+  const first = client.call<string>('head_label', { path: '/one' });
+  const second = client.call<string>('head_label', { path: '/two' });
+
+  const wire = Buffer.from(
+    `${JSON.stringify({ id: 1, ok: true, result: 'män' })}\n` +
+      `${JSON.stringify({ id: 2, ok: true, result: '🌍 branch' })}\n`,
+    'utf8',
+  );
+  // Deliberately cut inside the two-byte 'ä' and the four-byte emoji; Node's
+  // `setEncoding('utf8')` decoder must reassemble them before framing.
+  const umlaut = wire.indexOf(Buffer.from('ä', 'utf8'));
+  const emoji = wire.indexOf(Buffer.from('🌍', 'utf8'));
+  assert.ok(umlaut > 0 && emoji > umlaut);
+  for (const piece of chunkBuffer(wire, 1024, [umlaut + 1, emoji + 2])) {
+    processes[0].stdout.write(piece);
+  }
+
+  assert.equal(await first, 'män');
+  assert.equal(await second, '🌍 branch');
+  assert.equal(logs.length, 0, 'both complete frames parse in one pass');
+  client.dispose();
+});
+
+test('parses a multi-megabyte NDJSON response split across hundreds of chunks', async () => {
+  const { client, processes } = harness();
+  const first = client.call<string>('head_label', { path: '/one' });
+  const big = client.call<{ blob: string; marker: string }>('get_snapshot', { path: '/big' });
+  const last = client.call<number>('check_external_changes', { path: '/two' });
+
+  const expected = { blob: 'x'.repeat(3 * 1024 * 1024), marker: 'héllo 🌍' };
+  const wire = Buffer.from(
+    [
+      JSON.stringify({ id: 1, ok: true, result: 'main' }),
+      JSON.stringify({ id: 2, ok: true, result: expected }),
+      JSON.stringify({ id: 3, ok: true, result: 42 }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  assert.ok(wire.length > 3 * 1024 * 1024, 'the payload must be multi-megabyte');
+
+  // 8 KiB pipe-sized pieces (~400 of them), with one cut forced inside the
+  // emoji. The middle chunk contains both the end of frame 1 and the start of
+  // frame 2; a later chunk contains all of frame 3.
+  const emoji = wire.indexOf(Buffer.from('🌍', 'utf8'));
+  const pieces = chunkBuffer(wire, 8 * 1024, [emoji + 1]);
+  assert.ok(pieces.length > 300, `expected hundreds of chunks, got ${pieces.length}`);
+
+  const started = Date.now();
+  const child = processes[0];
+  for (const piece of pieces) child.stdout.write(piece);
+
+  assert.equal(await first, 'main');
+  assert.deepEqual(await big, expected, 'no bytes lost or duplicated across chunks');
+  assert.equal(await last, 42);
+  const elapsed = Date.now() - started;
+  // O(N^2) framing would rescan ~600 MB of prefix here and take seconds; a
+  // linear scan of 3 MiB is milliseconds. Keep the bound generous for CI.
+  assert.ok(elapsed < 2000, `framing/parsing took ${elapsed}ms`);
   client.dispose();
 });
 
