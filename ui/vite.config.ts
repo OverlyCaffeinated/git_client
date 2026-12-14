@@ -1,5 +1,6 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import { fileURLToPath } from 'node:url';
 
 // Vite is used as the dev server / bundler for the Tauri webview. The Rust
 // sources live outside this folder and must never trigger a web reload.
@@ -9,14 +10,23 @@ import react from '@vitejs/plugin-react';
 // default build keeps its existing Tauri output directory and behavior.
 export default defineConfig(({ mode }) => {
   const vscode = mode === 'vscode';
-  const hostAdapter = decodeURIComponent(
-    new URL('./src/host-vscode.ts', import.meta.url).pathname,
-  );
+  // `fileURLToPath` handles Windows drive letters correctly; `.pathname` would
+  // yield `/C:/.../host-vscode.ts` and break the VS Code build on Windows.
+  const hostAdapter = fileURLToPath(new URL('./src/host-vscode.ts', import.meta.url));
+  const hostSource = fileURLToPath(new URL('./src/host.ts', import.meta.url));
 
   return {
     plugins: [react()],
     resolve: {
-      alias: vscode ? [{ find: /^\.\/host$/, replacement: hostAdapter }] : [],
+      alias: vscode
+        ? [
+            // Covers `./host`, `../host`, `../../host`, ... from any module in
+            // ui/src/**, including ui/src/components/** (GIT-57 open-in-editor).
+            { find: /^(?:\.\.?\/)+host$/, replacement: hostAdapter },
+            // Also catch imports that resolve to the shared module by path.
+            { find: hostSource, replacement: hostAdapter },
+          ]
+        : [],
     },
     clearScreen: false,
     server: {

@@ -154,6 +154,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
     );
   }, []);
 
+  /** Keep the ref in step with state so sequential callers never see stale tabs. */
+  const commitTabs = useCallback((next: RepoTab[]) => {
+    tabsRef.current = next;
+    setTabs(next);
+  }, []);
+
   const beginRequest = useCallback((id: string) => {
     inFlightRef.current[id] = (inFlightRef.current[id] ?? 0) + 1;
     updateTab(id, { loading: true });
@@ -271,10 +277,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const newTab = useCallback(() => {
     const tab = makeTab();
-    setTabs((prev) => [...prev, tab]);
+    // Update the ref now: callers that create several tabs in one turn (e.g.
+    // workspace folder auto-open) must not race on React's async state update.
+    commitTabs([...tabsRef.current, tab]);
     setActiveTabId(tab.id);
     return tab.id;
-  }, []);
+  }, [commitTabs]);
 
   const openRepo = useCallback(
     async (path: string, targetTabId?: string) => {
@@ -372,33 +380,106 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return () => window.clearInterval(timer);
   }, [load, tabExists]);
 
-  // The VS Code host pushes its workspace folders on startup. Open each one
-  // in a clean tab, reusing empty tabs before creating new ones. A ref keeps
-  // the set stable across StrictMode remounts and duplicate pushes.
-  const openedFoldersRef = useRef<Set<string>>(new Set());
+  // The VS Code host pushes its workspace folders on startup. Handle them one
+  // at a time: validate first so a non-Git folder never creates a tab or an
+  // error toast, deduplicate by the canonical root reported by the backend,
+  // and leave the FIRST valid repository tab active. A ref keeps the set of
+  // opened roots stable across StrictMode remounts and duplicate pushes.
+  const openedRootsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (!host.subscribeHostEvents) return;
-    return host.subscribeHostEvents((event) => {
-      if (event.type !== 'workspaceFolders') return;
-      const claimed = new Set<string>();
-      for (const folder of event.folders) {
-        const path = folder.trim();
-        if (!path || openedFoldersRef.current.has(path)) continue;
-        if (tabsRef.current.some((tab) => tab.repoPath === path || tab.snapshot?.path === path)) {
-          openedFoldersRef.current.add(path);
-          continue;
+    let disposed = false;
+
+    /** Normalize a repo root so trailing separators and Windows casing don't duplicate tabs. */
+    const rootKey = (value: string | null | undefined): string => {
+      const trimmed = (value ?? '').trim().replace(/[\\/]+$/, '');
+      if (!trimmed) return '';
+      const windows = /^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.startsWith('\\\\');
+      return windows ? trimmed.toLowerCase() : trimmed;
+    };
+
+    const unsubscribe = host.subscribeHostEvents((event) => {
+      if (event.type !== 'workspaceFolders' || disposed) return;
+
+      void (async () => {
+        let firstTabId: string | null = null;
+
+        for (const folder of event.folders) {
+          if (disposed) return;
+          const path = folder.trim();
+          if (!path) continue;
+
+          // Validate BEFORE touching the tab strip. A folder that isn't a Git
+          // repository is skipped silently — no toast, no dangling empty tab.
+          let fetched: RepoSnapshot | null = null;
+          try {
+            fetched = snapshotFrom(await api.openRepository(path));
+          } catch {
+            continue;
+          }
+          if (disposed || !fetched) continue;
+
+          const snapshot = fetched;
+          const canonical = snapshot.path || path;
+          const key = rootKey(canonical);
+          if (!key || openedRootsRef.current.has(key)) continue;
+
+          // An already-open tab for this root wins; don't duplicate it.
+          const existing = tabsRef.current.find(
+            (tab) =>
+              rootKey(tab.repoPath) === key || rootKey(tab.snapshot?.path) === key,
+          );
+          if (existing) {
+            openedRootsRef.current.add(key);
+            if (!firstTabId) firstTabId = existing.id;
+            continue;
+          }
+
+          // Reuse the initial empty tab for the first repository, then add
+          // fresh ones. Commit state and ref together so the next iteration
+          // cannot observe a stale tab list.
+          let tabId: string;
+          const empty = tabsRef.current.find(
+            (tab) => !tab.repoPath && !tab.snapshot && !tab.loading,
+          );
+          if (empty) {
+            tabId = empty.id;
+          } else {
+            const fresh = makeTab();
+            commitTabs([...tabsRef.current, fresh]);
+            tabId = fresh.id;
+          }
+
+          // The snapshot is already here — no second RPC, no request races.
+          commitTabs(
+            tabsRef.current.map((tab) =>
+              tab.id === tabId
+                ? {
+                    ...tab,
+                    snapshot,
+                    repoPath: canonical,
+                    selectedHash: defaultHash(snapshot, null),
+                    detailTab: 'inspector' as DetailTab,
+                    loading: false,
+                  }
+                : tab,
+            ),
+          );
+
+          openedRootsRef.current.add(key);
+          if (!firstTabId) firstTabId = tabId;
         }
-        const empty = tabsRef.current.find(
-          (tab) => !tab.repoPath && !tab.loading && !claimed.has(tab.id),
-        );
-        const tabId = empty?.id ?? newTab();
-        claimed.add(tabId);
-        openedFoldersRef.current.add(path);
-        setActiveTabId(tabId);
-        void openRepo(path, tabId);
-      }
+
+        // Keep the first valid repository selected, not the last folder.
+        if (!disposed && firstTabId) setActiveTabId(firstTabId);
+      })();
     });
-  }, [newTab, openRepo]);
+
+    return () => {
+      disposed = true;
+      unsubscribe();
+    };
+  }, [commitTabs]);
 
   const value = useMemo<AppState>(
     () => ({
