@@ -108,6 +108,9 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
       setDetailError(null);
       return;
     }
+    // Switching between two off-page commits must not render the old hash's
+    // message/author/parents beside the new hash while the fetch is in flight.
+    setDetail(null);
     setDetailLoading(true);
     setDetailError(null);
     getCommitDetail(path, hash)
@@ -180,7 +183,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
 
   // Prefer the in-page commit (always freshest); fall back to the on-demand
   // detail for hashes outside the loaded window.
-  const displayCommit = commit ?? detail;
+  const displayCommit = commit ?? (detail?.hash === hash ? detail : null);
   const message = displayCommit
     ? (() => {
         const body = (displayCommit.body ?? '').trim();

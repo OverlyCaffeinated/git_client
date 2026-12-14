@@ -62,6 +62,8 @@ interface DeleteDialogState {
   /** Always the local branch name, never a remote-qualified name. */
   target: string;
   unmerged: number;
+  /** An unborn/orphan HEAD can be unmerged with zero commits to count. */
+  isMerged: boolean;
   hasRemote: boolean;
   force: boolean;
   step: DeleteStep;
@@ -644,12 +646,19 @@ export default function App() {
           setDeleteDialog({
             target: info?.name || target,
             unmerged: info?.unmergedCount ?? 0,
+            isMerged: info?.isMerged ?? true,
             hasRemote: !!info?.hasRemote,
             force: false,
             step: 'confirm',
           });
         } catch (error) {
-          if (requestId !== deleteRequestRef.current) return;
+          if (
+            requestId !== deleteRequestRef.current ||
+            activeTabIdRef.current !== originTabId ||
+            repoPathRef.current !== originPath
+          ) {
+            return;
+          }
           pushToast('error', errorMessage(error), errorDetails(error));
         }
       })();
@@ -675,7 +684,9 @@ export default function App() {
     if (!dialog) return;
     const force = dialog.force || dialog.step === 'force';
 
-    if (dialog.step === 'confirm' && dialog.unmerged > 0) {
+    // An unborn/orphan HEAD may report zero unmerged commits yet still be
+    // unmerged — it must not bypass the force-delete confirmation.
+    if (dialog.step === 'confirm' && (!dialog.isMerged || dialog.unmerged > 0)) {
       setDeleteDialog({ ...dialog, step: 'force' });
       return;
     }

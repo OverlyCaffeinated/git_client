@@ -230,6 +230,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const tabExists = useCallback((id: string) => tabsRef.current.some((tab) => tab.id === id), []);
 
+  /**
+   * A refresh/reopen replaces the window and cancels any page append. Release
+   * its lock so "Load more" cannot stay disabled forever if the refresh fails.
+   */
+  const releaseLoadMore = useCallback(
+    (id: string) => {
+      if (!tabExists(id)) return;
+      commitTabs(
+        tabsRef.current.map((item) =>
+          item.id === id ? { ...item, loadingMore: false } : item,
+        ),
+      );
+    },
+    [commitTabs, tabExists],
+  );
+
   const pushToast = useCallback((kind: string, message: string, details?: string) => {
     setToasts((prev) => [...prev, makeToast(kind, message, details)].slice(-8));
   }, []);
@@ -264,19 +280,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
       // A refresh/reopen replaces the window, so any page append already in
       // flight must be discarded instead of landing on the new snapshot.
       loadMoreRequestRef.current[tabId] = (loadMoreRequestRef.current[tabId] ?? 0) + 1;
+      const appendToken = loadMoreRequestRef.current[tabId];
       beginRequest(tabId);
       try {
         const tab = tabsRef.current.find((item) => item.id === tabId);
         const loadedCount = tab?.snapshot?.commits.length ?? 0;
+        // The configured page size is a property of the tab, not of the
+        // snapshot: a refresh may ask for a deeper window, but the next
+        // "Load more" click must stay at this chunk size (GIT-62).
+        const pageSize = tab?.historyLimit ?? DEFAULT_HISTORY_LIMIT;
         // Refresh keeps the depth the user paged to, capped at the backend's
         // maximum, and keeps the active scope. A refresh is a fresh read, so
         // it walks from HEAD rather than the old paging anchor.
         const limit =
-          overrides?.limit ??
-          Math.min(
-            MAX_HISTORY_LIMIT,
-            Math.max(tab?.historyLimit ?? DEFAULT_HISTORY_LIMIT, loadedCount),
-          );
+          overrides?.limit ?? Math.min(MAX_HISTORY_LIMIT, Math.max(pageSize, loadedCount));
         const snap = await api.getSnapshot(path, {
           scope: overrides?.scope ?? tab?.historyScope ?? 'currentBranch',
           limit,
@@ -291,18 +308,24 @@ export function AppProvider({ children }: { children: ReactNode }) {
             tabsRef.current.find((item) => item.id === tabId)?.selectedHash ?? null,
           ),
           ...paginationFromSnapshot(snap),
+          // The snapshot reports the expanded refresh depth; keep the tab's
+          // configured per-page size instead of inflating it on every refresh.
+          historyLimit: pageSize,
           loadingMore: false,
         });
       } catch (error) {
         if (requestId !== requestIdRef.current[tabId]) return;
         reportError(error);
         // Keep the last good snapshot; clearing it while a path remains set
-        // would flip the workspace to EmptyState and retrigger loading.
+        // would flip the workspace to EmptyState and retrigger loading. This
+        // refresh cancelled a page append, so its lock must be released even
+        // though the refresh itself failed.
+        if (loadMoreRequestRef.current[tabId] === appendToken) releaseLoadMore(tabId);
       } finally {
         if (tabExists(tabId)) endRequest(tabId);
       }
     },
-    [beginRequest, endRequest, reportError, tabExists, updateTab],
+    [beginRequest, endRequest, releaseLoadMore, reportError, tabExists, updateTab],
   );
 
   /** Switch the active tab between HEAD-only and all-refs history (GIT-62). */
@@ -310,34 +333,33 @@ export function AppProvider({ children }: { children: ReactNode }) {
     async (scope: HistoryScope) => {
       const tab = tabsRef.current.find((item) => item.id === activeTabIdRef.current);
       if (!tab?.repoPath || tab.historyScope === scope) return;
-      // Commit state and ref together, so `load` reads the new scope and the
-      // old paging anchor cannot leak into the first page of the new scope.
-      commitTabs(
-        tabsRef.current.map((item) =>
-          item.id === tab.id
-            ? {
-                ...item,
-                historyScope: scope,
-                historyAnchor: null,
-                hasMoreCommits: false,
-                loadingMore: false,
-              }
-            : item,
-        ),
-      );
-      await load(tab.id, tab.repoPath, { limit: tab.historyLimit, anchorHash: null });
+      // Do not mutate scope/hasMore up front: `load` applies the new scope only
+      // once its snapshot succeeds, and reports the error itself. A failed
+      // switch therefore leaves the old window, toggle and footer untouched.
+      // Pass the configured page size (not the loaded depth) for page 1.
+      await load(tab.id, tab.repoPath, {
+        scope,
+        limit: tab.historyLimit,
+        anchorHash: null,
+      });
     },
-    [commitTabs, load],
+    [load],
   );
 
   /** Append one page of history to a tab, deduping by hash (GIT-62). */
   const loadMore = useCallback(
     async (tabId: string) => {
-      const tab = tabsRef.current.find((item) => item.id === tabId);
+      const current = tabsRef.current;
+      const tab = current.find((item) => item.id === tabId);
       if (!tab?.repoPath || !tab.snapshot || !tab.hasMoreCommits || tab.loadingMore) return;
+      // Claim the page synchronously through the ref. React's state update is
+      // asynchronous, so without this a second click in the same tick would
+      // pass the guard and issue a duplicate request.
+      commitTabs(
+        current.map((item) => (item.id === tabId ? { ...item, loadingMore: true } : item)),
+      );
       const requestId = (loadMoreRequestRef.current[tabId] ?? 0) + 1;
       loadMoreRequestRef.current[tabId] = requestId;
-      updateTab(tabId, { loadingMore: true });
       try {
         const page = await api.getHistoryPage(tab.repoPath, {
           limit: tab.historyLimit,
@@ -346,8 +368,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
           anchorHash: tab.historyAnchor,
         });
         if (requestId !== loadMoreRequestRef.current[tabId] || !tabExists(tabId)) return;
-        setTabs((prev) =>
-          prev.map((item) => {
+        // Build the next window from the ref, not from React's pending state,
+        // so a refresh that started after this request cannot truncate it.
+        commitTabs(
+          tabsRef.current.map((item) => {
             if (item.id !== tabId || !item.snapshot) return item;
             const seen = new Set(item.snapshot.commits.map((commit) => commit.hash));
             const fresh = (page.commits ?? []).filter((commit) => !seen.has(commit.hash));
@@ -377,10 +401,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       } catch (error) {
         if (requestId !== loadMoreRequestRef.current[tabId]) return;
         reportError(error);
-        updateTab(tabId, { loadingMore: false });
+        releaseLoadMore(tabId);
       }
     },
-    [reportError, tabExists, updateTab],
+    [commitTabs, releaseLoadMore, reportError, tabExists],
   );
 
   const refresh = useCallback(async () => {
@@ -457,6 +481,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const requestId = (requestIdRef.current[tabId] ?? 0) + 1;
       requestIdRef.current[tabId] = requestId;
       loadMoreRequestRef.current[tabId] = (loadMoreRequestRef.current[tabId] ?? 0) + 1;
+      const appendToken = loadMoreRequestRef.current[tabId];
       beginRequest(tabId);
       try {
         const result = await api.openRepository(target);
@@ -474,6 +499,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (duplicate) {
           // A freshly created "+" tab must not be left dangling behind.
           if (wasEmpty) closeTab(tabId);
+          else if (loadMoreRequestRef.current[tabId] === appendToken) releaseLoadMore(tabId);
           selectTab(duplicate.id);
           return;
         }
@@ -493,6 +519,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       } catch (error) {
         if (requestId !== requestIdRef.current[tabId]) return;
         reportError(error);
+        // The reopen cancelled any page append; don't leave its lock held.
+        if (loadMoreRequestRef.current[tabId] === appendToken) releaseLoadMore(tabId);
       } finally {
         if (tabExists(tabId)) endRequest(tabId);
       }
@@ -503,6 +531,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       endRequest,
       load,
       pushToast,
+      releaseLoadMore,
       reportError,
       selectTab,
       tabExists,
@@ -515,7 +544,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const timer = window.setInterval(() => {
       for (const tab of tabsRef.current) {
-        if (!tab.repoPath || pollInFlightRef.current[tab.id]) continue;
+        if (!tab.repoPath || tab.loadingMore) continue;
+        if (pollInFlightRef.current[tab.id]) continue;
         if ((inFlightRef.current[tab.id] ?? 0) > 0) continue;
         pollInFlightRef.current[tab.id] = true;
         const requestIdAtStart = requestIdRef.current[tab.id] ?? 0;
@@ -525,6 +555,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
             if (
               changed &&
               tabExists(tab.id) &&
+              // A page append may have started while the watcher call was in
+              // flight; polling must not refresh the window underneath it.
+              !tabsRef.current.find((item) => item.id === tab.id)?.loadingMore &&
               (inFlightRef.current[tab.id] ?? 0) === 0 &&
               requestIdRef.current[tab.id] === requestIdAtStart
             ) {

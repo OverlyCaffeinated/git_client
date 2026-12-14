@@ -314,6 +314,7 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
           </div>
         </div>
       </div>
+      </div>
 
       {hasMoreCommits && onLoadMore && (
         <div className="timeline-footer">
@@ -333,7 +334,6 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
           </button>
         </div>
       )}
-      </div>
     </div>
   );
 };
