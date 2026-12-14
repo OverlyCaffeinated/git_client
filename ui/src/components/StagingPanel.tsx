@@ -8,7 +8,8 @@ export interface StagingPanelProps {
   onUnstage(paths: string[]): void;
   onStageAll(): void;
   onUnstageAll(): void;
-  onSelectFile(path: string, staged: boolean): void;
+  /** `oldPath` lets the caller fetch a staged rename with both pathspecs. */
+  onSelectFile(path: string, staged: boolean, oldPath: string | null): void;
 }
 
 type FileStatusValue = FileChange['status'];
@@ -177,6 +178,31 @@ const styles: Record<string, CSSProperties> = {
     fontSize: 12,
     lineHeight: 1.5,
   },
+  loading: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    padding: '18px 12px',
+    color: 'var(--muted, #6b7280)',
+    fontSize: 12,
+  },
+  folderBadge: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 18,
+    height: 18,
+    borderRadius: 4,
+    background: '#7c3aed',
+    color: '#fff',
+    fontSize: 9,
+    fontWeight: 700,
+    flex: '0 0 auto',
+  },
+  folderIcon: {
+    flex: '0 0 auto',
+    fontSize: 13,
+  },
 };
 
 interface FileRowProps {
@@ -190,6 +216,8 @@ interface FileRowProps {
 
 function FileRow({ change, staged, selected, onToggle, onSelect, onAction }: FileRowProps) {
   const actionLabel = staged ? 'Unstage' : 'Stage';
+  // `--untracked-files=normal` reports a whole untracked directory as `dir/`.
+  const isFolder = change.path.endsWith('/');
   return (
     <div style={styles.row}>
       <input
@@ -199,14 +227,25 @@ function FileRow({ change, staged, selected, onToggle, onSelect, onAction }: Fil
         onChange={onToggle}
         aria-label={`Select ${change.path} for batch action`}
       />
-      <span
-        style={{ ...styles.badge, background: colorFor(change.status) }}
-        title={change.status}
-        aria-label={`Status: ${change.status}`}
-      >
-        {badgeFor(change.status)}
-      </span>
+      {isFolder ? (
+        <span style={styles.folderBadge} title="Untracked directory" aria-label="Untracked directory">
+          DIR
+        </span>
+      ) : (
+        <span
+          style={{ ...styles.badge, background: colorFor(change.status) }}
+          title={change.status}
+          aria-label={`Status: ${change.status}`}
+        >
+          {badgeFor(change.status)}
+        </span>
+      )}
       <button type="button" style={styles.fileButton} onClick={onSelect} title={change.path}>
+        {isFolder && (
+          <span style={styles.folderIcon} aria-hidden="true">
+            📁
+          </span>
+        )}
         {change.oldPath ? (
           <>
             <span style={styles.oldPath}>{change.oldPath}</span>
@@ -233,7 +272,7 @@ interface FileSectionProps {
   selectedKeys: Set<string>;
   emptyHint: string;
   onToggle(key: string): void;
-  onSelectFile(path: string, staged: boolean): void;
+  onSelectFile(path: string, staged: boolean, oldPath: string | null): void;
   onAction(paths: string[]): void;
   onAll(): void;
 }
@@ -286,7 +325,7 @@ function FileSection({
                 staged={staged}
                 selected={selectedKeys.has(key)}
                 onToggle={() => onToggle(key)}
-                onSelect={() => onSelectFile(change.path, staged)}
+                onSelect={() => onSelectFile(change.path, staged, change.oldPath ?? null)}
                 onAction={() => onAction([change.path])}
               />
             );
@@ -335,8 +374,13 @@ export function StagingPanel({
   }, [selectedKeys, validKeys]);
 
   useEffect(() => {
+    // A refresh reloads status asynchronously; while it is null there is no
+    // file list to validate against. Keep the checked keys so a background
+    // poll cannot silently discard the user's batch selection, and prune only
+    // once a real status has arrived.
+    if (snapshot.status === null) return;
     setSelectedKeys((previous) => (previous.size === activeKeys.size ? previous : activeKeys));
-  }, [activeKeys]);
+  }, [activeKeys, snapshot.status]);
 
   const clearSide = (staged: boolean) => {
     const prefix = staged ? 's:' : 'u:';
@@ -387,7 +431,9 @@ export function StagingPanel({
       <div style={styles.header}>
         <h2 style={styles.title}>Staging</h2>
         <span style={styles.count}>
-          {staged.length} staged · {unstaged.length} unstaged
+          {status === null
+            ? 'Loading…'
+            : `${staged.length} staged · ${unstaged.length} unstaged`}
         </span>
       </div>
       {status?.hasConflicts && (
@@ -405,28 +451,40 @@ export function StagingPanel({
           This repository has merge conflicts. Resolve them before committing.
         </div>
       )}
-      <FileSection
-        title="Staged Changes"
-        files={staged}
-        staged
-        selectedKeys={activeKeys}
-        emptyHint="Nothing staged yet. Select files below to include them in your next commit."
-        onToggle={toggleKey}
-        onSelectFile={onSelectFile}
-        onAction={handleUnstage}
-        onAll={handleUnstageAll}
-      />
-      <FileSection
-        title="Unstaged / Untracked Changes"
-        files={unstaged}
-        staged={false}
-        selectedKeys={activeKeys}
-        emptyHint="Working tree is clean — no unstaged or untracked changes."
-        onToggle={toggleKey}
-        onSelectFile={onSelectFile}
-        onAction={handleStage}
-        onAll={handleStageAll}
-      />
+      {status === null ? (
+        // Never claim the tree is clean while the async status is in flight.
+        <div style={styles.loading} role="status" aria-live="polite">
+          <span className="git-diff-skeleton-block" aria-hidden="true">
+            ◌
+          </span>
+          Loading working-tree status…
+        </div>
+      ) : (
+        <>
+          <FileSection
+            title="Staged Changes"
+            files={staged}
+            staged
+            selectedKeys={activeKeys}
+            emptyHint="Nothing staged yet. Select files below to include them in your next commit."
+            onToggle={toggleKey}
+            onSelectFile={onSelectFile}
+            onAction={handleUnstage}
+            onAll={handleUnstageAll}
+          />
+          <FileSection
+            title="Unstaged / Untracked Changes"
+            files={unstaged}
+            staged={false}
+            selectedKeys={activeKeys}
+            emptyHint="Working tree is clean — no unstaged or untracked changes."
+            onToggle={toggleKey}
+            onSelectFile={onSelectFile}
+            onAction={handleStage}
+            onAll={handleStageAll}
+          />
+        </>
+      )}
     </div>
   );
 }

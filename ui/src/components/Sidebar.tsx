@@ -1,5 +1,5 @@
-import { useEffect, useState, type ReactNode } from 'react';
-import type { Decoration, RepoSnapshot } from '../types';
+import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import type { RepoSnapshot } from '../types';
 
 export interface SidebarProps {
   snapshot: RepoSnapshot;
@@ -40,34 +40,51 @@ function matches(filter: string, ...values: (string | null | undefined)[]): bool
   return values.some((value) => !!value && value.toLowerCase().includes(needle));
 }
 
-function hashFromDecorations(
-  snapshot: RepoSnapshot,
-  predicate: (decoration: Decoration) => boolean,
-): string | null {
-  for (const [hash, decorations] of Object.entries(snapshot.decorations ?? {})) {
-    if ((decorations ?? []).some(predicate)) return hash;
-  }
-  return null;
-}
+/** Rows mounted per expanded section, and the point where sections auto-close. */
+const REF_WINDOW = 100;
+const AUTO_COLLAPSE_ABOVE = 100;
+
+type SectionKey = 'local' | 'remote' | 'tags';
+type SectionLimits = Record<SectionKey, number>;
+
+const initialLimits = (): SectionLimits => ({
+  local: REF_WINDOW,
+  remote: REF_WINDOW,
+  tags: REF_WINDOW,
+});
 
 interface SectionProps {
   title: string;
   count: number;
+  total: number;
   open: boolean;
   onToggle(): void;
   children: ReactNode;
 }
 
-function Section({ title, count, open, onToggle, children }: SectionProps) {
+function Section({ title, count, total, open, onToggle, children }: SectionProps) {
+  // With a filter active, show "matched / total" so the header still reports
+  // how many refs this repository actually has.
+  const label = total !== count ? `${count}/${total}` : String(count);
   return (
     <section className={`sidebar-section${open ? '' : ' sidebar-section--closed'}`}>
       <button className="section-header" type="button" onClick={onToggle}>
         <span className="section-chevron" aria-hidden="true">{open ? '▾' : '▸'}</span>
         <span className="section-title">{title}</span>
-        <span className="section-count">{count}</span>
+        <span className="section-count">{label}</span>
       </button>
       {open && <div className="section-body">{children}</div>}
     </section>
+  );
+}
+
+/** Bounded "show more" control for one expanded section. */
+function ShowMore({ remaining, onClick }: { remaining: number; onClick(): void }) {
+  const step = Math.min(REF_WINDOW, remaining);
+  return (
+    <button className="section-more" type="button" onClick={onClick}>
+      Show {step.toLocaleString()} more ({remaining.toLocaleString()} remaining)
+    </button>
   );
 }
 
@@ -171,8 +188,33 @@ export function Sidebar({
   onDelete,
 }: SidebarProps) {
   const [filter, setFilter] = useState('');
-  const [sections, setSections] = useState({ local: true, remote: true, tags: true });
+  // Typing in the filter stays responsive even with thousands of refs: the
+  // expensive filtering work is deferred to an idle render.
+  const deferredFilter = useDeferredValue(filter);
+  const [limits, setLimits] = useState<SectionLimits>(initialLimits);
   const [menu, setMenu] = useState<MenuState | null>(null);
+  const repoKey = snapshot.path || snapshot.root || '';
+  const prevRepoRef = useRef(repoKey);
+
+  const [sections, setSections] = useState(() => ({
+    local: true,
+    remote: (snapshot.remoteBranches?.length ?? 0) <= AUTO_COLLAPSE_ABOVE,
+    tags: (snapshot.tags?.length ?? 0) <= AUTO_COLLAPSE_ABOVE,
+  }));
+
+  // A different repository (or reopening this tab) gets fresh sections: big
+  // remote/tag lists start closed so the sidebar never mounts tens of thousands
+  // of rows on first paint.
+  useEffect(() => {
+    if (prevRepoRef.current === repoKey) return;
+    prevRepoRef.current = repoKey;
+    setSections({
+      local: true,
+      remote: (snapshot.remoteBranches?.length ?? 0) <= AUTO_COLLAPSE_ABOVE,
+      tags: (snapshot.tags?.length ?? 0) <= AUTO_COLLAPSE_ABOVE,
+    });
+    setLimits(initialLimits());
+  }, [repoKey, snapshot.remoteBranches, snapshot.tags]);
 
   useEffect(() => {
     if (!menu) return;
@@ -190,13 +232,20 @@ export function Sidebar({
     };
   }, [menu]);
 
-  const localBranches = (snapshot.branches ?? []).filter((branch) =>
-    matches(filter, branch.name, branch.upstream),
+  const localBranches = useMemo(
+    () => (snapshot.branches ?? []).filter((branch) => matches(deferredFilter, branch.name, branch.upstream)),
+    [snapshot.branches, deferredFilter],
   );
-  const remoteBranches = (snapshot.remoteBranches ?? []).filter((branch) =>
-    matches(filter, branch.name, branch.remote, branch.fullName),
+  const remoteBranches = useMemo(
+    () => (snapshot.remoteBranches ?? []).filter((branch) =>
+      matches(deferredFilter, branch.name, branch.remote, branch.fullName),
+    ),
+    [snapshot.remoteBranches, deferredFilter],
   );
-  const tags = (snapshot.tags ?? []).filter((tag) => matches(filter, tag.name));
+  const tags = useMemo(
+    () => (snapshot.tags ?? []).filter((tag) => matches(deferredFilter, tag.name)),
+    [snapshot.tags, deferredFilter],
+  );
 
   const hasAnyRefs =
     (snapshot.branches?.length ?? 0) +
@@ -204,6 +253,10 @@ export function Sidebar({
       (snapshot.tags?.length ?? 0) >
     0;
   const hasMatches = localBranches.length + remoteBranches.length + tags.length > 0;
+  // A filter should reveal matching refs even in sections that start collapsed
+  // (big remote/tag lists). Derive the open state so the user's saved section
+  // preferences are untouched and return when the filter is cleared.
+  const hasFilter = deferredFilter.trim().length > 0;
 
   const toggle = (key: keyof typeof sections) =>
     setSections((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -243,16 +296,13 @@ export function Sidebar({
             <Section
               title="Local Branches"
               count={localBranches.length}
+              total={snapshot.branches?.length ?? 0}
               open={sections.local}
               onToggle={() => toggle('local')}
             >
-              {localBranches.map((branch) => {
-                const hash =
-                  hashFromDecorations(
-                    snapshot,
-                    (decoration) =>
-                      decoration.type === 'localBranch' && decoration.data.name === branch.name,
-                  ) ?? branch.tipHash;
+              {localBranches.slice(0, limits.local).map((branch) => {
+                // tipHash is already O(1) on the ref — no decoration scan.
+                const hash = branch.tipHash;
                 const badges = (
                   <>
                     {branch.ahead > 0 && <span className="ref-badge ahead">↑{branch.ahead}</span>}
@@ -286,23 +336,23 @@ export function Sidebar({
                   />
                 );
               })}
+              {localBranches.length > limits.local && (
+                <ShowMore
+                  remaining={localBranches.length - limits.local}
+                  onClick={() => setLimits((prev) => ({ ...prev, local: prev.local + REF_WINDOW }))}
+                />
+              )}
             </Section>
 
             <Section
               title="Remote Branches"
               count={remoteBranches.length}
-              open={sections.remote}
+              total={snapshot.remoteBranches?.length ?? 0}
+              open={sections.remote || (hasFilter && remoteBranches.length > 0)}
               onToggle={() => toggle('remote')}
             >
-              {remoteBranches.map((branch) => {
-                const hash =
-                  hashFromDecorations(
-                    snapshot,
-                    (decoration) =>
-                      decoration.type === 'remoteBranch' &&
-                      decoration.data.remote === branch.remote &&
-                      decoration.data.name === branch.name,
-                  ) ?? branch.tipHash;
+              {remoteBranches.slice(0, limits.remote).map((branch) => {
+                const hash = branch.tipHash;
                 return (
                   <RefRow
                     key={`remote-${branch.fullName}`}
@@ -328,20 +378,23 @@ export function Sidebar({
                   />
                 );
               })}
+              {remoteBranches.length > limits.remote && (
+                <ShowMore
+                  remaining={remoteBranches.length - limits.remote}
+                  onClick={() => setLimits((prev) => ({ ...prev, remote: prev.remote + REF_WINDOW }))}
+                />
+              )}
             </Section>
 
             <Section
               title="Tags"
               count={tags.length}
-              open={sections.tags}
+              total={snapshot.tags?.length ?? 0}
+              open={sections.tags || (hasFilter && tags.length > 0)}
               onToggle={() => toggle('tags')}
             >
-              {tags.map((tag) => {
-                const hash =
-                  hashFromDecorations(
-                    snapshot,
-                    (decoration) => decoration.type === 'tag' && decoration.data.name === tag.name,
-                  ) ?? tag.targetHash;
+              {tags.slice(0, limits.tags).map((tag) => {
+                const hash = tag.targetHash;
                 return (
                   <RefRow
                     key={`tag-${tag.name}`}
@@ -362,6 +415,12 @@ export function Sidebar({
                   />
                 );
               })}
+              {tags.length > limits.tags && (
+                <ShowMore
+                  remaining={tags.length - limits.tags}
+                  onClick={() => setLimits((prev) => ({ ...prev, tags: prev.tags + REF_WINDOW }))}
+                />
+              )}
             </Section>
           </>
         )}

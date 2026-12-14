@@ -1,7 +1,18 @@
 import * as React from 'react';
+import {
+  getCommitDiff,
+  getCommitFileDiff,
+  getWorkingDiff,
+  getWorkingFileDiff,
+} from '../api';
 import { OpenFileButton } from '../OpenFileButton';
-import type { FileDiff } from '../types';
-import { countFileChanges, DiffView, statusBadge } from './DiffView';
+import type { FileDiff, FileDiffSummary } from '../types';
+import { DiffView, statusBadge } from './DiffView';
+
+/** Where lazily requested patches come from (GIT-64). */
+export type FullDiffSource =
+  | { kind: 'commit'; repoPath: string; hash: string }
+  | { kind: 'working'; repoPath: string; staged: boolean };
 
 export interface FullDiffModalProps {
   open: boolean;
@@ -9,12 +20,15 @@ export interface FullDiffModalProps {
   title: string;
   /** Optional secondary context line shown under the title. */
   subtitle?: string;
-  files: FileDiff[];
+  /** Lightweight summaries; no patch bytes are needed to render the sidebar. */
+  files: FileDiffSummary[];
   loading: boolean;
   /** Absolute repo root for the "Open file" action (VS Code host only). */
   repoPath?: string | null;
   /** File to focus when the modal opens (from the Inspector or Changes tab). */
   initialPath?: string | null;
+  /** When set, sidebar clicks fetch only that file's patch from this source. */
+  source?: FullDiffSource | null;
   onClose(): void;
 }
 
@@ -31,20 +45,68 @@ const BADGE_COLORS: Record<string, { background: string; text: string }> = {
 
 const fileId = (index: number): string => `full-diff-file-${index}`;
 
+interface ErrorLike {
+  message?: unknown;
+  hint?: unknown;
+  friendly?: unknown;
+}
+
+function formatError(reason: unknown): string {
+  const text = (value: unknown): string | undefined =>
+    typeof value === 'string' && value.trim() ? value.trim() : undefined;
+  if (reason instanceof Error) return text(reason.message) ?? String(reason);
+  if (typeof reason === 'string') return text(reason) ?? 'Unknown error';
+  if (reason && typeof reason === 'object') {
+    const err = reason as ErrorLike;
+    return text(err.friendly) ?? text(err.message) ?? text(err.hint) ?? 'Unknown error';
+  }
+  return 'Unknown error';
+}
+
+/** A summary with no patch still deserves a visible header and status badge. */
+function placeholderFile(summary: FileDiffSummary): FileDiff {
+  return {
+    path: summary.path,
+    oldPath: summary.oldPath,
+    status: summary.status,
+    isBinary: summary.isBinary,
+    oldSize: null,
+    newSize: null,
+    hunks: [],
+    truncated: false,
+    totalLines: 0,
+    notice: summary.isBinary ? 'Binary file changed.' : null,
+  };
+}
+
 /**
- * Spacious GitHub/GitLab-style changed-files view (GIT-47). Reuses DiffView
- * for the actual patches and keeps all selection state scoped to this modal.
+ * Spacious GitHub/GitLab-style changed-files view (GIT-47). The sidebar and
+ * summary counts come from lightweight `FileDiffSummary`s; patch bodies are
+ * fetched one file at a time (GIT-64) and cached for the life of the modal.
+ * The explicit "All files" action still uses the capped full-diff endpoints.
  */
 export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | null {
-  const { open, title, subtitle, files, loading, repoPath, initialPath, onClose } = props;
+  const { open, title, subtitle, files, loading, repoPath, initialPath, source, onClose } = props;
   const [filter, setFilter] = React.useState('');
   const [selectedPath, setSelectedPath] = React.useState<string | null>(null);
   const [collapsed, setCollapsed] = React.useState<ReadonlySet<string>>(new Set());
+  const [patches, setPatches] = React.useState<Record<string, FileDiff>>({});
+  const [loadingPaths, setLoadingPaths] = React.useState<ReadonlySet<string>>(new Set());
+  const [errors, setErrors] = React.useState<Record<string, string>>({});
+  const [allPatches, setAllPatches] = React.useState<FileDiff[] | null>(null);
+  const [allLoading, setAllLoading] = React.useState(false);
+  const [allError, setAllError] = React.useState<string | null>(null);
 
   const modalRef = React.useRef<HTMLDivElement | null>(null);
   const closeRef = React.useRef<HTMLButtonElement | null>(null);
   const previousFocus = React.useRef<HTMLElement | null>(null);
   const initialAppliedRef = React.useRef(false);
+  // Per-path counters keep a slow File A from blocking File B (or cancelling
+  // File B's result), while `allRequestRef` keeps "All files" independent of
+  // single-file clicks (GIT-64 review).
+  const pathRequestRef = React.useRef<Map<string, number>>(new Map());
+  const allRequestRef = React.useRef(0);
+  const loadPatchRef = React.useRef<(summary: FileDiffSummary) => Promise<void>>(async () => {});
 
   const safeFiles = React.useMemo(() => (Array.isArray(files) ? files : []), [files]);
 
@@ -52,23 +114,98 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
     if (!open) return;
     previousFocus.current = document.activeElement as HTMLElement | null;
     initialAppliedRef.current = false;
+    pathRequestRef.current.clear();
+    allRequestRef.current += 1;
     setFilter('');
     setCollapsed(new Set());
+    setSelectedPath(null);
+    setPatches({});
+    setLoadingPaths(new Set());
+    setErrors({});
+    setAllPatches(null);
+    setAllLoading(false);
+    setAllError(null);
     closeRef.current?.focus();
     return () => {
       previousFocus.current?.focus?.();
     };
   }, [open]);
 
-  // Apply the requested file once, when the diff is actually available. This
-  // also covers working-tree diffs that finish loading after the modal opens.
+  const loadPatch = React.useCallback(
+    async (summary: FileDiffSummary): Promise<void> => {
+      if (!source || patches[summary.path] || loadingPaths.has(summary.path)) return;
+      const requestId = (pathRequestRef.current.get(summary.path) ?? 0) + 1;
+      pathRequestRef.current.set(summary.path, requestId);
+      setLoadingPaths((previous) => new Set(previous).add(summary.path));
+      setErrors((previous) => ({ ...previous, [summary.path]: '' }));
+      try {
+        const patch =
+          source.kind === 'commit'
+            ? await getCommitFileDiff(source.repoPath, source.hash, summary.path, summary.oldPath)
+            : await getWorkingFileDiff(
+                source.repoPath,
+                source.staged,
+                summary.path,
+                summary.oldPath,
+              );
+        if (requestId !== pathRequestRef.current.get(summary.path)) return;
+        setPatches((previous) => ({
+          ...previous,
+          [summary.path]: patch ?? placeholderFile(summary),
+        }));
+      } catch (reason) {
+        if (requestId !== pathRequestRef.current.get(summary.path)) return;
+        setErrors((previous) => ({ ...previous, [summary.path]: formatError(reason) }));
+      } finally {
+        // A newer request for a *different* path must not leave this path's
+        // spinner active forever; only a newer request for this same path
+        // (after a close/reopen) may skip the cleanup.
+        if (requestId === pathRequestRef.current.get(summary.path)) {
+          setLoadingPaths((previous) => {
+            const next = new Set(previous);
+            next.delete(summary.path);
+            return next;
+          });
+        }
+      }
+    },
+    [source, patches, loadingPaths],
+  );
+  loadPatchRef.current = loadPatch;
+
+  // Apply the requested file once summaries are available. This also covers
+  // working-tree diffs that finish loading after the modal opens.
   React.useEffect(() => {
-    if (!open || initialAppliedRef.current || loading) return;
+    if (!open || initialAppliedRef.current || loading || safeFiles.length === 0) return;
     initialAppliedRef.current = true;
-    setSelectedPath(
-      initialPath && safeFiles.some((file) => file.path === initialPath) ? initialPath : null,
-    );
+    // Without a requested path, focus the first file rather than opening on
+    // the "nothing loaded yet" empty state.
+    const initial = initialPath
+      ? safeFiles.find((file) => file.path === initialPath)
+      : safeFiles[0];
+    setSelectedPath(initial?.path ?? null);
+    if (initial) void loadPatchRef.current(initial);
   }, [open, loading, initialPath, safeFiles]);
+
+  const loadAll = React.useCallback(async (): Promise<void> => {
+    if (!source || allPatches || allLoading) return;
+    const requestId = ++allRequestRef.current;
+    setAllLoading(true);
+    setAllError(null);
+    try {
+      const all =
+        source.kind === 'commit'
+          ? await getCommitDiff(source.repoPath, source.hash)
+          : await getWorkingDiff(source.repoPath, source.staged);
+      if (requestId === allRequestRef.current) setAllPatches(all ?? []);
+    } catch (reason) {
+      if (requestId === allRequestRef.current) setAllError(formatError(reason));
+    } finally {
+      if (requestId === allRequestRef.current) setAllLoading(false);
+    }
+  }, [source, allPatches, allLoading]);
+  const loadAllRef = React.useRef(loadAll);
+  loadAllRef.current = loadAll;
 
   const matchingFiles = React.useMemo(() => {
     const needle = filter.trim().toLowerCase();
@@ -80,25 +217,42 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
     );
   }, [safeFiles, filter]);
 
-  const visibleFiles = React.useMemo(
-    () => (selectedPath ? matchingFiles.filter((file) => file.path === selectedPath) : matchingFiles),
-    [matchingFiles, selectedPath],
+  const matchingPaths = React.useMemo(
+    () => new Set(matchingFiles.map((file) => file.path)),
+    [matchingFiles],
   );
+
+  const visibleFiles = React.useMemo(() => {
+    if (selectedPath) {
+      if (!matchingPaths.has(selectedPath)) return [];
+      // A lazily fetched single-file patch is authoritative: `allPatches`
+      // may be a truncated stub from the capped full-diff endpoint.
+      const patch = patches[selectedPath];
+      if (patch) return [patch];
+      const fromAll = allPatches?.find((file) => file.path === selectedPath);
+      return fromAll ? [fromAll] : [];
+    }
+    const loaded = allPatches ?? Object.values(patches);
+    return loaded.filter((file) => matchingPaths.has(file.path));
+  }, [selectedPath, matchingPaths, allPatches, patches]);
 
   const stats = React.useMemo(
     () =>
       safeFiles.reduce(
-        (total, file) => {
-          const counts = countFileChanges(file);
-          return {
-            additions: total.additions + counts.additions,
-            deletions: total.deletions + counts.deletions,
-          };
-        },
+        (total, file) => ({
+          additions: total.additions + file.additions,
+          deletions: total.deletions + file.deletions,
+        }),
         { additions: 0, deletions: 0 },
       ),
     [safeFiles],
   );
+
+  const mainLoading =
+    loading ||
+    (selectedPath !== null && loadingPaths.has(selectedPath)) ||
+    (selectedPath === null && !allPatches && allLoading);
+  const patchError = selectedPath ? errors[selectedPath] : null;
 
   // Scroll the right pane to the file selected in the left pane.
   React.useEffect(() => {
@@ -145,6 +299,16 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
       return next;
     });
   }, []);
+
+  const selectFile = (file: FileDiffSummary): void => {
+    setSelectedPath(file.path);
+    void loadPatch(file);
+  };
+
+  const selectAll = (): void => {
+    setSelectedPath(null);
+    void loadAllRef.current();
+  };
 
   if (!open) return null;
 
@@ -196,7 +360,7 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
             <button
               type="button"
               className={`full-diff-file-row full-diff-all-row${selectedPath === null ? ' is-active' : ''}`}
-              onClick={() => setSelectedPath(null)}
+              onClick={selectAll}
             >
               <span className="full-diff-badge full-diff-badge--all">Σ</span>
               <span className="full-diff-file-path">All files</span>
@@ -206,7 +370,6 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
               {matchingFiles.map((file, index) => {
                 const badge = statusBadge(file.status);
                 const color = BADGE_COLORS[badge] ?? { background: '#30363d', text: '#c9d1d9' };
-                const counts = countFileChanges(file);
                 const pathLabel =
                   file.oldPath && file.oldPath !== file.path
                     ? `${file.oldPath} → ${file.path}`
@@ -217,7 +380,7 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
                     type="button"
                     className={`full-diff-file-row${selectedPath === file.path ? ' is-active' : ''}`}
                     title={pathLabel}
-                    onClick={() => setSelectedPath(file.path)}
+                    onClick={() => selectFile(file)}
                   >
                     <span
                       className="full-diff-badge"
@@ -226,9 +389,12 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
                       {badge}
                     </span>
                     <span className="full-diff-file-path">{pathLabel}</span>
-                    <span className="full-diff-file-count" title={`+${counts.additions} / -${counts.deletions}`}>
-                      <span className="diff-additions">+{counts.additions}</span>{' '}
-                      <span className="diff-deletions">−{counts.deletions}</span>
+                    <span
+                      className="full-diff-file-count"
+                      title={`+${file.additions} / -${file.deletions}`}
+                    >
+                      <span className="diff-additions">+{file.additions}</span>{' '}
+                      <span className="diff-deletions">−{file.deletions}</span>
                     </span>
                   </button>
                 );
@@ -240,14 +406,33 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
           </aside>
 
           <main className="full-diff-main">
-            <DiffView
-              files={visibleFiles}
-              loading={loading}
-              repoPath={repoPath}
-              fileId={(_file, index) => fileId(index)}
-              collapsedPaths={collapsed}
-              onToggleCollapse={toggleCollapse}
-            />
+            {patchError && (
+              <div className="full-diff-empty" role="alert">
+                Could not load this file: {patchError}
+              </div>
+            )}
+            {allError && (
+              <div className="full-diff-empty" role="alert">
+                Could not load all files: {allError}
+              </div>
+            )}
+            {!mainLoading && !patchError && visibleFiles.length === 0 && (
+              <div className="full-diff-empty">
+                {selectedPath === null
+                  ? 'Only files whose patch has been loaded are shown. Select a file (or “All files”) to load its diff.'
+                  : 'No patch is available for this file.'}
+              </div>
+            )}
+            {(mainLoading || visibleFiles.length > 0) && (
+              <DiffView
+                files={visibleFiles}
+                loading={mainLoading}
+                repoPath={repoPath}
+                fileId={(_file, index) => fileId(index)}
+                collapsedPaths={collapsed}
+                onToggleCollapse={toggleCollapse}
+              />
+            )}
           </main>
         </div>
       </div>

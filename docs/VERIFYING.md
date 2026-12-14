@@ -25,7 +25,8 @@ bash scripts/verify.sh                               # everything below, in one 
    `docs/CONTRACT.md` registry, and camelCase parameter keys
    (`deleteRemote`, nested `opts.startPoint`) must agree.
 2. `cargo fmt --all -- --check` (advisory) and `cargo test --workspace`
-   (`git-core`, `git-rpc` stdio tests, `src-tauri`).
+   (`git-core`, including the `large_repo.rs` synthetic 2,000-commit / 200-branch
+   pagination test, `git-rpc` stdio tests, `src-tauri`).
 3. `cargo build -p git-rpc` — the binary the VS Code host talks to.
 4. UI type check plus both production builds (`npm run build` and
    `npm run build:vscode` in `ui/`), followed by `npm test --prefix ui`
@@ -153,6 +154,55 @@ name instead (a `*.vsix` glob works in bash/zsh but not in PowerShell).
 - [ ] **Untrusted repo message** — the untrusted / non-repository message is the
       same friendly `GitError` shown on desktop, not a raw JSON-RPC envelope.
 
+## Large repository & Remote SSH smoke checklist
+
+These steps target the scale/latency hardening in GIT-66: multi-megabyte history
+and ref payloads, a slow filesystem over Remote SSH, and a webview that is
+hidden while background polling continues. Use a repository with at least
+2,000 commits and 200+ branches (the generator in
+`git-core/tests/large_repo.rs` builds one in under a second) and drive it once
+in a local window, then again through **Remote - SSH** with the folder opened on
+the remote host so the extension host and `git-rpc` run alongside the repo.
+A few hundred ms per round trip over SSH is expected; the UI must never appear
+frozen while an RPC is in flight.
+
+- [ ] **Initial open responsiveness** — opening the repo paints the graph and
+      tab promptly with only the first 1,000 commits. It must not wait for a
+      full walk of all 2,000+ commits or a scan of every ref; over SSH the extra
+      latency is only the file-system round trip, not a UI stall.
+- [ ] **"Load more commits"** — scrolling to the bottom and clicking
+      **Load more commits** appends the next disjoint 1,000 commits ("(current
+      branch)" / "(all branches)" in the footer) with no duplicate rows, keeps
+      the scroll position, and hides the control at the end of history.
+- [ ] **Current branch / All branches toggle** — clicking **All branches** in
+      the top bar surfaces commits that exist only on other branches (including
+      the 200+ topic tips) without re-fetching the first page; clicking
+      **Current branch** restores the checked-out branch's history. Decorations
+      stay attached to the correct rows in both scopes.
+- [ ] **Sidebar filter with thousands of refs** — typing in the sidebar filter
+      narrows hundreds/thousands of branch, remote and tag entries as you type
+      (a "matched / total" count replaces the section total); clearing it
+      restores the full list. Rapid keystrokes stay responsive and do not queue
+      a burst of RPCs or freeze the webview.
+- [ ] **Async "Changes" badge** — on open, the **Changes** tab and its badge
+      populate asynchronously *after* the graph paints; staging/unstaging
+      updates the badge immediately even while a large diff is loading, and a
+      slow status call never blocks the timeline.
+- [ ] **Single-file diff loading** — clicking one changed file loads only that
+      file's diff (not the whole commit/working diff); a multi-megabyte file
+      renders complete, uncorrupted hunks without blocking the next click.
+      Rename, binary and mode-change notices still render, and **All files** is
+      only fetched when explicitly requested.
+- [ ] **Polling pauses when hidden** — switching to another tab or minimizing
+      the window stops `check_external_changes` polling (`document.hidden`);
+      returning to the webview resumes it and surfaces commits/branches made
+      externally while hidden. Confirm in the Output Channel / a process trace
+      that no polls fire while hidden.
+- [ ] **Remote SSH process hygiene** — `git-rpc` runs on the remote host next to
+      the repository; stdout stays protocol-clean (no interleaved JSON lines)
+      under a burst of concurrent opens/polls, and closing the panel/window
+      leaves no orphan `git-rpc` process remotely or locally.
+
 ## Results template
 
 ```text
@@ -165,6 +215,7 @@ Hosts:              [ ] Tauri desktop  [ ] VS Code (F5)  [ ] VS Code (.vsix)
 Automated checks:   [ ] scripts/check-contract.mjs  [ ] scripts/verify.sh
 Tauri smoke:        [ ] pass  [ ] fail — notes:
 VS Code smoke:      [ ] pass  [ ] fail — notes:
+Large repo / SSH:   [ ] pass  [ ] fail — notes:
 Orphan git-rpc:     [ ] none found after panel close and window close
 Sign-off:           <name / date>
 ```

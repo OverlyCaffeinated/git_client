@@ -4,26 +4,27 @@
 //! dispatched onto a bounded pool of worker threads reading from a shared
 //! channel, so a burst of input cannot spawn unlimited threads or git
 //! subprocesses while a slow remote operation still never blocks a local one.
-//! Responses are serialized under a shared stdout mutex so no two JSON lines
-//! can interleave. The command registry, camelCase parameter keys, watcher
-//! lifecycle and error envelope are the ones documented in `docs/CONTRACT.md`
-//! and implemented by `src-tauri/src/commands.rs`.
+//! Each response is serialized to a complete line *before* taking the shared
+//! stdout mutex; the lock covers only `write_all` + `flush`, so a large payload
+//! never stalls another worker while it is being encoded. The command registry,
+//! camelCase parameter keys, watcher lifecycle and error envelope are the ones
+//! documented in `docs/CONTRACT.md` and implemented by `src-tauri/src/commands.rs`.
 
 use std::any::Any;
 use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use git_core::{
-    BranchOptions, CommitOptions, GitError, GitErrorKind, GitRepo, RepoWatcher, Result,
-    WatcherState,
+    root_and_fingerprint, BranchOptions, CommitOptions, GitError, GitErrorKind, GitRepo,
+    HistoryOptions, RepoWatcher, Result, SnapshotOptions, WatcherState,
 };
 
 /// Removes an id from the in-flight set when a worker finishes (or panics), so
@@ -48,29 +49,79 @@ fn protocol_error(message: impl Into<String>) -> GitError {
     GitError::new(GitErrorKind::Other, message)
 }
 
-fn success_response(id: Value, result: Value) -> Value {
-    json!({ "id": id, "ok": true, "result": result })
+/// Immediate (reader-thread) protocol errors also use the typed envelope.
+fn protocol_error_line(id: &Value, message: impl Into<String>) -> String {
+    serialize_error(id, &protocol_error(message))
 }
 
-fn error_response(id: Value, error: GitError) -> Value {
-    json!({ "id": id, "ok": false, "error": error })
+/// Typed wire envelopes. Serializing these directly avoids building a second
+/// `serde_json::Value` tree for the envelope: the result (already a `Value`
+/// from `dispatch`) is streamed straight into the final line.
+#[derive(Serialize)]
+struct RpcOk<'a> {
+    id: &'a Value,
+    ok: bool,
+    result: &'a Value,
 }
 
-/// Write exactly one complete JSON line. The lock covers the write *and* the
-/// flush, so concurrently finishing requests cannot interleave their bytes.
-fn write_response<W: Write>(stdout: &Arc<Mutex<W>>, response: &Value) {
-    let line = serde_json::to_string(response).unwrap_or_else(|err| {
-        // Our response shapes are always serializable; keep the frame valid
-        // even if an unexpected value slips through.
-        let fallback = GitError::with_details(
-            GitErrorKind::Other,
-            "Could not serialize response",
-            err.to_string(),
-        );
-        json!({ "id": Value::Null, "ok": false, "error": fallback }).to_string()
-    });
+#[derive(Serialize)]
+struct RpcErr<'a> {
+    id: &'a Value,
+    ok: bool,
+    error: &'a GitError,
+}
+
+/// Last-resort frame if even the typed envelope cannot be serialized. These
+/// types are infallible in practice; this only keeps stdout protocol-valid.
+fn serialization_fallback(id: &Value, err: serde_json::Error) -> String {
+    let fallback = GitError::with_details(
+        GitErrorKind::Other,
+        "Could not serialize response",
+        err.to_string(),
+    );
+    serde_json::to_string(&RpcErr {
+        id,
+        ok: false,
+        error: &fallback,
+    })
+    .unwrap_or_else(|_| {
+        r#"{"id":null,"ok":false,"error":{"kind":"other","message":"Could not serialize response"}}"#
+            .to_string()
+    })
+}
+
+/// Encode a complete response line *outside* any lock.
+fn serialize_ok(id: &Value, result: &Value) -> String {
+    serde_json::to_string(&RpcOk {
+        id,
+        ok: true,
+        result,
+    })
+    .unwrap_or_else(|err| serialization_fallback(id, err))
+}
+
+fn serialize_error(id: &Value, error: &GitError) -> String {
+    serde_json::to_string(&RpcErr {
+        id,
+        ok: false,
+        error,
+    })
+    .unwrap_or_else(|err| serialization_fallback(id, err))
+}
+
+/// Write exactly one pre-serialized JSON line. The lock covers the write *and*
+/// the flush, so concurrently finishing requests cannot interleave their bytes,
+/// but no encoding work happens while the lock is held.
+fn write_response<W: Write>(stdout: &Arc<Mutex<W>>, line: &str) {
+    let mut frame = String::with_capacity(line.len() + 1);
+    frame.push_str(line);
+    frame.push('\n');
     let mut stdout = lock(stdout);
-    if writeln!(stdout, "{line}").and_then(|_| stdout.flush()).is_err() {
+    if stdout
+        .write_all(frame.as_bytes())
+        .and_then(|_| stdout.flush())
+        .is_err()
+    {
         eprintln!("git-rpc: could not write response (stdout closed?)");
     }
 }
@@ -92,7 +143,13 @@ type JobReceiver = Arc<Mutex<mpsc::Receiver<Job>>>;
 /// Number of concurrent requests the daemon services at once. Extra requests
 /// queue in the channel instead of spawning more OS threads (and git
 /// subprocesses) without bound.
-const WORKER_COUNT: usize = 4;
+///
+/// Six (up from four) leaves spare capacity for quick interactive calls such
+/// as `check_external_changes` / `get_commit_detail` while a few heavy
+/// snapshot or diff requests are in flight. It is deliberately modest and
+/// fixed: each worker may spawn git subprocesses, so sizing it to every CPU on
+/// a large machine would multiply that load without helping interactive latency.
+const WORKER_COUNT: usize = 6;
 
 /// Pull a human-readable message out of a panic payload.
 fn panic_payload(payload: &dyn Any) -> String {
@@ -122,23 +179,25 @@ where
         params,
         guard,
     } = job;
+    // Serialize the envelope here, outside the stdout lock: a multi-megabyte
+    // diff or snapshot cannot hold up other workers' writes while encoding.
     let response = match catch_unwind(AssertUnwindSafe(|| dispatch_fn(&method, &params))) {
-        Ok(Ok(result)) => success_response(id, result),
-        Ok(Err(err)) => error_response(id, err),
+        Ok(Ok(result)) => serialize_ok(&id, &result),
+        Ok(Err(err)) => serialize_error(&id, &err),
         Err(panic) => {
             let message = panic_payload(panic.as_ref());
             eprintln!("git-rpc: request {id} panicked: {message}");
-            error_response(
-                id,
-                GitError::new(
+            serialize_error(
+                &id,
+                &GitError::new(
                     GitErrorKind::Other,
                     format!("Worker panicked while handling request: {message}"),
                 ),
             )
         }
     };
-    // The response is fully built at this point; drop the guard before the
-    // line becomes visible to the client so the id is already reusable.
+    // The response line is fully built at this point; drop the guard before it
+    // becomes visible to the client so the id is already reusable.
     drop(guard);
     write_response(stdout, &response);
 }
@@ -181,9 +240,11 @@ where
         .collect()
 }
 
-/// A parsed request: either an immediate protocol error or work for a thread.
+/// A parsed request: either an immediate (pre-serialized) protocol error or
+/// work for a thread. Keeping the line a `String` means the reader thread never
+/// allocates an envelope `Value` either.
 enum Prepared {
-    Respond(Value),
+    Respond(String),
     Dispatch {
         id: Value,
         method: String,
@@ -199,9 +260,9 @@ fn prepare(line: &str, in_flight: &Arc<Mutex<HashSet<String>>>) -> Prepared {
         Ok(value) => value,
         Err(err) => {
             eprintln!("git-rpc: malformed JSON request: {err}");
-            return Prepared::Respond(error_response(
-                Value::Null,
-                GitError::with_details(
+            return Prepared::Respond(serialize_error(
+                &Value::Null,
+                &GitError::with_details(
                     GitErrorKind::Other,
                     "Malformed JSON request",
                     err.to_string(),
@@ -211,24 +272,21 @@ fn prepare(line: &str, in_flight: &Arc<Mutex<HashSet<String>>>) -> Prepared {
     };
 
     let Some(object) = value.as_object() else {
-        return Prepared::Respond(error_response(
-            Value::Null,
-            protocol_error("Request must be a JSON object"),
+        return Prepared::Respond(protocol_error_line(
+            &Value::Null,
+            "Request must be a JSON object",
         ));
     };
 
     let id = match object.get("id") {
         Some(id @ (Value::Number(_) | Value::String(_))) => id.clone(),
         Some(raw) => {
-            return Prepared::Respond(error_response(
-                raw.clone(),
-                protocol_error("'id' must be a number or string"),
-            ))
+            return Prepared::Respond(protocol_error_line(raw, "'id' must be a number or string"))
         }
         None => {
-            return Prepared::Respond(error_response(
-                Value::Null,
-                protocol_error("Missing required field 'id'"),
+            return Prepared::Respond(protocol_error_line(
+                &Value::Null,
+                "Missing required field 'id'",
             ))
         }
     };
@@ -236,9 +294,9 @@ fn prepare(line: &str, in_flight: &Arc<Mutex<HashSet<String>>>) -> Prepared {
     let method = match object.get("method").and_then(Value::as_str) {
         Some(method) => method.to_string(),
         None => {
-            return Prepared::Respond(error_response(
-                id,
-                protocol_error("Missing or invalid field 'method' (expected a string)"),
+            return Prepared::Respond(protocol_error_line(
+                &id,
+                "Missing or invalid field 'method' (expected a string)",
             ))
         }
     };
@@ -246,9 +304,9 @@ fn prepare(line: &str, in_flight: &Arc<Mutex<HashSet<String>>>) -> Prepared {
     let params = match object.get("params").and_then(Value::as_object) {
         Some(params) => params.clone(),
         None => {
-            return Prepared::Respond(error_response(
-                id,
-                protocol_error("Missing or invalid field 'params' (expected an object)"),
+            return Prepared::Respond(protocol_error_line(
+                &id,
+                "Missing or invalid field 'params' (expected an object)",
             ))
         }
     };
@@ -257,10 +315,7 @@ fn prepare(line: &str, in_flight: &Arc<Mutex<HashSet<String>>>) -> Prepared {
     {
         let mut ids = lock(in_flight);
         if !ids.insert(key.clone()) {
-            return Prepared::Respond(error_response(
-                id,
-                protocol_error("Duplicate in-flight request id"),
-            ));
+            return Prepared::Respond(protocol_error_line(&id, "Duplicate in-flight request id"));
         }
     }
 
@@ -353,18 +408,45 @@ fn param_value<T: serde::de::DeserializeOwned>(
     }
 }
 
+/// Like `param_value`, but an absent or explicit `null` means "use defaults".
+fn param_opt_value<T: serde::de::DeserializeOwned>(
+    params: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<T>> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|err| {
+                GitError::with_details(
+                    GitErrorKind::Other,
+                    format!("Invalid parameter '{key}'"),
+                    err.to_string(),
+                )
+            }),
+    }
+}
+
 /// The canonical command registry. Method names and params are taken verbatim
 /// from `ui/src/api.ts` / `docs/CONTRACT.md`; results match the Tauri commands.
 fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &WatcherState) -> Result<Value> {
     match method {
         "open_repository" | "get_snapshot" => {
             let path = param_string(params, "path")?;
+            let opts = param_opt_value::<SnapshotOptions>(params, "opts")?;
             let snapshot = blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
-                let snapshot = repo.snapshot()?;
+                let snapshot = match &opts {
+                    Some(opts) => repo.snapshot_with_options(opts)?,
+                    None => repo.snapshot()?,
+                };
                 Ok((repo.root().to_path_buf(), snapshot))
             })?;
             to_value(snapshot)
+        }
+        "get_status" => {
+            let path = param_string(params, "path")?;
+            to_value(GitRepo::open(&path)?.get_status()?)
         }
         "validate_path" => {
             let path = param_string(params, "path")?;
@@ -372,9 +454,9 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
         }
         "check_external_changes" => {
             let path = param_string(params, "path")?;
-            let repo = GitRepo::open(&path)?;
-            let root = repo.root().to_path_buf();
-            let current = RepoWatcher::new(&root).fingerprint()?;
+            // The cached helper resolves the root only on a miss, so repeated
+            // polls spawn no `git rev-parse` subprocesses.
+            let (root, current) = root_and_fingerprint(Path::new(&path))?;
             to_value(watchers.observe(&root, current))
         }
         "get_commit_diff" => {
@@ -382,49 +464,85 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             let hash = param_string(params, "hash")?;
             to_value(GitRepo::open(&path)?.commit_diff(&hash)?)
         }
+        "get_commit_files" => {
+            let path = param_string(params, "path")?;
+            let hash = param_string(params, "hash")?;
+            to_value(GitRepo::open(&path)?.commit_files(&hash)?)
+        }
+        "get_commit_file_diff" => {
+            let path = param_string(params, "path")?;
+            let hash = param_string(params, "hash")?;
+            let file_path = param_string(params, "filePath")?;
+            let old_path = param_opt_value::<String>(params, "oldPath")?;
+            to_value(GitRepo::open(&path)?.commit_file_diff(&hash, &file_path, old_path.as_deref())?)
+        }
         "get_working_diff" => {
             let path = param_string(params, "path")?;
             let staged = param_bool(params, "staged")?;
             to_value(GitRepo::open(&path)?.working_diff(staged)?)
         }
+        "get_working_file_diff" => {
+            let path = param_string(params, "path")?;
+            let staged = param_bool(params, "staged")?;
+            let file_path = param_string(params, "filePath")?;
+            let old_path = param_opt_value::<String>(params, "oldPath")?;
+            to_value(GitRepo::open(&path)?.working_file_diff(
+                staged,
+                &file_path,
+                old_path.as_deref(),
+            )?)
+        }
+        "get_history_page" => {
+            let path = param_string(params, "path")?;
+            let opts = param_value::<HistoryOptions>(params, "opts")?;
+            to_value(GitRepo::open(&path)?.walk_history_page(&opts)?)
+        }
+        "get_commit_detail" => {
+            let path = param_string(params, "path")?;
+            let hash = param_string(params, "hash")?;
+            to_value(GitRepo::open(&path)?.commit_detail(&hash)?)
+        }
+        "get_branch_delete_info" => {
+            let path = param_string(params, "path")?;
+            let name = param_string(params, "name")?;
+            to_value(GitRepo::open(&path)?.branch_delete_info(&name)?)
+        }
         "checkout_branch" => {
             let path = param_string(params, "path")?;
             let name = param_string(params, "name")?;
-            let snapshot = blocking_with_clean(watchers, || {
+            blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
                 repo.checkout_branch(&name)?;
-                let snapshot = repo.snapshot()?;
-                Ok((repo.root().to_path_buf(), snapshot))
+                Ok((repo.root().to_path_buf(), ()))
             })?;
-            to_value(snapshot)
+            // One scoped refresh happens in the UI after this succeeds.
+            to_value(())
         }
         "create_branch" => {
             let path = param_string(params, "path")?;
             let opts = param_value::<BranchOptions>(params, "opts")?;
-            let snapshot = blocking_with_clean(watchers, || {
+            blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
                 repo.create_branch(&opts)?;
-                let snapshot = repo.snapshot()?;
-                Ok((repo.root().to_path_buf(), snapshot))
+                Ok((repo.root().to_path_buf(), ()))
             })?;
-            to_value(snapshot)
+            to_value(())
         }
         "delete_branch" => {
             let path = param_string(params, "path")?;
             let name = param_string(params, "name")?;
             let force = param_bool(params, "force")?;
             let delete_remote = param_bool(params, "deleteRemote")?;
-            let snapshot = blocking_with_clean(watchers, || {
+            blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
                 repo.delete_branch(&name, force, delete_remote)?;
-                let snapshot = repo.snapshot()?;
-                Ok((repo.root().to_path_buf(), snapshot))
+                Ok((repo.root().to_path_buf(), ()))
             })?;
-            to_value(snapshot)
+            to_value(())
         }
         "fetch_remote" | "pull_remote" | "push_remote" => {
             let path = param_string(params, "path")?;
-            let snapshot = blocking_with_clean(watchers, || {
+            blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
                 match method {
                     "fetch_remote" => repo.fetch()?,
@@ -432,52 +550,52 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
                     "push_remote" => repo.push()?,
                     _ => unreachable!("matched by the outer arm"),
                 }
-                let snapshot = repo.snapshot()?;
-                Ok((repo.root().to_path_buf(), snapshot))
+                Ok((repo.root().to_path_buf(), ()))
             })?;
-            to_value(snapshot)
+            to_value(())
         }
+        // Staging changes only the index: return the new status, not a full
+        // snapshot, so no commit history or ref list is re-walked.
         "stage_files" | "unstage_files" => {
             let path = param_string(params, "path")?;
             let paths = param_strings(params, "paths")?;
             let staging = method == "stage_files";
-            let snapshot = blocking_with_clean(watchers, || {
+            let status = blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
                 if staging {
                     repo.stage_files(&paths)?;
                 } else {
                     repo.unstage_files(&paths)?;
                 }
-                let snapshot = repo.snapshot()?;
-                Ok((repo.root().to_path_buf(), snapshot))
+                let status = repo.get_status()?;
+                Ok((repo.root().to_path_buf(), status))
             })?;
-            to_value(snapshot)
+            to_value(status)
         }
         "stage_all" | "unstage_all" => {
             let path = param_string(params, "path")?;
             let staging = method == "stage_all";
-            let snapshot = blocking_with_clean(watchers, || {
+            let status = blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
                 if staging {
                     repo.stage_all()?;
                 } else {
                     repo.unstage_all()?;
                 }
-                let snapshot = repo.snapshot()?;
-                Ok((repo.root().to_path_buf(), snapshot))
+                let status = repo.get_status()?;
+                Ok((repo.root().to_path_buf(), status))
             })?;
-            to_value(snapshot)
+            to_value(status)
         }
         "commit" => {
             let path = param_string(params, "path")?;
             let opts = param_value::<CommitOptions>(params, "opts")?;
-            let snapshot = blocking_with_clean(watchers, || {
+            blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
                 repo.commit(&opts)?;
-                let snapshot = repo.snapshot()?;
-                Ok((repo.root().to_path_buf(), snapshot))
+                Ok((repo.root().to_path_buf(), ()))
             })?;
-            to_value(snapshot)
+            to_value(())
         }
         "head_label" => {
             let path = param_string(params, "path")?;

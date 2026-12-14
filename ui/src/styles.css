@@ -466,6 +466,29 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 .topbar-git-actions .btn { padding: 6px 10px; font-size: 12px; }
 .topbar-git-actions .btn[aria-busy="true"] { border-color: var(--accent); color: var(--accent); }
 
+/* History scope switch (GIT-62): one click restarts from HEAD or all refs. */
+.scope-toggle {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.scope-toggle button {
+  padding: 5px 9px;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  font-family: inherit;
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.scope-toggle button + button { border-left: 1px solid var(--border); }
+.scope-toggle button:hover:not(:disabled) { background: var(--bg-row); color: var(--text); }
+.scope-toggle button[aria-pressed="true"] { background: var(--accent-soft); color: var(--text); }
+.scope-toggle button:disabled { opacity: 0.5; cursor: default; }
+
 .sync-badge {
   display: inline-flex;
   align-items: center;
@@ -480,6 +503,36 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 }
 .sync-badge--ahead { background: var(--green-soft); color: var(--green); }
 .sync-badge--behind { background: var(--amber-soft); color: var(--amber); }
+
+/* Settings popover (GIT-65): lightweight preferences anchored to the gear. */
+.settings-wrap { position: relative; display: inline-flex; }
+.settings-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  width: 232px;
+  padding: 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-panel, #131b25);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+}
+.settings-title { font-size: 12px; font-weight: 650; color: var(--text); }
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+.settings-row input[type="number"] { width: 78px; padding: 4px 6px; font-size: 11px; }
+.settings-row select { padding: 4px 6px; font-size: 11px; }
+.settings-popover .btn { justify-content: center; }
 
 @media (max-width: 960px) {
   .topbar-git-actions { gap: 4px; }
@@ -637,6 +690,21 @@ body.is-resizing * {
   color: var(--text-dim);
 }
 .section-body { padding: 2px 6px 6px; }
+.section-more {
+  display: block;
+  width: calc(100% - 12px);
+  margin: 3px 6px;
+  padding: 5px 6px;
+  border: 1px dashed var(--border);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-dim);
+  font-family: inherit;
+  font-size: 11px;
+  text-align: center;
+  cursor: pointer;
+}
+.section-more:hover { background: var(--bg-row); color: var(--text); }
 
 .ref-row {
   display: flex;
@@ -737,6 +805,18 @@ body.is-resizing * {
 .graph-canvas { display: block; flex: 0 0 auto; }
 .graph-canvas-empty { fill: var(--text-dim); font-family: var(--mono); font-size: 11px; }
 .timeline { flex: 1; min-width: 0; }
+.timeline-shell { min-width: 0; }
+.timeline-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex: 0 0 auto;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+  color: var(--text-dim);
+  font-size: 11px;
+}
 .commit-row,
 .commit-item {
   display: flex;

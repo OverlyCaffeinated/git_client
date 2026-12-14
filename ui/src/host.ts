@@ -13,15 +13,32 @@
 export type HostKind = 'tauri' | 'vscode';
 
 /**
- * An event pushed by the host into the webview. Currently the only event is
- * the initial (or changed) set of VS Code workspace folders, which the store
- * turns into repository tabs.
+ * Lightweight preferences shared by both hosts. VS Code pushes these from
+ * `contributes.configuration`; Tauri reads/writes them through host storage.
+ * All fields are optional so a partial update can be replayed on its own.
  */
-export interface HostEvent {
-  type: 'workspaceFolders';
-  /** Absolute filesystem paths of the workspace folders. */
-  folders: string[];
+export interface HostConfig {
+  /** Commits per history page (100..5000). */
+  pageSize?: number;
+  /** Seconds between external-change polls; 0 disables auto-refresh (0..300). */
+  pollIntervalSeconds?: number;
+  /** VS Code setting value: 'currentBranch' | 'allBranches'. */
+  defaultHistoryScope?: string;
 }
+
+/**
+ * An event pushed by the host into the webview. `workspaceFolders` becomes
+ * repository tabs, `visibility` pauses polling for a backgrounded webview and
+ * `config` keeps page size / refresh settings in sync with the host.
+ */
+export type HostEvent =
+  | {
+      type: 'workspaceFolders';
+      /** Absolute filesystem paths of the workspace folders. */
+      folders: string[];
+    }
+  | { type: 'visibility'; visible: boolean }
+  | { type: 'config'; config: HostConfig };
 
 export interface HostBridge {
   kind: HostKind;
@@ -41,6 +58,9 @@ export interface HostBridge {
 
   /** Ask the host to reveal a file in its own editor (VS Code). */
   openFileInEditor?(repoPath: string, relativePath: string, line?: number): Promise<void>;
+
+  /** Open the host's own settings surface (VS Code Settings view). */
+  openSettings?(): void;
 }
 
 // Default to the desktop host. Vite's `vscode` mode replaces this module with

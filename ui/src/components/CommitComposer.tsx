@@ -12,6 +12,12 @@ export interface CommitComposerProps {
   /** Merge conflicts must be resolved before committing. */
   hasConflicts?: boolean;
   /**
+   * Working-tree status is still loading: block submission and explain why,
+   * but keep the text inputs editable so typing is never interrupted by a
+   * background refresh.
+   */
+  statusLoading?: boolean;
+  /**
    * In-flight commit state, owned by the parent so it stays accurate across
    * tab remounts. Single source of truth for the submitting UI.
    */
@@ -130,6 +136,7 @@ export function CommitComposer({
   stagedCount,
   identityOk = true,
   hasConflicts = false,
+  statusLoading = false,
   submitting = false,
   onCommit,
 }: CommitComposerProps) {
@@ -145,9 +152,11 @@ export function CommitComposer({
     stagedCount > 0 &&
     identityOk &&
     !hasConflicts &&
+    !statusLoading &&
     !submitting;
 
   const guidance: string[] = [];
+  if (statusLoading) guidance.push('Loading working-tree status…');
   if (hasConflicts) guidance.push('Resolve all merge conflicts before committing.');
   if (submitting) guidance.push('A commit is already in progress. Please wait.');
   if (!identityOk) guidance.push('Configure git user.name and user.email to enable committing.');

@@ -143,6 +143,99 @@ pub struct WorkingTreeStatus {
     pub has_conflicts: bool,
 }
 
+/// Which refs a history walk starts from. The default is the current branch
+/// (`HEAD`); `all_refs` uses `git log --all`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum HistoryScope {
+    #[default]
+    CurrentBranch,
+    AllRefs,
+}
+
+/// Options for one page of history. Missing/null fields fall back to the same
+/// defaults as an omitted `opts` object so old callers keep working.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HistoryOptions {
+    pub limit: Option<usize>,
+    pub skip: Option<usize>,
+    pub scope: Option<HistoryScope>,
+    /// Tip to walk from on `current_branch` (drift-free paging). Falls back to
+    /// HEAD when it no longer resolves to a commit.
+    pub anchor_hash: Option<String>,
+}
+
+impl HistoryOptions {
+    pub const DEFAULT_LIMIT: usize = 1000;
+    pub const MAX_LIMIT: usize = 5000;
+
+    pub fn limit(&self) -> usize {
+        self.limit
+            .unwrap_or(Self::DEFAULT_LIMIT)
+            .clamp(1, Self::MAX_LIMIT)
+    }
+
+    pub fn skip(&self) -> usize {
+        self.skip.unwrap_or(0)
+    }
+
+    pub fn scope(&self) -> HistoryScope {
+        self.scope.unwrap_or_default()
+    }
+}
+
+/// Options accepted by `open_repository` / `get_snapshot`. In addition to the
+/// history paging fields, `include_status` can skip the working-tree scan
+/// (reserved for callers that only need ref/history data).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SnapshotOptions {
+    pub limit: Option<usize>,
+    pub skip: Option<usize>,
+    pub scope: Option<HistoryScope>,
+    pub anchor_hash: Option<String>,
+    pub include_status: Option<bool>,
+}
+
+impl SnapshotOptions {
+    pub fn history_options(&self) -> HistoryOptions {
+        HistoryOptions {
+            limit: self.limit,
+            skip: self.skip,
+            scope: self.scope,
+            anchor_hash: self.anchor_hash.clone(),
+        }
+    }
+
+    pub fn include_status(&self) -> bool {
+        self.include_status.unwrap_or(true)
+    }
+}
+
+/// One page of a scoped history walk. Decorations are restricted to the
+/// returned commits (plus HEAD), so a page never serializes thousands of
+/// unrelated refs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryPage {
+    pub commits: Vec<CommitSummary>,
+    pub decorations: HashMap<String, Vec<Decoration>>,
+    pub has_more: bool,
+    pub scope: HistoryScope,
+    pub anchor: Option<String>,
+}
+
+/// On-demand information for the delete-branch confirmation dialog.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchDeleteInfo {
+    pub name: String,
+    pub is_merged: bool,
+    pub unmerged_count: usize,
+    pub has_remote: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoSnapshot {
@@ -155,9 +248,20 @@ pub struct RepoSnapshot {
     pub branches: Vec<BranchInfo>,
     pub remote_branches: Vec<RemoteBranchInfo>,
     pub tags: Vec<TagInfo>,
-    pub status: WorkingTreeStatus,
+    /// `None` when the snapshot skipped the working-tree scan (`includeStatus:
+    /// false`); the UI then loads it asynchronously via `get_status`.
+    pub status: Option<WorkingTreeStatus>,
     pub ahead: usize,
     pub behind: usize,
+    /// True when more commits exist beyond the loaded history window.
+    pub has_more_commits: bool,
+    /// Scope used to load `commits`.
+    pub history_scope: HistoryScope,
+    /// Effective per-page limit (clamped to 1..=5000).
+    pub history_limit: usize,
+    /// HEAD OID when `current_branch` was opened; use as `anchorHash` for the
+    /// next page so new commits cannot shift the window.
+    pub history_anchor: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -186,6 +290,20 @@ pub struct DiffHunk {
     pub new_start: usize,
     pub new_lines: usize,
     pub lines: Vec<DiffLine>,
+}
+
+/// Lightweight changed-file metadata for one commit or side of the working
+/// tree. Generated from `--raw`/`--numstat`, so no hunks are serialized until
+/// the user actually opens a file (GIT-64).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDiffSummary {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub status: FileStatus,
+    pub additions: usize,
+    pub deletions: usize,
+    pub is_binary: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
