@@ -274,3 +274,127 @@ pullRemote(path: string): Promise<RepoSnapshot>   // invoke('pull_remote', { pat
 pushRemote(path: string): Promise<RepoSnapshot>   // invoke('push_remote', { path })
 ```
 
+## Dual-host architecture and JSON-RPC wire contract (GIT-53 / GIT-52)
+
+### Two hosts, one core, one UI
+
+```
+   shared React UI (`ui/`)  ── HostBridge ──┬── Tauri `invoke` → `src-tauri` commands
+                                            └── NDJSON stdio  → `git-rpc` binary
+                                                          both → `git-core` → `git` CLI
+```
+
+- **`git-core`** is UI- and host-agnostic. It owns `GitRepo`, every view model,
+  `GitError`, and — since GIT-53 — the shared watcher lifecycle
+  (`git_core::WatcherState`, re-exported from `git-core/src/lib.rs`).
+- **Desktop host:** `src-tauri` registers the 18 commands below with Tauri and
+  manages one `git_core::WatcherState` via `State`. The UI calls them through
+  `@tauri-apps/api/core`'s `invoke`.
+- **VS Code host (planned):** a long-lived `git-rpc` process speaks the
+  newline-delimited JSON-RPC protocol below over stdin/stdout. The extension
+  embeds the *same* `ui/` build in a webview and supplies a `HostBridge` that
+  forwards the UI's command calls (method + params) to `git-rpc`. It also owns
+  one `git_core::WatcherState`.
+- The UI never talks to Git or to either host directly. `ui/src/api.ts` remains
+  the single set of command names and camelCase parameter keys; `HostBridge`
+  only changes the transport underneath it.
+
+Both hosts must refresh the shared watcher the same way: compute the repository
+fingerprint **before** taking the state lock, then call
+`WatcherState::observe(root, fingerprint)`. The policy is identical everywhere:
+at most `MAX_WATCHERS = 32` entries, `WATCHER_TTL = 15 min`, least-recently-used
+eviction at capacity, TTL eviction on access, and poison recovery via
+`PoisonError::into_inner()` so one panicking worker cannot break future polls.
+
+### Transport: newline-delimited JSON-RPC
+
+`git-rpc` reads one UTF-8 JSON object per line from stdin and writes one JSON
+object per line to stdout. The trailing `\n` is the only frame delimiter; there
+is no `Content-Length` header and no batch array. stdout carries **only**
+protocol messages — diagnostics go to stderr. Requests may be pipelined, and
+responses may be written in a different order; clients correlate by `id`.
+
+Request:
+
+```json
+{"id":1,"method":"open_repository","params":{"path":"..."}}
+```
+
+Success:
+
+```json
+{"id":1,"ok":true,"result":...}
+```
+
+Failure:
+
+```json
+{"id":1,"ok":false,"error":<GitError>}
+```
+
+Field rules:
+
+- `id` — caller-generated JSON integer, echoed verbatim in the response. Match
+  responses by `id`; do not assume in-order replies.
+- `method` — the exact snake_case command name from the table below (the first
+  argument passed to `invoke` in `ui/src/api.ts`). Names are **not** renamed
+  between hosts.
+- `params` — always an object whose keys are the **camelCase** keys used by
+  `ui/src/api.ts`. The `git-rpc` dispatcher maps them onto the snake_case Rust
+  parameters (e.g. `deleteRemote` → `delete_remote`). Nested `opts` objects use
+  the camelCase fields in `ui/src/types.ts`: `CommitOptions` is
+  `{ summary, description }`; `BranchOptions` is
+  `{ name, startPoint, checkout }`.
+- `result` — the same serde model Tauri returns (`RepoSnapshot`, `FileDiff[]`,
+  `RepoValidation`, `boolean`, `string` as listed), serialized camelCase.
+- `error` — the exact `GitError` serialization from `git-core/src/error.rs`:
+
+  ```json
+  {"kind":"notARepository","message":"...","hint":"...","details":null,"friendly":"..."}
+  ```
+
+  `hint` and `details` are `string | null`. `kind` is one of `notARepository`,
+  `invalidPath`, `gitCommand`, `io`, `missingIdentity`, `branchExists`,
+  `branchNotFound`, `activeBranch`, `unmerged`, `conflict`, `detachedHead`,
+  `nothingToCommit`, `network`, `other`. There is no separate error code field:
+  `ok` is the discriminator and the whole `GitError` is preserved so the shared
+  UI can render the same friendly message, hint, and expandable details in both
+  hosts.
+
+This is deliberately a small transport envelope, not the full JSON-RPC 2.0
+spec: no `jsonrpc` version field, no `error.code`/`error.message` object, no
+notifications, and no batch requests. See `docs/adr/0002-dual-host-vscode.md`
+for the decision and rationale.
+
+### Command registry (all 18, names and params from `ui/src/api.ts`)
+
+| `method` | JS export (`ui/src/api.ts`) | `params` keys (camelCase) | `result` |
+| --- | --- | --- | --- |
+| `open_repository` | `openRepository` | `path` | `RepoSnapshot` |
+| `validate_path` | `validatePath` | `path` | `RepoValidation` |
+| `get_snapshot` | `getSnapshot` | `path` | `RepoSnapshot` |
+| `check_external_changes` | `checkExternalChanges` | `path` | `boolean` |
+| `get_commit_diff` | `getCommitDiff` | `path`, `hash` | `FileDiff[]` |
+| `get_working_diff` | `getWorkingDiff` | `path`, `staged` | `FileDiff[]` |
+| `checkout_branch` | `checkoutBranch` | `path`, `name` | `RepoSnapshot` |
+| `create_branch` | `createBranch` | `path`, `opts` | `RepoSnapshot` |
+| `delete_branch` | `deleteBranch` | `path`, `name`, `force`, `deleteRemote` | `RepoSnapshot` |
+| `fetch_remote` | `fetchRemote` | `path` | `RepoSnapshot` |
+| `pull_remote` | `pullRemote` | `path` | `RepoSnapshot` |
+| `push_remote` | `pushRemote` | `path` | `RepoSnapshot` |
+| `stage_files` | `stageFiles` | `path`, `paths` | `RepoSnapshot` |
+| `unstage_files` | `unstageFiles` | `path`, `paths` | `RepoSnapshot` |
+| `stage_all` | `stageAll` | `path` | `RepoSnapshot` |
+| `unstage_all` | `unstageAll` | `path` | `RepoSnapshot` |
+| `commit` | `commitChanges` | `path`, `opts` | `RepoSnapshot` |
+| `head_label` | `headLabel` | `path` | `string` |
+
+Note the one intentional name mismatch: the Rust command and wire method are
+`commit`, while the JS export is `commitChanges` to avoid shadowing. Unknown
+methods, malformed lines, missing/invalid `params`, and duplicate in-flight
+`id`s are protocol errors the host must report without terminating the process.
+
+Adding a command means updating `ui/src/api.ts`, this registry, the Tauri
+handler list, and the `git-rpc` dispatcher together — the wire contract is the
+shared source of truth for both hosts.
+
