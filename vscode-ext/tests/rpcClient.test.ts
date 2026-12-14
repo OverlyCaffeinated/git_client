@@ -135,3 +135,60 @@ test('dispose kills the child, rejects pending calls and refuses new ones', asyn
   await assert.rejects(pending, /disposed/);
   await assert.rejects(client.call('head_label', { path: '/two' }), /disposed/);
 });
+
+test('stdin stream errors are handled instead of crashing the extension host', async () => {
+  const { client, processes, logs } = harness();
+  const pending = client.call<string>('head_label', { path: '/one' });
+
+  // Node treats an unhandled 'error' on a stream as uncaught; with the listener
+  // in place this emit must not throw.
+  processes[0].stdin.emit('error', new Error('write EPIPE'));
+
+  assert.ok(logs.some((line) => line.includes('stdin error: write EPIPE')));
+  reply(processes[0], 1, 'main');
+  assert.equal(await pending, 'main');
+  client.dispose();
+});
+
+test('stale events from a dead child cannot clobber a restarted child', async () => {
+  const { client, processes, logs } = harness();
+  const first = client.call<string>('head_label', { path: '/one' });
+  processes[0].emit('error', new Error('spawn ENOENT'));
+  await assert.rejects(first, /failed to start: spawn ENOENT/);
+
+  const second = client.call<string>('head_label', { path: '/two' });
+  assert.equal(processes.length, 2);
+
+  // Late stdout/error/exit from the orphaned child must all be ignored.
+  processes[0].stdout.write(`${JSON.stringify({ id: 2, ok: true, result: 'stale' })}\n`);
+  processes[0].emit('error', new Error('late process error'));
+  processes[0].emit('exit', 1, null);
+
+  reply(processes[1], 2, 'main');
+  assert.equal(await second, 'main');
+  assert.equal(logs.some((line) => line.includes('late process error')), false);
+
+  const third = client.call<string>('head_label', { path: '/three' });
+  assert.equal(processes.length, 2, 'a stale exit must not orphan the live child');
+  reply(processes[1], 3, 'develop');
+  assert.equal(await third, 'develop');
+  client.dispose();
+});
+
+test('unserializable params reject without leaving a pending request', async () => {
+  const { client, processes, logs } = harness();
+  const circular: Record<string, unknown> = {};
+  circular.self = circular;
+
+  await assert.rejects(client.call('head_label', circular), /circular/i);
+
+  // The id consumed by the failed call must have no entry in `pending`.
+  processes[0].stdout.write(`${JSON.stringify({ id: 1, ok: true, result: 'ghost' })}\n`);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.ok(logs.some((line) => line.includes('no pending request for id 1')));
+
+  const next = client.call<string>('head_label', { path: '/two' });
+  reply(processes[0], 2, 'main');
+  assert.equal(await next, 'main');
+  client.dispose();
+});

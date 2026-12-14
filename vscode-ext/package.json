@@ -22,23 +22,23 @@
     "commands": [
       {
         "command": "overlyCaffeinatedGit.open",
-        "title": "Overly Caffeinated Git: Open",
-        "category": "Overly Caffeinated Git"
+        "title": "Open",
+        "category": "Overly Caffeinated Git",
+        "icon": "$(git-branch)"
       }
     ],
     "menus": {
       "scm/title": [
         {
           "command": "overlyCaffeinatedGit.open",
-          "group": "navigation",
-          "icon": "$(git-branch)"
+          "group": "navigation"
         }
       ]
     }
   },
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "esbuild tests/rpcClient.test.ts --bundle --platform=node --format=cjs --outfile=tests/.rpcClient.test.cjs --log-level=error && node tests/.rpcClient.test.cjs && esbuild tests/pathSafety.test.ts --bundle --platform=node --format=cjs --outfile=tests/.pathSafety.test.cjs --log-level=error && node tests/.pathSafety.test.cjs",
+    "test": "esbuild tests/rpcClient.test.ts --bundle --platform=node --format=cjs --outfile=tests/.rpcClient.test.cjs --log-level=error && node tests/.rpcClient.test.cjs && esbuild tests/pathSafety.test.ts --bundle --platform=node --format=cjs --outfile=tests/.pathSafety.test.cjs --log-level=error && node tests/.pathSafety.test.cjs && esbuild tests/webviewPanel.test.ts --bundle --platform=node --format=cjs --alias:vscode=./tests/vscodeMock.ts --outfile=tests/.webviewPanel.test.cjs --log-level=error && node tests/.webviewPanel.test.cjs",
     "vscode:prepublish": "npm run build",
     "package": "npm run build"
   },

@@ -393,6 +393,32 @@ fn pipelined_concurrent_requests_are_complete_and_correlated_by_id() {
 }
 
 #[test]
+fn request_id_can_be_reused_immediately_after_its_response() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    let id = client.next_id();
+
+    client.send_raw(&json!({
+        "id": id,
+        "method": "head_label",
+        "params": { "path": path }
+    }));
+    assert_ok(&client.response(id));
+
+    // Reuse the exact same id as soon as the response has been read. The
+    // worker must have released its in-flight reservation before publishing
+    // the response, otherwise this races with Drop and gets a spurious
+    // "Duplicate in-flight request id" error.
+    client.send_raw(&json!({
+        "id": id,
+        "method": "head_label",
+        "params": { "path": path }
+    }));
+    assert_ok(&client.response(id));
+}
+
+#[test]
 fn eof_closes_the_daemon_cleanly() {
     let repo = TempRepo::new();
     let mut client = RpcClient::spawn();

@@ -4,6 +4,7 @@
  * The extension host owns the `git-rpc` child process. This adapter only moves
  * small JSON messages across `postMessage` and correlates responses by `id`:
  *
+ *   { type: 'ready' }                                -> extension
  *   { type: 'rpc', id, method, params }              -> extension
  *   { type: 'rpcResult', id, ok, result | error }    <- extension
  *
@@ -147,6 +148,10 @@ export function createVsCodeHost(options: VsCodeHostOptions = {}): HostBridge {
     if (hostEvent) emit(hostEvent);
   };
 
+  const post = (message: Record<string, unknown>): void => {
+    vscode().postMessage(message);
+  };
+
   const port = (options.getMessagePort ?? (() => {
     const global = globalThis as { window?: MessagePortLike };
     if (!global.window) throw new Error('window is unavailable.');
@@ -154,9 +159,10 @@ export function createVsCodeHost(options: VsCodeHostOptions = {}): HostBridge {
   }))();
   port.addEventListener('message', onMessage);
 
-  const post = (message: Record<string, unknown>): void => {
-    vscode().postMessage(message);
-  };
+  // Announce readiness as soon as the listener is in place. The extension can
+  // then push workspace folders immediately instead of retrying on a timer.
+  // One bridge instance announces once; the runtime `host` is a singleton.
+  post({ type: 'ready' });
 
   return {
     kind: 'vscode',
