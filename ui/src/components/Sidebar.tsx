@@ -253,6 +253,10 @@ export function Sidebar({
       (snapshot.tags?.length ?? 0) >
     0;
   const hasMatches = localBranches.length + remoteBranches.length + tags.length > 0;
+  // A filter should reveal matching refs even in sections that start collapsed
+  // (big remote/tag lists). Derive the open state so the user's saved section
+  // preferences are untouched and return when the filter is cleared.
+  const hasFilter = deferredFilter.trim().length > 0;
 
   const toggle = (key: keyof typeof sections) =>
     setSections((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -344,7 +348,7 @@ export function Sidebar({
               title="Remote Branches"
               count={remoteBranches.length}
               total={snapshot.remoteBranches?.length ?? 0}
-              open={sections.remote}
+              open={sections.remote || (hasFilter && remoteBranches.length > 0)}
               onToggle={() => toggle('remote')}
             >
               {remoteBranches.slice(0, limits.remote).map((branch) => {
@@ -386,7 +390,7 @@ export function Sidebar({
               title="Tags"
               count={tags.length}
               total={snapshot.tags?.length ?? 0}
-              open={sections.tags}
+              open={sections.tags || (hasFilter && tags.length > 0)}
               onToggle={() => toggle('tags')}
             >
               {tags.slice(0, limits.tags).map((tag) => {

@@ -11,7 +11,11 @@ export interface CommitComposerProps {
   identityOk?: boolean;
   /** Merge conflicts must be resolved before committing. */
   hasConflicts?: boolean;
-  /** Working-tree status is still loading: block commit and explain why. */
+  /**
+   * Working-tree status is still loading: block submission and explain why,
+   * but keep the text inputs editable so typing is never interrupted by a
+   * background refresh.
+   */
   statusLoading?: boolean;
   /**
    * In-flight commit state, owned by the parent so it stays accurate across
@@ -209,7 +213,7 @@ export function CommitComposer({
           value={summary}
           placeholder="Short description of the change"
           maxLength={200}
-          disabled={submitting || statusLoading}
+          disabled={submitting}
           onChange={(event) => setSummary(event.target.value)}
           aria-required="true"
         />
@@ -231,7 +235,7 @@ export function CommitComposer({
           style={styles.textarea}
           value={description}
           placeholder="Add more detail about this change…"
-          disabled={submitting || statusLoading}
+          disabled={submitting}
           onChange={(event) => setDescription(event.target.value)}
         />
       </div>

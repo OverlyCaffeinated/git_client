@@ -70,6 +70,11 @@ impl GitRepo {
         file_path: &str,
         old_path: Option<&str>,
     ) -> Result<Option<FileDiff>> {
+        // An empty pathspec after `--` means "the whole repository"; never let
+        // a bad caller turn a single-file request into a full diff.
+        if file_path.is_empty() {
+            return Ok(None);
+        }
         let mut args: Vec<String> = vec![
             "-c".into(),
             "core.quotePath=false".into(),
@@ -87,7 +92,7 @@ impl GitRepo {
         args.extend(diff_revisions(from, to)?);
         args.push("--".into());
         if let Some(old) = old_path {
-            if old != file_path {
+            if !old.is_empty() && old != file_path {
                 args.push(old.to_string());
             }
         }
@@ -95,7 +100,10 @@ impl GitRepo {
 
         let output = run_git(self.root(), args)?;
         let files = parse_unified_diff(self, &String::from_utf8_lossy(&output.stdout))?;
-        Ok(files.into_iter().next())
+        // Both pathspecs can match (e.g. a copy's source was also modified).
+        // Git returns entries sorted by path, so `.next()` could be the old
+        // path rather than the file the caller actually selected.
+        Ok(files.into_iter().find(|file| file.path == file_path))
     }
 
     /// Diff between two tree-ish expressions. The special tokens `INDEX` and
@@ -272,8 +280,12 @@ pub(crate) fn cap_total_lines(mut files: Vec<FileDiff>, limit: usize) -> Vec<Fil
     let mut remaining = limit;
     for file in &mut files {
         if remaining == 0 {
+            // Binary/mode-only/pure-rename files have no hunks; flagging them
+            // would render "Diff truncated — showing the first 0 of 0 lines".
+            if !file.hunks.is_empty() {
+                file.truncated = true;
+            }
             file.hunks.clear();
-            file.truncated = true;
             continue;
         }
         let kept: usize = file.hunks.iter().map(|hunk| hunk.lines.len()).sum();
@@ -1635,5 +1647,106 @@ mod tests {
         assert_eq!(kept, MAX_COMMIT_DIFF_LINES);
         assert!(files.iter().all(|file| file.total_lines == 2600));
         assert!(files[3].truncated);
+    }
+
+    #[test]
+    fn commit_file_diff_rejects_empty_paths_and_keeps_requested_file() {
+        let t = TestRepo::new();
+        t.write("a.txt", b"original a\n");
+        t.write("source.txt", b"alpha\nbeta\ngamma\ndelta\n");
+        t.commit("base");
+
+        // The old path is replaced with different content while another file
+        // is renamed to z.txt. Both pathspecs therefore match, and Git sorts
+        // the modified a.txt before the renamed z.txt.
+        t.write("a.txt", b"brand new content\n");
+        fs::rename(t.dir.join("source.txt"), t.dir.join("z.txt")).expect("rename");
+        t.write("z.txt", b"alpha\nbeta\ngamma\nDELTA\n");
+        let hash = t.commit("replace and rename").hash;
+
+        assert!(t
+            .repo
+            .commit_file_diff(&hash, "", None)
+            .expect("empty file path")
+            .is_none());
+        assert!(t
+            .repo
+            .commit_file_diff(&hash, "a.txt", Some(""))
+            .expect("empty old pathspec")
+            .expect("a.txt changed")
+            .path
+            == "a.txt");
+
+        // An empty old path must not become a whole-repository pathspec.
+        let only = t
+            .repo
+            .commit_file_diff(&hash, "z.txt", Some(""))
+            .expect("empty old pathspec")
+            .expect("z.txt changed");
+        assert_eq!(only.path, "z.txt");
+        assert!(!patch_text(std::slice::from_ref(&only)).contains("brand new content"));
+
+        // Both pathspecs match: Git sorts the modified a.txt first, but the
+        // caller asked for z.txt. (Rename detection is pathspec-limited, so
+        // z.txt is reported as added here; the path is what matters.)
+        let selected = t
+            .repo
+            .commit_file_diff(&hash, "z.txt", Some("a.txt"))
+            .expect("selected diff")
+            .expect("z.txt changed");
+        assert_eq!(selected.path, "z.txt");
+        let text = patch_text(std::slice::from_ref(&selected));
+        assert!(text.contains("+DELTA"), "{text}");
+        assert!(!text.contains("brand new content"), "{text}");
+    }
+
+    #[test]
+    fn cap_total_lines_does_not_flag_files_without_hunks() {
+        let line = DiffLine {
+            origin: LineOrigin::Addition,
+            old_number: None,
+            new_number: Some(1),
+            content: "x".to_string(),
+        };
+        let big = FileDiff {
+            path: "big.txt".to_string(),
+            old_path: None,
+            status: FileStatus::Added,
+            is_binary: false,
+            old_size: None,
+            new_size: None,
+            hunks: vec![DiffHunk {
+                header: "@@ -0,0 +1,2 @@".to_string(),
+                old_start: 0,
+                old_lines: 0,
+                new_start: 1,
+                new_lines: 2,
+                lines: vec![line.clone(), line],
+            }],
+            truncated: false,
+            total_lines: 2,
+            notice: None,
+        };
+        let binary = FileDiff {
+            path: "binary.bin".to_string(),
+            old_path: None,
+            status: FileStatus::Modified,
+            is_binary: true,
+            old_size: Some(1),
+            new_size: Some(2),
+            hunks: Vec::new(),
+            truncated: false,
+            total_lines: 0,
+            notice: None,
+        };
+
+        let capped = cap_total_lines(vec![big, binary], 1);
+        assert!(capped[0].truncated);
+        assert_eq!(
+            capped[0].hunks.iter().map(|h| h.lines.len()).sum::<usize>(),
+            1
+        );
+        assert!(!capped[1].truncated, "a file with no hunks is not truncated");
+        assert!(capped[1].hunks.is_empty());
     }
 }

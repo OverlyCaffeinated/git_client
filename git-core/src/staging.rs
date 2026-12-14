@@ -149,7 +149,8 @@ impl GitRepo {
         }
         args.push("--".into());
         if let Some(old) = old_path {
-            if old != file_path {
+            // `Some("")` after `--` would diff the entire repository.
+            if !old.is_empty() && old != file_path {
                 args.push(old.to_string());
             }
         }
@@ -157,7 +158,9 @@ impl GitRepo {
 
         let output = run_git(self.root(), args)?;
         let files = parse_unified_diff(self, &String::from_utf8_lossy(&output.stdout))?;
-        Ok(files.into_iter().next())
+        // Renames/copies can make both pathspecs match; pick the requested new
+        // path instead of whichever entry Git happens to sort first.
+        Ok(files.into_iter().find(|file| file.path == file_path))
     }
 
     /// Ask Git about this one path only. A collapsed untracked `dir/` record is
@@ -1095,5 +1098,54 @@ mod tests {
             assert_eq!(diff.path, path, "odd path {path:?}");
             assert!(patch_text(&diff).contains("+changed"), "{path:?}");
         }
+    }
+
+    #[test]
+    fn working_file_diff_rejects_empty_paths_and_keeps_requested_file() {
+        let t = TestRepo::new();
+        t.write("a.txt", b"original a\n");
+        t.write("source.txt", b"alpha\nbeta\ngamma\ndelta\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "base"]);
+
+        assert!(t
+            .repo
+            .working_file_diff(false, "", None)
+            .expect("empty file path")
+            .is_none());
+        assert!(t
+            .repo
+            .working_file_diff(false, "a.txt", Some(""))
+            .expect("unchanged file")
+            .is_none());
+
+        // The old path is replaced while another file is renamed to z.txt;
+        // both pathspecs match and the modified a.txt sorts first.
+        t.write("a.txt", b"brand new content\n");
+        fs::rename(t.dir.join("source.txt"), t.dir.join("z.txt")).expect("rename");
+        t.write("z.txt", b"alpha\nbeta\ngamma\nDELTA\n");
+        t.repo
+            .stage_files(&paths(&["a.txt", "source.txt", "z.txt"]))
+            .expect("stage changes");
+
+        // Git sorts the modified a.txt first, but z.txt was requested.
+        let selected = t
+            .repo
+            .working_file_diff(true, "z.txt", Some("a.txt"))
+            .expect("selected diff")
+            .expect("z.txt changed");
+        assert_eq!(selected.path, "z.txt");
+        let text = patch_text(&selected);
+        assert!(text.contains("+DELTA"), "{text}");
+        assert!(!text.contains("brand new content"), "{text}");
+
+        // An empty old path must not diff the whole repository.
+        let only = t
+            .repo
+            .working_file_diff(true, "z.txt", Some(""))
+            .expect("empty old path")
+            .expect("z.txt changed");
+        assert_eq!(only.path, "z.txt");
+        assert!(!patch_text(&only).contains("brand new content"));
     }
 }
