@@ -84,13 +84,32 @@ export class FakePanel {
   readonly webview = new FakeWebview();
   readonly revealed: unknown[] = [];
   disposed = false;
+  visible = true;
   private readonly onDispose = new EventEmitter();
+  private readonly onViewState = new EventEmitter();
 
   onDidDispose(listener: Listener, _thisArg?: unknown, disposables?: Disposable[]): Disposable {
     this.onDispose.on('dispose', listener);
     const disposable = { dispose: () => this.onDispose.off('dispose', listener) };
     disposables?.push(disposable);
     return disposable;
+  }
+
+  onDidChangeViewState(
+    listener: Listener,
+    _thisArg?: unknown,
+    disposables?: Disposable[],
+  ): Disposable {
+    this.onViewState.on('viewState', listener);
+    const disposable = { dispose: () => this.onViewState.off('viewState', listener) };
+    disposables?.push(disposable);
+    return disposable;
+  }
+
+  /** Test helper: change visibility and fire the VS Code view-state event. */
+  setVisible(visible: boolean): void {
+    this.visible = visible;
+    this.onViewState.emit('viewState', { webviewPanel: this });
   }
 
   reveal(column?: unknown): void {
@@ -139,12 +158,47 @@ export const window = {
   },
 };
 
+const configurationChanged = new EventEmitter();
+
 export const workspace = {
   workspaceFolders: undefined as unknown,
   opened: [] as string[],
+  /** Flat settings map read by `getConfiguration(section).get(key)`. */
+  configuration: {} as Record<string, unknown>,
+  onDidChangeConfiguration(
+    listener: Listener,
+    _thisArg?: unknown,
+    disposables?: Disposable[],
+  ): Disposable {
+    configurationChanged.on('change', listener);
+    const disposable = { dispose: () => configurationChanged.off('change', listener) };
+    disposables?.push(disposable);
+    return disposable;
+  },
+  getConfiguration(_section?: string) {
+    return {
+      get<T>(key: string): T | undefined {
+        return workspace.configuration[key] as T | undefined;
+      },
+    };
+  },
+  /** Test helper: fire a settings change affecting `section`. */
+  changeConfiguration(section: string): void {
+    configurationChanged.emit('change', {
+      affectsConfiguration: (candidate: string) => candidate.startsWith(section),
+    });
+  },
   openTextDocument(uri: { fsPath: string }): Promise<unknown> {
     workspace.opened.push(uri.fsPath);
     return Promise.resolve({});
+  },
+};
+
+export const commands = {
+  executed: [] as { command: string; args: unknown[] }[],
+  executeCommand(command: string, ...args: unknown[]): Promise<undefined> {
+    commands.executed.push({ command, args });
+    return Promise.resolve(undefined);
   },
 };
 

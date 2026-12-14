@@ -38,6 +38,34 @@
           "group": "navigation"
         }
       ]
+    },
+    "configuration": {
+      "title": "Overly Caffeinated Git",
+      "properties": {
+        "overlyCaffeinatedGit.pageSize": {
+          "type": "number",
+          "default": 1000,
+          "minimum": 100,
+          "maximum": 5000,
+          "description": "Number of commits to load per history page."
+        },
+        "overlyCaffeinatedGit.pollIntervalSeconds": {
+          "type": "number",
+          "default": 5,
+          "minimum": 0,
+          "maximum": 300,
+          "description": "How often to check for external Git changes. Set to 0 to disable auto-refresh."
+        },
+        "overlyCaffeinatedGit.defaultHistoryScope": {
+          "type": "string",
+          "enum": [
+            "currentBranch",
+            "allBranches"
+          ],
+          "default": "currentBranch",
+          "description": "Default history scope for newly opened repositories."
+        }
+      }
     }
   },
   "scripts": {

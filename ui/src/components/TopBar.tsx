@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { useApp } from '../store';
+import {
+  MAX_HISTORY_LIMIT,
+  MIN_HISTORY_LIMIT,
+  useApp,
+} from '../store';
 import type { RepoSnapshot } from '../types';
 
 /** The remote operation currently in flight for the active tab. */
@@ -32,13 +36,60 @@ export function TopBar({
   onPush,
   syncing = null,
 }: TopBarProps) {
-  const { repoPath, openRepo, loading } = useApp();
+  const {
+    repoPath,
+    openRepo,
+    loading,
+    historyScope,
+    setHistoryScope,
+    config,
+    setConfig,
+    openHostSettings,
+  } = useApp();
   const [pathInput, setPathInput] = useState(repoPath ?? snapshot?.path ?? '');
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  // Keep the page size as a draft string while typing: clamping on every
+  // keystroke would turn "2" into "100" before "250" can be entered.
+  const [pageSizeDraft, setPageSizeDraft] = useState(String(config.pageSize));
   const pathInputRef = useRef<HTMLInputElement | null>(null);
+  const settingsRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setPathInput(repoPath ?? snapshot?.path ?? '');
   }, [repoPath, snapshot?.path]);
+
+  useEffect(() => {
+    setPageSizeDraft(String(config.pageSize));
+  }, [config.pageSize]);
+
+  /** Clamp and commit the draft on blur / Enter / Done, not on each keystroke. */
+  const commitPageSize = () => {
+    const parsed = Number(pageSizeDraft);
+    const clamped = Number.isFinite(parsed)
+      ? Math.min(MAX_HISTORY_LIMIT, Math.max(MIN_HISTORY_LIMIT, Math.round(parsed)))
+      : config.pageSize;
+    setPageSizeDraft(String(clamped));
+    if (clamped !== config.pageSize) setConfig({ pageSize: clamped });
+  };
+
+  // Dismiss the settings popover when clicking outside it or pressing Escape.
+  // The listener is on `document` because focus usually stays on the gear
+  // button (a sibling of the popover), so a popover-local key handler misses it.
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!settingsRef.current?.contains(event.target as Node)) setSettingsOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSettingsOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [settingsOpen]);
 
   const head = snapshot?.head;
   const headText = !head || head.unborn
@@ -98,6 +149,26 @@ export function TopBar({
 
       {snapshot ? (
         <div className="topbar-git-actions">
+          <div className="scope-toggle" role="group" aria-label="History scope">
+            <button
+              type="button"
+              aria-pressed={historyScope === 'currentBranch'}
+              disabled={syncBusy}
+              title="Show commits reachable from the checked-out branch (HEAD)"
+              onClick={() => void setHistoryScope('currentBranch')}
+            >
+              Current branch
+            </button>
+            <button
+              type="button"
+              aria-pressed={historyScope === 'allRefs'}
+              disabled={syncBusy}
+              title="Show commits reachable from any branch or tag"
+              onClick={() => void setHistoryScope('allRefs')}
+            >
+              All branches
+            </button>
+          </div>
           <button
             className="btn btn--ghost"
             type="button"
@@ -201,6 +272,93 @@ export function TopBar({
         >
           <span aria-hidden="true">↻</span> Refresh
         </button>
+        <div className="settings-wrap" ref={settingsRef}>
+          <button
+            className="btn btn--icon"
+            type="button"
+            onClick={() => setSettingsOpen((open) => !open)}
+            aria-expanded={settingsOpen}
+            aria-label="Settings"
+            title="Settings: auto-refresh, interval, page size and default scope"
+          >
+            ⚙
+          </button>
+          {settingsOpen && (
+            <div className="settings-popover" role="dialog" aria-label="Settings">
+              <div className="settings-title">Settings</div>
+              <label className="settings-row">
+                <span>Auto-refresh</span>
+                <input
+                  type="checkbox"
+                  checked={config.autoRefresh}
+                  onChange={(event) => setConfig({ autoRefresh: event.target.checked })}
+                />
+              </label>
+              <label className="settings-row">
+                <span>Interval (seconds)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={300}
+                  step={1}
+                  value={config.pollIntervalSeconds}
+                  onChange={(event) =>
+                    setConfig({ pollIntervalSeconds: Number(event.target.value) })
+                  }
+                />
+              </label>
+              <label className="settings-row">
+                <span>Page size</span>
+                <input
+                  type="number"
+                  min={MIN_HISTORY_LIMIT}
+                  max={MAX_HISTORY_LIMIT}
+                  step={100}
+                  value={pageSizeDraft}
+                  onChange={(event) => setPageSizeDraft(event.target.value)}
+                  onBlur={commitPageSize}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') commitPageSize();
+                  }}
+                />
+              </label>
+              <label className="settings-row">
+                <span>Default scope</span>
+                <select
+                  value={config.defaultScope === 'allRefs' ? 'allBranches' : 'currentBranch'}
+                  onChange={(event) =>
+                    setConfig({
+                      defaultScope:
+                        event.target.value === 'allBranches' ? 'allRefs' : 'currentBranch',
+                    })
+                  }
+                >
+                  <option value="currentBranch">Current branch</option>
+                  <option value="allBranches">All branches</option>
+                </select>
+              </label>
+              {openHostSettings && (
+                <button
+                  className="btn btn--ghost btn--small"
+                  type="button"
+                  onClick={openHostSettings}
+                >
+                  Open VS Code Settings
+                </button>
+              )}
+              <button
+                className="btn btn--small"
+                type="button"
+                onClick={() => {
+                  commitPageSize();
+                  setSettingsOpen(false);
+                }}
+              >
+                Done
+              </button>
+            </div>
+          )}
+        </div>
         <button
           className="btn btn--icon"
           type="button"

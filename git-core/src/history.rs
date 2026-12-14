@@ -5,10 +5,11 @@
 //! which keeps multi-line commit messages intact without relying on a fragile
 //! line-based format.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use crate::error::Result;
-use crate::model::{CommitSummary, Decoration};
+use crate::model::{CommitSummary, Decoration, HistoryOptions, HistoryPage, HistoryScope};
 use crate::util::{parse_git_timestamp, run_git, run_git_checked, short_hash};
 use crate::GitRepo;
 
@@ -16,12 +17,26 @@ const RECORD_SEP: char = '\u{1e}';
 const FIELD_SEP: char = '\u{1f}';
 const FIELD_COUNT: usize = 9;
 const LOG_FORMAT: &str = "--format=%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%cn%x1f%ce%x1f%ct%x1f%B";
-const REF_FORMAT: &str = "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(upstream:short)%00%(*objectname)%00%(*objecttype)";
 
 /// Minimal sanity check so a garbled record is skipped instead of leaking into
 /// the UI as a bogus commit.
 fn looks_like_hash(value: &str) -> bool {
     value.len() >= 7 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Resolve any rev (full hash, ref name, `HEAD`) to a commit OID without
+/// raising an error for missing or malformed input. Used for anchor hashes and
+/// by `commit_detail`, so an off-page hash never aborts a request.
+fn resolve_commit(root: &Path, rev: &str) -> Option<String> {
+    if rev.trim().is_empty() || rev.starts_with('-') {
+        return None;
+    }
+    let spec = format!("{rev}^{{commit}}");
+    let resolved = run_git_checked(root, ["rev-parse", "--verify", "--quiet", spec.as_str()])
+        .ok()
+        .filter(|out| out.status.success())?;
+    let hash = String::from_utf8_lossy(&resolved.stdout).trim().to_string();
+    looks_like_hash(&hash).then_some(hash)
 }
 
 /// Split a raw commit message (`%B`) into its subject and its remaining body.
@@ -88,7 +103,7 @@ fn parse_log_records(stdout: &[u8]) -> Vec<CommitSummary> {
 }
 
 /// Deterministic ordering for the decoration badges attached to one commit.
-fn decoration_sort_key(decoration: &Decoration) -> (u8, String, String) {
+pub(crate) fn decoration_sort_key(decoration: &Decoration) -> (u8, String, String) {
     match decoration {
         Decoration::Head => (0, String::new(), String::new()),
         Decoration::LocalBranch { name, upstream } => {
@@ -99,12 +114,24 @@ fn decoration_sort_key(decoration: &Decoration) -> (u8, String, String) {
     }
 }
 
-fn push_decoration(
+pub(crate) fn push_decoration(
     index: &mut HashMap<String, Vec<Decoration>>,
     hash: impl Into<String>,
     decoration: Decoration,
 ) {
     index.entry(hash.into()).or_default().push(decoration);
+}
+
+/// Keep only decorations for hashes actually present in the loaded window
+/// (the caller includes HEAD so a detached/unloaded tip is still labelled).
+pub(crate) fn filter_decorations(
+    index: HashMap<String, Vec<Decoration>>,
+    hashes: &HashSet<String>,
+) -> HashMap<String, Vec<Decoration>> {
+    index
+        .into_iter()
+        .filter(|(hash, _)| hashes.contains(hash))
+        .collect()
 }
 
 impl GitRepo {
@@ -125,127 +152,119 @@ impl GitRepo {
         Ok(parse_log_records(&output.stdout))
     }
 
+    /// Walk only the commits of one page. Deliberately uses git's default
+    /// streaming order: `--topo-order`/`--date-order` force a full-graph walk
+    /// before the first record can be emitted on large repositories.
+    ///
+    /// Returns `(commits, has_more, effective_anchor, head_hash)`. Fetching
+    /// `limit + 1` records answers `has_more` without a second `rev-list`.
+    pub(crate) fn walk_history_commits(
+        &self,
+        opts: &HistoryOptions,
+    ) -> Result<(Vec<CommitSummary>, bool, Option<String>, Option<String>)> {
+        let limit = opts.limit();
+        let skip = opts.skip();
+        let scope = opts.scope();
+        let root = self.root();
+
+        // An unborn HEAD has no walkable history, even when orphan refs exist.
+        let head = run_git_checked(root, ["rev-parse", "--verify", "HEAD"])?;
+        if !head.status.success() {
+            return Ok((Vec::new(), false, None, None));
+        }
+        let head_hash = String::from_utf8_lossy(&head.stdout).trim().to_string();
+        if !looks_like_hash(&head_hash) {
+            return Ok((Vec::new(), false, None, None));
+        }
+
+        let max_count = (limit.saturating_add(1)).to_string();
+        let skip_arg = format!("--skip={skip}");
+        let count_arg = format!("--max-count={max_count}");
+        // An anchor from an earlier page pins the tip so commits arriving
+        // mid-pagination cannot shift the window. All-refs walks report no
+        // anchor: the UI deduplicates by hash on page append.
+        let anchor = match scope {
+            HistoryScope::CurrentBranch => Some(
+                opts.anchor_hash
+                    .as_deref()
+                    .and_then(|hash| resolve_commit(root, hash))
+                    .unwrap_or_else(|| head_hash.clone()),
+            ),
+            HistoryScope::AllRefs => None,
+        };
+
+        let output = match scope {
+            HistoryScope::AllRefs => run_git(
+                root,
+                [
+                    "log",
+                    "--all",
+                    count_arg.as_str(),
+                    skip_arg.as_str(),
+                    LOG_FORMAT,
+                ],
+            )?,
+            HistoryScope::CurrentBranch => run_git(
+                root,
+                [
+                    "log",
+                    anchor.as_deref().unwrap_or("HEAD"),
+                    count_arg.as_str(),
+                    skip_arg.as_str(),
+                    LOG_FORMAT,
+                ],
+            )?,
+        };
+
+        let mut commits = parse_log_records(&output.stdout);
+        let has_more = commits.len() > limit;
+        commits.truncate(limit);
+        Ok((commits, has_more, anchor, Some(head_hash)))
+    }
+
+    /// One page of scoped history, with decorations restricted to the loaded
+    /// commit hashes (plus HEAD).
+    pub fn walk_history_page(&self, opts: &HistoryOptions) -> Result<HistoryPage> {
+        let scope = opts.scope();
+        let (commits, has_more, anchor, head_hash) = self.walk_history_commits(opts)?;
+        let mut hashes: HashSet<String> =
+            commits.iter().map(|commit| commit.hash.clone()).collect();
+        if let Some(hash) = head_hash.as_deref() {
+            hashes.insert(hash.to_string());
+        }
+        // The walk already resolved HEAD; the decoration-only loader reuses it
+        // instead of re-running `rev-parse`, `--merged HEAD` or ahead/behind
+        // tracking on every page.
+        let decorations = filter_decorations(
+            self.load_decorations_with_head(head_hash.as_deref())?
+                .decorations,
+            &hashes,
+        );
+        Ok(HistoryPage {
+            commits,
+            decorations,
+            has_more,
+            scope,
+            anchor,
+        })
+    }
+
     /// Map commit hash -> typed decorations (Head/LocalBranch/RemoteBranch/Tag).
+    /// Kept for callers that need all refs; paged callers use the filtered map.
     pub fn build_ref_index(&self) -> Result<HashMap<String, Vec<Decoration>>> {
-        let mut index: HashMap<String, Vec<Decoration>> = HashMap::new();
-
-        // HEAD works for both a symbolic and a detached HEAD. An unborn HEAD
-        // simply contributes no decoration.
-        let head = run_git_checked(self.root(), ["rev-parse", "--verify", "HEAD"])?;
-        if head.status.success() {
-            let hash = String::from_utf8_lossy(&head.stdout).trim().to_string();
-            if looks_like_hash(&hash) {
-                push_decoration(&mut index, hash, Decoration::Head);
-            }
-        }
-
-        let output = run_git(self.root(), ["for-each-ref", REF_FORMAT])?;
-        let text = String::from_utf8_lossy(&output.stdout);
-
-        for record in text.lines() {
-            if record.is_empty() {
-                continue;
-            }
-            let fields: Vec<&str> = record.split('\0').collect();
-            if fields.len() < 6 {
-                continue;
-            }
-            let refname = fields[0];
-            let object = fields[1];
-            let object_type = fields[2];
-            if !looks_like_hash(object) {
-                continue;
-            }
-
-            if let Some(name) = refname.strip_prefix("refs/heads/") {
-                if name.is_empty() {
-                    continue;
-                }
-                let upstream = fields[3];
-                push_decoration(
-                    &mut index,
-                    object,
-                    Decoration::LocalBranch {
-                        name: name.to_string(),
-                        upstream: if upstream.is_empty() {
-                            None
-                        } else {
-                            Some(upstream.to_string())
-                        },
-                    },
-                );
-            } else if let Some(full_name) = refname.strip_prefix("refs/remotes/") {
-                // `origin/HEAD` is a symbolic convenience ref, not a branch.
-                let (remote, name) = match full_name.split_once('/') {
-                    Some(parts) => parts,
-                    None => continue,
-                };
-                if name.is_empty() || name == "HEAD" {
-                    continue;
-                }
-                push_decoration(
-                    &mut index,
-                    object,
-                    Decoration::RemoteBranch {
-                        remote: remote.to_string(),
-                        name: name.to_string(),
-                    },
-                );
-            } else if let Some(name) = refname.strip_prefix("refs/tags/") {
-                if name.is_empty() {
-                    continue;
-                }
-                // `for-each-ref` already peeled annotated tags for us via
-                // `%(*objectname)` / `%(*objecttype)`; no per-tag `rev-parse`
-                // subprocess is needed.
-                let (target, annotated) = if object_type == "commit" {
-                    // Lightweight tag: points straight at a commit.
-                    (object, false)
-                } else if object_type == "tag" {
-                    // Annotated tag (possibly nested): decorate the commit it
-                    // ultimately peels to, if that is a commit at all.
-                    let peeled = fields[4];
-                    if fields[5] != "commit" || !looks_like_hash(peeled) {
-                        continue;
-                    }
-                    (peeled, true)
-                } else {
-                    // Tags pointing at trees/blobs are not commit decorations.
-                    continue;
-                };
-                push_decoration(
-                    &mut index,
-                    target,
-                    Decoration::Tag {
-                        name: name.to_string(),
-                        annotated,
-                    },
-                );
-            }
-        }
-
-        for decorations in index.values_mut() {
-            decorations.sort_by_key(decoration_sort_key);
-        }
-        Ok(index)
+        Ok(self.load_refs()?.decorations)
     }
 
     /// Full commit metadata (used by the inspector). Returns None if not found.
+    /// Works for hashes outside the loaded window and for symbolic refs.
     pub fn commit_detail(&self, hash: &str) -> Result<Option<CommitSummary>> {
-        if hash.trim().is_empty() {
+        let Some(resolved_hash) = resolve_commit(self.root(), hash) else {
             return Ok(None);
-        }
-        let spec = format!("{hash}^{{commit}}");
-        let resolved = run_git_checked(self.root(), ["rev-parse", "--verify", &spec])?;
-        if !resolved.status.success() {
-            return Ok(None);
-        }
-        let resolved_hash = String::from_utf8_lossy(&resolved.stdout).trim().to_string();
-        if !looks_like_hash(&resolved_hash) {
-            return Ok(None);
-        }
-
-        let output = run_git(self.root(), ["log", "-1", LOG_FORMAT, &resolved_hash])?;
+        };
+        let output = run_git(
+            self.root(),
+            ["log", "-1", LOG_FORMAT, resolved_hash.as_str()],
+        )?;
         Ok(parse_log_records(&output.stdout).into_iter().next())
     }
 }
@@ -599,5 +618,298 @@ mod tests {
         let junk = format!("garbage\x1e{nope}\x1fshort", nope = "not-a-hash");
         assert!(parse_log_records(junk.as_bytes()).is_empty());
         assert!(parse_log_records(b"").is_empty());
+    }
+
+    #[test]
+    fn history_options_defaults_and_clamps_limit() {
+        let default = HistoryOptions::default();
+        assert_eq!(default.limit(), HistoryOptions::DEFAULT_LIMIT);
+        assert_eq!(default.skip(), 0);
+        assert_eq!(default.scope(), HistoryScope::CurrentBranch);
+
+        assert_eq!(
+            HistoryOptions {
+                limit: Some(0),
+                ..Default::default()
+            }
+            .limit(),
+            1
+        );
+        assert_eq!(
+            HistoryOptions {
+                limit: Some(usize::MAX),
+                ..Default::default()
+            }
+            .limit(),
+            HistoryOptions::MAX_LIMIT
+        );
+    }
+
+    #[test]
+    fn walk_history_page_paginates_and_sets_has_more() {
+        let repo = init("page");
+        let first = commit_file(&repo.path, "a.txt", "one");
+        let second = commit_file(&repo.path, "b.txt", "two");
+        let third = commit_file(&repo.path, "c.txt", "three");
+        let git_repo = repo.git_repo();
+
+        let all = git_repo
+            .walk_history_page(&HistoryOptions::default())
+            .expect("default page");
+        assert_eq!(all.commits.len(), 3);
+        assert!(!all.has_more);
+        assert_eq!(all.scope, HistoryScope::CurrentBranch);
+        assert_eq!(all.anchor.as_deref(), Some(third.as_str()));
+        assert!(all.decorations.contains_key(&third));
+
+        let first_page = git_repo
+            .walk_history_page(&HistoryOptions {
+                limit: Some(2),
+                ..Default::default()
+            })
+            .expect("first page");
+        assert_eq!(first_page.commits.len(), 2);
+        assert!(first_page.has_more);
+        assert_eq!(first_page.commits[0].hash, third);
+        assert_eq!(first_page.commits[1].hash, second);
+
+        let last_page = git_repo
+            .walk_history_page(&HistoryOptions {
+                limit: Some(2),
+                skip: Some(2),
+                ..Default::default()
+            })
+            .expect("last page");
+        assert_eq!(last_page.commits.len(), 1);
+        assert_eq!(last_page.commits[0].hash, first);
+        assert!(!last_page.has_more);
+    }
+
+    #[test]
+    fn walk_history_page_all_refs_includes_commits_off_head() {
+        let repo = init("scope");
+        commit_file(&repo.path, "a.txt", "base");
+        git_ok(&repo.path, &["checkout", "-q", "-b", "side"]);
+        let side = commit_file(&repo.path, "side.txt", "side only");
+        git_ok(&repo.path, &["checkout", "-q", "main"]);
+        let head = commit_file(&repo.path, "main.txt", "main tip");
+        let git_repo = repo.git_repo();
+
+        let current = git_repo
+            .walk_history_page(&HistoryOptions::default())
+            .expect("current branch page");
+        assert!(
+            current.commits.iter().all(|commit| commit.hash != side),
+            "currentBranch must not include the unmerged side branch"
+        );
+        assert_eq!(current.anchor.as_deref(), Some(head.as_str()));
+
+        let all = git_repo
+            .walk_history_page(&HistoryOptions {
+                scope: Some(HistoryScope::AllRefs),
+                limit: Some(50),
+                ..Default::default()
+            })
+            .expect("all refs page");
+        assert_eq!(all.scope, HistoryScope::AllRefs);
+        assert_eq!(all.anchor, None);
+        assert!(
+            all.commits.iter().any(|commit| commit.hash == side),
+            "allRefs must include commits reachable only from side"
+        );
+    }
+
+    #[test]
+    fn walk_history_page_anchor_hash_pins_an_old_tip() {
+        let repo = init("anchor");
+        let first = commit_file(&repo.path, "a.txt", "one");
+        let git_repo = repo.git_repo();
+
+        let opening = git_repo
+            .walk_history_page(&HistoryOptions::default())
+            .expect("opening page");
+        let anchor = opening.anchor.expect("HEAD anchor");
+        assert_eq!(anchor, first);
+
+        commit_file(&repo.path, "b.txt", "two");
+        assert_eq!(
+            git_repo
+                .walk_history_page(&HistoryOptions::default())
+                .expect("fresh page")
+                .commits
+                .len(),
+            2
+        );
+
+        let pinned = git_repo
+            .walk_history_page(&HistoryOptions {
+                anchor_hash: Some(anchor.clone()),
+                ..Default::default()
+            })
+            .expect("pinned page");
+        assert_eq!(pinned.commits.len(), 1);
+        assert_eq!(pinned.commits[0].hash, first);
+        assert_eq!(pinned.anchor.as_deref(), Some(anchor.as_str()));
+
+        let invalid = git_repo
+            .walk_history_page(&HistoryOptions {
+                anchor_hash: Some("not-a-rev".into()),
+                ..Default::default()
+            })
+            .expect("invalid anchor must not error");
+        assert_eq!(
+            invalid.commits.len(),
+            2,
+            "an invalid anchor falls back to HEAD"
+        );
+    }
+
+    #[test]
+    fn walk_history_page_unborn_head_and_filtered_decorations() {
+        let empty = init("page-empty");
+        let page = empty
+            .git_repo()
+            .walk_history_page(&HistoryOptions::default())
+            .expect("unborn page");
+        assert!(page.commits.is_empty());
+        assert!(!page.has_more);
+        assert!(page.decorations.is_empty());
+        assert_eq!(page.anchor, None);
+
+        let repo = init("page-decor");
+        let old = commit_file(&repo.path, "a.txt", "tagged commit");
+        git_ok(&repo.path, &["tag", "v1", &old]);
+        let tip = commit_file(&repo.path, "b.txt", "tip commit");
+        let page = repo
+            .git_repo()
+            .walk_history_page(&HistoryOptions {
+                limit: Some(1),
+                ..Default::default()
+            })
+            .expect("one-commit page");
+        assert_eq!(page.commits.len(), 1);
+        assert_eq!(page.commits[0].hash, tip);
+        assert!(page.decorations.contains_key(&tip));
+        assert!(
+            !page.decorations.contains_key(&old),
+            "a tag on an unloaded commit must not be serialized in the page"
+        );
+    }
+
+    /// A page must resolve HEAD once and load decorations with a single,
+    /// restricted `for-each-ref`; no `--merged HEAD`, no ahead/behind tracking
+    /// and no second `rev-parse`. The full loader still supplies those fields
+    /// for callers that need branch metadata.
+    #[test]
+    fn walk_history_page_uses_lightweight_decoration_loader() {
+        let repo = init("page-git-calls");
+        let head = commit_file(&repo.path, "a.txt", "one");
+        git_ok(&repo.path, &["branch", "keep"]);
+        git_ok(&repo.path, &["tag", "v1", &head]);
+        git_ok(
+            &repo.path,
+            &["update-ref", "refs/remotes/origin/main", &head],
+        );
+        git_ok(&repo.path, &["config", "remote.origin.url", "."]);
+        git_ok(
+            &repo.path,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+        );
+        git_ok(&repo.path, &["config", "branch.main.remote", "origin"]);
+        git_ok(
+            &repo.path,
+            &["config", "branch.main.merge", "refs/heads/main"],
+        );
+        let git_repo = repo.git_repo();
+
+        let recorder = crate::util::git_call_log::Recorder::start();
+        let page = git_repo
+            .walk_history_page(&HistoryOptions::default())
+            .expect("page");
+        let calls = recorder.calls();
+        drop(recorder);
+
+        let head_resolves: Vec<_> = calls
+            .iter()
+            .filter(|argv| {
+                argv.iter().any(|arg| arg == "rev-parse")
+                    && argv.iter().any(|arg| arg == "--verify")
+                    && argv.iter().any(|arg| arg == "HEAD")
+            })
+            .collect();
+        assert_eq!(head_resolves.len(), 1, "HEAD resolved once: {calls:?}");
+        assert!(
+            !calls
+                .iter()
+                .any(|argv| argv.iter().any(|arg| arg == "--merged")),
+            "paged history must not compute --merged HEAD: {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|argv| argv.iter().any(|arg| arg.contains("upstream:track"))),
+            "paged history must not compute ahead/behind: {calls:?}"
+        );
+
+        let ref_passes: Vec<_> = calls
+            .iter()
+            .filter(|argv| argv.iter().any(|arg| arg == "for-each-ref"))
+            .collect();
+        assert_eq!(ref_passes.len(), 1, "one ref pass per page: {calls:?}");
+        for prefix in ["refs/heads/", "refs/remotes/", "refs/tags/"] {
+            assert!(
+                ref_passes[0].iter().any(|arg| arg == prefix),
+                "for-each-ref restricted to {prefix}: {:?}",
+                ref_passes[0]
+            );
+        }
+        assert!(
+            !ref_passes[0].iter().any(|arg| {
+                arg.starts_with("refs/")
+                    && !["refs/heads/", "refs/remotes/", "refs/tags/"].contains(&arg.as_str())
+            }),
+            "unexpected ref namespace: {:?}",
+            ref_passes[0]
+        );
+
+        // Decoration parity: all four badge kinds are still on the page.
+        let decorations = page.decorations.get(&head).expect("head decorations");
+        assert!(decorations.iter().any(|d| matches!(d, Decoration::Head)));
+        assert!(decorations
+            .iter()
+            .any(|d| matches!(d, Decoration::LocalBranch { name, upstream }
+                if name == "main" && upstream.as_deref() == Some("origin/main"))));
+        assert!(decorations
+            .iter()
+            .any(|d| matches!(d, Decoration::RemoteBranch { .. })));
+        assert!(decorations
+            .iter()
+            .any(|d| matches!(d, Decoration::Tag { name, .. } if name == "v1")));
+
+        // Other callers still get the full metadata pass.
+        let recorder = crate::util::git_call_log::Recorder::start();
+        let _ = git_repo.build_ref_index().expect("full ref index");
+        let full_calls = recorder.calls();
+        drop(recorder);
+        assert!(
+            full_calls
+                .iter()
+                .any(|argv| argv.iter().any(|arg| arg == "--merged")),
+            "full loader must still prove merges: {full_calls:?}"
+        );
+        let full_pass = full_calls
+            .iter()
+            .find(|argv| argv.iter().any(|arg| arg.contains("upstream:track")))
+            .expect("full loader must request upstream tracking");
+        for prefix in ["refs/heads/", "refs/remotes/", "refs/tags/"] {
+            assert!(
+                full_pass.iter().any(|arg| arg == prefix),
+                "full for-each-ref restricted to {prefix}: {full_pass:?}"
+            );
+        }
     }
 }

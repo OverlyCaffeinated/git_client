@@ -266,7 +266,8 @@ fn staging_and_commit_round_trip_through_the_commands() {
         "stage_files",
         json!({ "path": path, "paths": ["staged.txt"] }),
     ));
-    let staged = result["status"]["staged"].as_array().expect("staged array");
+    // Staging commands return only WorkingTreeStatus — no full snapshot.
+    let staged = result["staged"].as_array().expect("staged array");
     assert_eq!(staged.len(), 1);
     assert_eq!(staged[0]["path"], "staged.txt");
 
@@ -274,15 +275,13 @@ fn staging_and_commit_round_trip_through_the_commands() {
         "unstage_files",
         json!({ "path": path, "paths": ["staged.txt"] }),
     ));
-    assert_eq!(result["status"]["staged"].as_array().map(Vec::len), Some(0));
-    assert_eq!(
-        result["status"]["untracked"].as_array().map(Vec::len),
-        Some(1)
-    );
+    assert_eq!(result["staged"].as_array().map(Vec::len), Some(0));
+    assert_eq!(result["untracked"].as_array().map(Vec::len), Some(1));
 
     let result = assert_ok(&client.send("stage_all", json!({ "path": path })));
-    assert_eq!(result["status"]["staged"].as_array().map(Vec::len), Some(1));
+    assert_eq!(result["staged"].as_array().map(Vec::len), Some(1));
 
+    // History/ref mutations return void; the UI does one scoped refresh.
     let result = assert_ok(&client.send(
         "commit",
         json!({
@@ -290,9 +289,14 @@ fn staging_and_commit_round_trip_through_the_commands() {
             "opts": { "summary": "Add staged file", "description": "with a body" }
         }),
     ));
+    assert_eq!(result, Value::Null);
+    let result = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
     assert_eq!(result["commits"].as_array().map(Vec::len), Some(1));
     assert_eq!(result["commits"][0]["subject"], "Add staged file");
-    assert_eq!(result["status"]["staged"].as_array().map(Vec::len), Some(0));
+    assert_eq!(
+        result["status"]["staged"].as_array().map(Vec::len),
+        Some(0)
+    );
 
     let result = assert_ok(&client.send("head_label", json!({ "path": path })));
     assert_eq!(result, "main");
@@ -351,6 +355,50 @@ fn malformed_json_returns_structured_errors_and_does_not_crash() {
 
     let result = assert_ok(&client.send("head_label", json!({ "path": path })));
     assert_eq!(result, "No commits yet");
+}
+
+#[test]
+fn lazy_single_file_diff_commands_use_the_camel_case_params() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    repo.commit_file("a.txt", "one\n");
+    repo.commit_file("b.txt", "two\n");
+    let hash = git(&repo.path, &["rev-parse", "HEAD"]);
+
+    let summaries = assert_ok(&client.send(
+        "get_commit_files",
+        json!({ "path": path, "hash": hash }),
+    ));
+    assert_eq!(summaries.as_array().map(Vec::len), Some(1));
+    assert_eq!(summaries[0]["path"], "b.txt");
+    assert_eq!(summaries[0]["status"], "added");
+    assert_eq!(summaries[0]["additions"], 1);
+
+    let patch = assert_ok(&client.send(
+        "get_commit_file_diff",
+        json!({ "path": path, "hash": hash, "filePath": "b.txt", "oldPath": null }),
+    ));
+    assert_eq!(patch["path"], "b.txt");
+
+    repo.write("untracked.txt", "preview\n");
+    let working = assert_ok(&client.send(
+        "get_working_file_diff",
+        json!({
+            "path": path,
+            "staged": false,
+            "filePath": "untracked.txt",
+            "oldPath": null,
+        }),
+    ));
+    assert_eq!(working["status"], "untracked");
+
+    // An omitted optional key must behave exactly like an explicit null.
+    let no_old_path = assert_ok(&client.send(
+        "get_working_file_diff",
+        json!({ "path": path, "staged": false, "filePath": "untracked.txt" }),
+    ));
+    assert_eq!(no_old_path["path"], "untracked.txt");
 }
 
 #[test]
@@ -436,4 +484,156 @@ fn eof_closes_the_daemon_cleanly() {
         .expect("git-rpc should exit promptly on stdin EOF")
         .expect("wait for git-rpc");
     assert!(status.success(), "git-rpc exited with {status}");
+}
+
+fn commit_with_message(repo: &TempRepo, file: &str, message: &str) -> String {
+    repo.write(file, "content\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", message]);
+    git(&repo.path, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn history_page_scopes_and_paginates_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    let first = commit_with_message(&repo, "a.txt", "first");
+    git(&repo.path, &["tag", "v1", &first]);
+    commit_with_message(&repo, "b.txt", "second");
+    let third = commit_with_message(&repo, "c.txt", "third");
+    git(&repo.path, &["checkout", "-q", "-b", "side"]);
+    let side = commit_with_message(&repo, "side.txt", "side only");
+    git(&repo.path, &["checkout", "-q", "main"]);
+
+    // Snapshot defaults and explicit options are both camelCase on the wire.
+    let snapshot = assert_ok(&client.send(
+        "get_snapshot",
+        json!({
+            "path": path,
+            "opts": { "limit": 2, "includeStatus": false }
+        }),
+    ));
+    assert_eq!(snapshot["historyScope"], "currentBranch");
+    assert_eq!(snapshot["historyLimit"], 2);
+    assert_eq!(snapshot["hasMoreCommits"], true);
+    assert_eq!(snapshot["historyAnchor"], third);
+    assert_eq!(snapshot["commits"].as_array().map(Vec::len), Some(2));
+    assert!(
+        snapshot["status"].is_null(),
+        "includeStatus=false must leave status null for the async get_status call"
+    );
+
+    // The standalone command fills in exactly the same status shape.
+    let status = assert_ok(&client.send("get_status", json!({ "path": path })));
+    assert_eq!(status["staged"].as_array().map(Vec::len), Some(0));
+    assert_eq!(status["untracked"].as_array().map(Vec::len), Some(0));
+    assert!(
+        snapshot["decorations"].get(&first).is_none(),
+        "unloaded tag must not be serialized in the snapshot"
+    );
+
+    let page = assert_ok(&client.send(
+        "get_history_page",
+        json!({ "path": path, "opts": { "limit": 2 } }),
+    ));
+    assert_eq!(page["scope"], "currentBranch");
+    assert_eq!(page["anchor"], third);
+    assert_eq!(page["hasMore"], true);
+    assert_eq!(page["commits"].as_array().map(Vec::len), Some(2));
+    assert!(page["decorations"].get(&first).is_none());
+
+    let last = assert_ok(&client.send(
+        "get_history_page",
+        json!({ "path": path, "opts": { "limit": 2, "skip": 2 } }),
+    ));
+    assert_eq!(last["commits"].as_array().map(Vec::len), Some(1));
+    assert_eq!(last["commits"][0]["hash"], first);
+    assert_eq!(last["hasMore"], false);
+
+    let all = assert_ok(&client.send(
+        "get_history_page",
+        json!({
+            "path": path,
+            "opts": { "scope": "allRefs", "limit": 20 }
+        }),
+    ));
+    assert_eq!(all["scope"], "allRefs");
+    assert_eq!(all["anchor"], Value::Null);
+    let hashes: Vec<&str> = all["commits"]
+        .as_array()
+        .expect("commits")
+        .iter()
+        .filter_map(|commit| commit["hash"].as_str())
+        .collect();
+    assert!(hashes.contains(&side.as_str()), "allRefs must include side");
+
+    // A pinned anchor keeps the original tip even after a new HEAD commit.
+    commit_with_message(&repo, "d.txt", "arrived later");
+    let pinned = assert_ok(&client.send(
+        "get_history_page",
+        json!({
+            "path": path,
+            "opts": { "anchorHash": third, "limit": 20 }
+        }),
+    ));
+    assert_eq!(pinned["anchor"], third);
+    assert_eq!(pinned["commits"].as_array().map(Vec::len), Some(3));
+
+    let missing_opts = client.send("get_history_page", json!({ "path": path }));
+    assert_eq!(missing_opts["ok"], false);
+    assert!(missing_opts["error"]["message"]
+        .as_str()
+        .expect("message")
+        .contains("opts"));
+}
+
+#[test]
+fn commit_detail_and_branch_delete_info_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    commit_with_message(&repo, "a.txt", "base");
+    git(&repo.path, &["checkout", "-q", "-b", "feature"]);
+    let tip = commit_with_message(&repo, "feature.txt", "feature work");
+    git(&repo.path, &["checkout", "-q", "main"]);
+    git(
+        &repo.path,
+        &["update-ref", "refs/remotes/origin/feature", &tip],
+    );
+
+    let detail = assert_ok(&client.send("get_commit_detail", json!({ "path": path, "hash": tip })));
+    assert_eq!(detail["hash"], tip);
+    assert_eq!(detail["subject"], "feature work");
+
+    let missing = assert_ok(&client.send(
+        "get_commit_detail",
+        json!({ "path": path, "hash": "0000000000000000000000000000000000000000" }),
+    ));
+    assert_eq!(missing, Value::Null);
+
+    let info = assert_ok(&client.send(
+        "get_branch_delete_info",
+        json!({ "path": path, "name": "feature" }),
+    ));
+    assert_eq!(info["name"], "feature");
+    assert_eq!(info["isMerged"], false);
+    assert_eq!(info["unmergedCount"], 1);
+    assert_eq!(info["hasRemote"], true);
+
+    let merged = assert_ok(&client.send(
+        "get_branch_delete_info",
+        json!({ "path": path, "name": "main" }),
+    ));
+    assert_eq!(merged["isMerged"], true);
+    assert_eq!(merged["unmergedCount"], 0);
+
+    let unknown = client.send(
+        "get_branch_delete_info",
+        json!({ "path": path, "name": "nope" }),
+    );
+    assert_eq!(unknown["ok"], false);
+    assert_eq!(unknown["error"]["kind"], "branchNotFound");
 }

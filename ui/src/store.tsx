@@ -10,11 +10,86 @@ import {
 } from 'react';
 import * as api from './api';
 import { host } from './host';
-import type { RepoSnapshot, Toast } from './types';
+import type {
+  Decoration,
+  HistoryScope,
+  RepoSnapshot,
+  Toast,
+  WorkingTreeStatus,
+} from './types';
 
 export type { Toast } from './types';
 
 export type DetailTab = 'inspector' | 'changes';
+
+/** Page size for a freshly opened repository (the backend clamps to 5000). */
+export const DEFAULT_HISTORY_LIMIT = 1000;
+export const MAX_HISTORY_LIMIT = 5000;
+export const MIN_HISTORY_LIMIT = 100;
+/** Seconds between external-change polls; 0 disables auto-refresh (GIT-65). */
+export const DEFAULT_POLL_INTERVAL_SECONDS = 5;
+export const MAX_POLL_INTERVAL_SECONDS = 300;
+export const SETTINGS_STORAGE_KEY = 'git.settings.config';
+
+/** User-facing preferences, shared by the VS Code settings and Tauri popover. */
+export interface AppConfig {
+  pageSize: number;
+  pollIntervalSeconds: number;
+  defaultScope: HistoryScope;
+  autoRefresh: boolean;
+}
+
+export const DEFAULT_CONFIG: AppConfig = {
+  pageSize: DEFAULT_HISTORY_LIMIT,
+  pollIntervalSeconds: DEFAULT_POLL_INTERVAL_SECONDS,
+  defaultScope: 'currentBranch',
+  autoRefresh: true,
+};
+
+/** VS Code exposes 'allBranches'; the wire/UI scope is 'allRefs'. */
+function scopeFromHost(value: unknown): HistoryScope | null {
+  if (value === 'allBranches' || value === 'allRefs') return 'allRefs';
+  if (value === 'currentBranch') return 'currentBranch';
+  return null;
+}
+
+function clampNumber(value: unknown, fallback: number, min: number, max: number): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.min(max, Math.max(min, Math.round(value)))
+    : fallback;
+}
+
+/** Coerce a partial (host event or stored JSON) into a valid AppConfig. */
+function parseConfig(value: unknown, base: AppConfig): AppConfig {
+  if (!value || typeof value !== 'object') return base;
+  const raw = value as Record<string, unknown>;
+  const pageSize = clampNumber(
+    raw.pageSize ?? raw.historyLimit,
+    base.pageSize,
+    MIN_HISTORY_LIMIT,
+    MAX_HISTORY_LIMIT,
+  );
+  const pollIntervalSeconds = clampNumber(
+    raw.pollIntervalSeconds ?? raw.interval,
+    base.pollIntervalSeconds,
+    0,
+    MAX_POLL_INTERVAL_SECONDS,
+  );
+  const defaultScope =
+    scopeFromHost(raw.defaultHistoryScope ?? raw.defaultScope) ?? base.defaultScope;
+  const autoRefresh =
+    typeof raw.autoRefresh === 'boolean' ? raw.autoRefresh : base.autoRefresh;
+  return { pageSize, pollIntervalSeconds, defaultScope, autoRefresh };
+}
+
+function loadStoredConfig(): AppConfig {
+  try {
+    const raw = host.getStoredValue(SETTINGS_STORAGE_KEY);
+    return raw ? parseConfig(JSON.parse(raw), DEFAULT_CONFIG) : { ...DEFAULT_CONFIG };
+  } catch {
+    return { ...DEFAULT_CONFIG };
+  }
+}
 
 /** All state that belongs to one open repository tab (GIT-45). */
 export interface RepoTab {
@@ -24,6 +99,16 @@ export interface RepoTab {
   selectedHash: string | null;
   loading: boolean;
   detailTab: DetailTab;
+  /** Which refs the loaded history window was walked from (GIT-62). */
+  historyScope: HistoryScope;
+  /** Number of commits requested per page/refresh. */
+  historyLimit: number;
+  /** More commits exist beyond the loaded window. */
+  hasMoreCommits: boolean;
+  /** A "Load more" page is in flight for this tab. */
+  loadingMore: boolean;
+  /** Tip pinned when paging `currentBranch` so new commits cannot shift the window. */
+  historyAnchor: string | null;
 }
 
 export interface AppState {
@@ -37,9 +122,34 @@ export interface AppState {
   toasts: Toast[];
   selectedHash: string | null;
   detailTab: DetailTab;
+  historyScope: HistoryScope;
+  historyLimit: number;
+  hasMoreCommits: boolean;
+  loadingMore: boolean;
+  historyAnchor: string | null;
+  /** Preferences (page size, auto-refresh, interval, default scope). */
+  config: AppConfig;
+  /** Update preferences from the in-app settings popover (persists in-app). */
+  setConfig(patch: Partial<AppConfig>): void;
+  /** Open the host's own settings surface when available (VS Code only). */
+  openHostSettings?: () => void;
   refresh(): Promise<void>;
   /** Refresh a specific tab — mutations must reload the tab they started in. */
   refreshTab(id: string): Promise<void>;
+  /**
+   * Merge a status-only result from a staging mutation (no history re-walk).
+   * `originPath` is the repo the mutation started in: results from a tab that
+   * has since been switched to another repo must be dropped.
+   */
+  applyStatus(id: string, status: WorkingTreeStatus, originPath: string): void;
+  /** Apply the one snapshot a mutation / refresh returned, as-is. */
+  applySnapshot(id: string, snapshot: RepoSnapshot, originPath: string): void;
+  /** Load a tab's status on demand (opening Changes / Mod+Enter). */
+  ensureStatus(id?: string): void;
+  /** Switch history scope for the active tab and reload page 1. */
+  setHistoryScope(scope: HistoryScope): Promise<void>;
+  /** Append the next history page to a tab's loaded window. */
+  loadMore(id: string): Promise<void>;
   /** `tabId` targets a specific tab (used by host-sent workspace folders). */
   openRepo(path: string, tabId?: string): Promise<void>;
   newTab(): string;
@@ -71,7 +181,7 @@ function makeToast(kind: string, message: string, details?: string): Toast {
   };
 }
 
-function makeTab(): RepoTab {
+function makeTab(config: AppConfig = DEFAULT_CONFIG): RepoTab {
   tabSequence += 1;
   return {
     id: `tab-${tabSequence}`,
@@ -80,7 +190,39 @@ function makeTab(): RepoTab {
     selectedHash: null,
     loading: false,
     detailTab: 'inspector',
+    historyScope: config.defaultScope,
+    historyLimit: config.pageSize,
+    hasMoreCommits: false,
+    loadingMore: false,
+    historyAnchor: null,
   };
+}
+
+/**
+ * The backend is the source of truth for the loaded window: every snapshot
+ * carries the scope, limit, anchor and has-more flag used to build it.
+ */
+function paginationFromSnapshot(snapshot: RepoSnapshot) {
+  return {
+    historyScope: snapshot.historyScope ?? 'currentBranch',
+    historyLimit: snapshot.historyLimit ?? DEFAULT_HISTORY_LIMIT,
+    hasMoreCommits: snapshot.hasMoreCommits ?? false,
+    historyAnchor: snapshot.historyAnchor ?? null,
+  };
+}
+
+/** Stable identity for a decoration so appended pages never duplicate pills. */
+function decorationKey(decoration: Decoration): string {
+  switch (decoration.type) {
+    case 'head':
+      return 'head';
+    case 'localBranch':
+      return `local:${decoration.data.name}`;
+    case 'remoteBranch':
+      return `remote:${decoration.data.remote}/${decoration.data.name}`;
+    case 'tag':
+      return `tag:${decoration.data.name}`;
+  }
 }
 
 /** Tauri rejects with the serialized GitError object when a command fails. */
@@ -124,41 +266,62 @@ function snapshotFrom(value: unknown): RepoSnapshot | null {
 
 function defaultHash(snapshot: RepoSnapshot | null, previous: string | null): string | null {
   if (!snapshot) return previous;
-  const commits = snapshot.commits ?? [];
-  if (previous && commits.some((commit) => commit.hash === previous)) return previous;
-  return snapshot.head?.commitHash ?? commits[0]?.hash ?? null;
+  // A selection may legitimately point past the loaded page (a sidebar ref or
+  // parent link); the Inspector resolves those on demand. Only a *fresh* repo
+  // opening (previous === null) falls back to HEAD.
+  if (previous) return previous;
+  return snapshot.head?.commitHash ?? snapshot.commits?.[0]?.hash ?? null;
 }
 
 const AppContext = createContext<AppState | null>(null);
 
 export function AppProvider({ children }: { children: ReactNode }) {
-  const [tabs, setTabs] = useState<RepoTab[]>(() => [makeTab()]);
+  const [config, setConfigState] = useState<AppConfig>(() => loadStoredConfig());
+  const [tabs, setTabs] = useState<RepoTab[]>(() => [makeTab(config)]);
   const [activeTabId, setActiveTabId] = useState(() => tabs[0].id);
   const [toasts, setToasts] = useState<Toast[]>([]);
 
   // Refs give callbacks the latest state without forcing effect teardown.
+  // tabsRef is committed synchronously by updateTabs (the only writer to
+  // `tabs`), so no render-time assignment may overwrite it with stale state.
   const tabsRef = useRef(tabs);
-  tabsRef.current = tabs;
   const activeTabIdRef = useRef(activeTabId);
   activeTabIdRef.current = activeTabId;
+  const configRef = useRef(config);
+  configRef.current = config;
+  /** VS Code webview visibility; Tauri leaves it at true. */
+  const webviewVisibleRef = useRef(true);
 
   const requestIdRef = useRef<Record<string, number>>({});
   const inFlightRef = useRef<Record<string, number>>({});
   const pollInFlightRef = useRef<Record<string, boolean>>({});
+  const loadMoreRequestRef = useRef<Record<string, number>>({});
+  // Working-tree status is fetched separately from the snapshot. Each tab keeps
+  // its own request generation / in-flight marker so a slow status response
+  // from a previous repository never lands on a newer snapshot.
+  const statusRequestRef = useRef<Record<string, number>>({});
+  const statusInFlightRef = useRef<Record<string, boolean>>({});
 
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0];
 
-  const updateTab = useCallback((id: string, patch: Partial<RepoTab>) => {
-    setTabs((prev) =>
-      prev.map((tab) => (tab.id === id ? { ...tab, ...patch } : tab)),
-    );
-  }, []);
-
-  /** Keep the ref in step with state so sequential callers never see stale tabs. */
-  const commitTabs = useCallback((next: RepoTab[]) => {
+  /**
+   * The single funnel for every tab transition. Deriving the next array from
+   * the ref (instead of React's pending state) keeps same-tick callers from
+   * clobbering each other, and updating the ref synchronously means an async
+   * callback can never merge into a stale tab list before the next render.
+   */
+  const updateTabs = useCallback((update: (previous: RepoTab[]) => RepoTab[]) => {
+    const next = update(tabsRef.current);
     tabsRef.current = next;
     setTabs(next);
   }, []);
+
+  const updateTab = useCallback(
+    (id: string, patch: Partial<RepoTab>) => {
+      updateTabs((prev) => prev.map((tab) => (tab.id === id ? { ...tab, ...patch } : tab)));
+    },
+    [updateTabs],
+  );
 
   const beginRequest = useCallback((id: string) => {
     inFlightRef.current[id] = (inFlightRef.current[id] ?? 0) + 1;
@@ -172,6 +335,72 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const tabExists = useCallback((id: string) => tabsRef.current.some((tab) => tab.id === id), []);
 
+  /**
+   * A refresh/reopen replaces the window and cancels any page append. Release
+   * its lock so "Load more" cannot stay disabled forever if the refresh fails.
+   */
+  const releaseLoadMore = useCallback(
+    (id: string) => {
+      if (!tabExists(id)) return;
+      updateTabs((prev) =>
+        prev.map((item) => (item.id === id ? { ...item, loadingMore: false } : item)),
+      );
+    },
+    [tabExists, updateTabs],
+  );
+
+  /**
+   * Merge preferences (from the popover or a host event). `persist` is false
+   * for host-pushed VS Code settings, which stay authoritative in VS Code;
+   * in-app changes are written through the HostBridge storage seam.
+   */
+  const applyConfig = useCallback(
+    (incoming: Partial<AppConfig>, persist = true) => {
+      const previous = configRef.current;
+      const next = parseConfig({ ...previous, ...incoming }, previous);
+      // Re-enabling auto-refresh from a zero interval would immediately turn
+      // polling off again; restore the default so the checkbox actually works.
+      if (!previous.autoRefresh && next.autoRefresh && next.pollIntervalSeconds <= 0) {
+        next.pollIntervalSeconds = DEFAULT_POLL_INTERVAL_SECONDS;
+      }
+      configRef.current = next;
+      setConfigState(next);
+      if (persist) {
+        try {
+          host.setStoredValue(SETTINGS_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // Storage may be unavailable; the in-memory config still applies.
+        }
+      }
+      // Only tabs that have not loaded a repository take the new defaults.
+      // Mutating a loaded tab's scope/limit without reloading it would leave
+      // the TopBar toggle out of sync with the Timeline and mix page scopes
+      // on "Load more". The setting applies to newly opened repositories.
+      updateTabs((current) =>
+        current.map((tab) => {
+          if (tab.repoPath || tab.snapshot) return tab;
+          const historyLimit =
+            tab.historyLimit === previous.pageSize ? next.pageSize : tab.historyLimit;
+          const historyScope =
+            tab.historyScope === previous.defaultScope ? next.defaultScope : tab.historyScope;
+          return historyLimit === tab.historyLimit && historyScope === tab.historyScope
+            ? tab
+            : { ...tab, historyLimit, historyScope };
+        }),
+      );
+    },
+    [updateTabs],
+  );
+
+  const hostOpenSettings = useCallback(() => {
+    host.openSettings?.();
+  }, []);
+  // Only expose the action when the host actually provides it; otherwise the
+  // settings popover would render a no-op "Open VS Code Settings" button in
+  // the Tauri desktop app.
+  const openHostSettings =
+    typeof host.openSettings === 'function' ? hostOpenSettings : undefined;
+
   const pushToast = useCallback((kind: string, message: string, details?: string) => {
     setToasts((prev) => [...prev, makeToast(kind, message, details)].slice(-8));
   }, []);
@@ -179,6 +408,55 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const reportError = useCallback((error: unknown) => {
     setToasts((prev) => [...prev, toastFromError(error)].slice(-8));
   }, []);
+
+  /** Invalidate any status fetch still tied to the previous snapshot. */
+  const invalidateStatus = useCallback((id: string) => {
+    statusRequestRef.current[id] = (statusRequestRef.current[id] ?? 0) + 1;
+    statusInFlightRef.current[id] = false;
+  }, []);
+
+  /** Fetch working-tree status off the paint path and merge into one tab. */
+  const loadStatus = useCallback(
+    async (id: string, path: string) => {
+      if (statusInFlightRef.current[id]) return;
+      const requestId = (statusRequestRef.current[id] ?? 0) + 1;
+      statusRequestRef.current[id] = requestId;
+      statusInFlightRef.current[id] = true;
+      try {
+        const status = await api.getStatus(path);
+        if (requestId !== statusRequestRef.current[id] || !tabExists(id)) return;
+        updateTabs((prev) =>
+          prev.map((tab) =>
+            tab.id === id && tab.snapshot
+              ? { ...tab, snapshot: { ...tab.snapshot, status } }
+              : tab,
+          ),
+        );
+      } catch (error) {
+        if (requestId !== statusRequestRef.current[id]) return;
+        reportError(error);
+      } finally {
+        // A superseded request must not clear the in-flight flag of the newer
+        // one that replaced it.
+        if (requestId === statusRequestRef.current[id]) {
+          if (tabExists(id)) statusInFlightRef.current[id] = false;
+          else delete statusInFlightRef.current[id];
+        }
+      }
+    },
+    [reportError, tabExists, updateTabs],
+  );
+
+  /** Called when the Changes tab opens or Mod+Enter is pressed. */
+  const ensureStatus = useCallback(
+    (id?: string) => {
+      const tabId = id ?? activeTabIdRef.current;
+      const tab = tabsRef.current.find((item) => item.id === tabId);
+      if (!tab?.repoPath || !tab.snapshot || tab.snapshot.status) return;
+      void loadStatus(tabId, tab.repoPath);
+    },
+    [loadStatus],
+  );
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((toast) => toast.id !== id));
@@ -190,37 +468,216 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const setDetailTab = useCallback(
-    (tab: DetailTab) => updateTab(activeTabIdRef.current, { detailTab: tab }),
-    [updateTab],
+    (tab: DetailTab) => {
+      updateTab(activeTabIdRef.current, { detailTab: tab });
+      // Opening Changes (or pressing Mod+Enter) asks for status if it is still
+      // pending, without blocking the render of the tab itself.
+      if (tab === 'changes') ensureStatus();
+    },
+    [ensureStatus, updateTab],
   );
 
   /** Refresh one tab by id. Used by the active tab and the background poll. */
   const load = useCallback(
-    async (tabId: string, path: string) => {
+    async (
+      tabId: string,
+      path: string,
+      overrides?: { scope?: HistoryScope; limit?: number; anchorHash?: string | null },
+    ) => {
       const requestId = (requestIdRef.current[tabId] ?? 0) + 1;
       requestIdRef.current[tabId] = requestId;
+      // A refresh/reopen replaces the window, so any page append or status
+      // fetch already in flight must be discarded instead of landing later.
+      loadMoreRequestRef.current[tabId] = (loadMoreRequestRef.current[tabId] ?? 0) + 1;
+      invalidateStatus(tabId);
+      const appendToken = loadMoreRequestRef.current[tabId];
       beginRequest(tabId);
       try {
-        const snap = await api.getSnapshot(path);
-        if (requestId !== requestIdRef.current[tabId] || !tabExists(tabId)) return;
-        updateTab(tabId, {
-          snapshot: snap,
-          repoPath: snap.path || path,
-          selectedHash: defaultHash(
-            snap,
-            tabsRef.current.find((tab) => tab.id === tabId)?.selectedHash ?? null,
-          ),
+        const tab = tabsRef.current.find((item) => item.id === tabId);
+        const loadedCount = tab?.snapshot?.commits.length ?? 0;
+        // The configured page size is a property of the tab, not of the
+        // snapshot: a refresh may ask for a deeper window, but the next
+        // "Load more" click must stay at this chunk size (GIT-62).
+        const pageSize = tab?.historyLimit ?? DEFAULT_HISTORY_LIMIT;
+        // Refresh keeps the depth the user paged to, capped at the backend's
+        // maximum, and keeps the active scope. A refresh is a fresh read, so
+        // it walks from HEAD rather than the old paging anchor.
+        const limit =
+          overrides?.limit ?? Math.min(MAX_HISTORY_LIMIT, Math.max(pageSize, loadedCount));
+        const snap = await api.getSnapshot(path, {
+          scope: overrides?.scope ?? tab?.historyScope ?? 'currentBranch',
+          limit,
+          anchorHash: overrides?.anchorHash ?? null,
+          // The working-tree scan is moved off the snapshot's critical path.
+          includeStatus: false,
         });
+        if (requestId !== requestIdRef.current[tabId] || !tabExists(tabId)) return;
+        const current = tabsRef.current.find((item) => item.id === tabId);
+        if (!current) return;
+        const nextPath = snap.path || path;
+        // A refresh asks for `includeStatus: false`. Keep the status already
+        // shown for THIS repo while the standalone fetch is in flight so the
+        // staging selections and the commit composer do not flicker/reset.
+        // A tab reopened on another repo must never inherit the old status.
+        const sameRepo = current.repoPath === nextPath && current.snapshot?.path === snap.path;
+        const carriedStatus = sameRepo ? current.snapshot?.status ?? null : null;
+        updateTabs((prev) =>
+          prev.map((item) =>
+            item.id === tabId
+              ? {
+                  ...item,
+                  snapshot: carriedStatus ? { ...snap, status: carriedStatus } : snap,
+                  repoPath: nextPath,
+                  selectedHash: defaultHash(snap, current.selectedHash),
+                  ...paginationFromSnapshot(snap),
+                  // The snapshot reports the expanded refresh depth; keep the
+                  // tab's configured page size instead of inflating it.
+                  historyLimit: pageSize,
+                  loadingMore: false,
+                }
+              : item,
+          ),
+        );
+        if (snap.status == null) void loadStatus(tabId, nextPath);
       } catch (error) {
         if (requestId !== requestIdRef.current[tabId]) return;
         reportError(error);
         // Keep the last good snapshot; clearing it while a path remains set
-        // would flip the workspace to EmptyState and retrigger loading.
+        // would flip the workspace to EmptyState and retrigger loading. This
+        // refresh cancelled a page append, so its lock must be released even
+        // though the refresh itself failed.
+        if (loadMoreRequestRef.current[tabId] === appendToken) releaseLoadMore(tabId);
       } finally {
         if (tabExists(tabId)) endRequest(tabId);
       }
     },
-    [beginRequest, endRequest, reportError, tabExists, updateTab],
+    [
+      beginRequest,
+      endRequest,
+      invalidateStatus,
+      loadStatus,
+      releaseLoadMore,
+      reportError,
+      tabExists,
+      updateTabs,
+    ],
+  );
+
+  /**
+   * A single cheap external-change check for one tab: refresh only when the
+   * backend reports a real change. Used by polling and by tab/visibility
+   * returns in place of an unconditional full `load()` (GIT-65).
+   */
+  const checkTab = useCallback(
+    async (id: string) => {
+      const tab = tabsRef.current.find((item) => item.id === id);
+      if (!tab?.repoPath || tab.loading || pollInFlightRef.current[id]) return;
+      if ((inFlightRef.current[id] ?? 0) > 0) return;
+      pollInFlightRef.current[id] = true;
+      const requestIdAtStart = requestIdRef.current[id] ?? 0;
+      const path = tab.repoPath;
+      // A tab auto-opened from workspace folders never went through `load`, so
+      // it has no snapshot or request id and must load unconditionally.
+      const hasSnapshot = Boolean(tab.snapshot);
+      try {
+        const changed = hasSnapshot ? await api.checkExternalChanges(path) : true;
+        if (
+          changed &&
+          tabExists(id) &&
+          (inFlightRef.current[id] ?? 0) === 0 &&
+          (requestIdRef.current[id] ?? 0) === requestIdAtStart
+        ) {
+          void load(id, path);
+        }
+      } catch {
+        // A transient watcher error must never break polling or navigation.
+      } finally {
+        if (tabExists(id)) pollInFlightRef.current[id] = false;
+        else delete pollInFlightRef.current[id];
+      }
+    },
+    [load, tabExists],
+  );
+
+  const checkActiveTab = useCallback(() => checkTab(activeTabIdRef.current), [checkTab]);
+
+  /** Switch the active tab between HEAD-only and all-refs history (GIT-62). */
+  const setHistoryScope = useCallback(
+    async (scope: HistoryScope) => {
+      const tab = tabsRef.current.find((item) => item.id === activeTabIdRef.current);
+      if (!tab?.repoPath || tab.historyScope === scope) return;
+      // Do not mutate scope/hasMore up front: `load` applies the new scope only
+      // once its snapshot succeeds, and reports the error itself. A failed
+      // switch therefore leaves the old window, toggle and footer untouched.
+      // Pass the configured page size (not the loaded depth) for page 1.
+      await load(tab.id, tab.repoPath, {
+        scope,
+        limit: tab.historyLimit,
+        anchorHash: null,
+      });
+    },
+    [load],
+  );
+
+  /** Append one page of history to a tab, deduping by hash (GIT-62). */
+  const loadMore = useCallback(
+    async (tabId: string) => {
+      const current = tabsRef.current;
+      const tab = current.find((item) => item.id === tabId);
+      if (!tab?.repoPath || !tab.snapshot || !tab.hasMoreCommits || tab.loadingMore) return;
+      // Claim the page synchronously through the ref. React's state update is
+      // asynchronous, so without this a second click in the same tick would
+      // pass the guard and issue a duplicate request.
+      updateTabs((prev) =>
+        prev.map((item) => (item.id === tabId ? { ...item, loadingMore: true } : item)),
+      );
+      const requestId = (loadMoreRequestRef.current[tabId] ?? 0) + 1;
+      loadMoreRequestRef.current[tabId] = requestId;
+      try {
+        const page = await api.getHistoryPage(tab.repoPath, {
+          limit: tab.historyLimit,
+          skip: tab.snapshot.commits.length,
+          scope: tab.historyScope,
+          anchorHash: tab.historyAnchor,
+        });
+        if (requestId !== loadMoreRequestRef.current[tabId] || !tabExists(tabId)) return;
+        // Build the next window from the committed ref, not from React's
+        // pending state, so a concurrent tab transition is never overwritten.
+        updateTabs((prev) =>
+          prev.map((item) => {
+            if (item.id !== tabId || !item.snapshot) return item;
+            const seen = new Set(item.snapshot.commits.map((commit) => commit.hash));
+            const fresh = (page.commits ?? []).filter((commit) => !seen.has(commit.hash));
+            const decorations = { ...item.snapshot.decorations };
+            for (const [hash, incoming] of Object.entries(page.decorations ?? {})) {
+              const existing = decorations[hash] ?? [];
+              const keys = new Set(existing.map(decorationKey));
+              const additions = (incoming ?? []).filter(
+                (decoration) => !keys.has(decorationKey(decoration)),
+              );
+              if (additions.length > 0) decorations[hash] = [...existing, ...additions];
+            }
+            return {
+              ...item,
+              snapshot: {
+                ...item.snapshot,
+                commits: [...item.snapshot.commits, ...fresh],
+                decorations,
+                hasMoreCommits: page.hasMore,
+              },
+              hasMoreCommits: page.hasMore,
+              historyAnchor: page.anchor ?? item.historyAnchor,
+              loadingMore: false,
+            };
+          }),
+        );
+      } catch (error) {
+        if (requestId !== loadMoreRequestRef.current[tabId]) return;
+        reportError(error);
+        releaseLoadMore(tabId);
+      }
+    },
+    [releaseLoadMore, reportError, tabExists, updateTabs],
   );
 
   const refresh = useCallback(async () => {
@@ -238,14 +695,62 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [load],
   );
 
+  /** Apply a mutation's single returned snapshot without a second refresh. */
+  const applySnapshot = useCallback(
+    (id: string, snapshot: RepoSnapshot, originPath: string) => {
+      const current = tabsRef.current.find((item) => item.id === id);
+      // The tab may have been switched to a different repo while the mutation
+      // was in flight. Never land another repo's result on it, and do not
+      // cancel the status fetch the new repo may already have started.
+      if (!current || current.repoPath !== originPath) return;
+      invalidateStatus(id);
+      const nextPath = snapshot.path || current.repoPath;
+      updateTabs((prev) =>
+        prev.map((item) =>
+          item.id === id
+            ? {
+                ...item,
+                snapshot,
+                repoPath: nextPath,
+                selectedHash: defaultHash(snapshot, current.selectedHash),
+                ...paginationFromSnapshot(snapshot),
+                loadingMore: false,
+              }
+            : item,
+        ),
+      );
+      if (snapshot.status == null) void loadStatus(id, nextPath || '');
+    },
+    [invalidateStatus, loadStatus, updateTabs],
+  );
+
+  /** Staging only changes the index: merge status, leave history/refs intact. */
+  const applyStatus = useCallback(
+    (id: string, status: WorkingTreeStatus, originPath: string) => {
+      const current = tabsRef.current.find((item) => item.id === id);
+      if (!current || current.repoPath !== originPath) return;
+      // A getStatus started before this staging command may still be in flight;
+      // supersede it so its older result cannot overwrite this fresh status.
+      invalidateStatus(id);
+      updateTabs((prev) =>
+        prev.map((item) =>
+          item.id === id && item.snapshot
+            ? { ...item, snapshot: { ...item.snapshot, status } }
+            : item,
+        ),
+      );
+    },
+    [invalidateStatus, updateTabs],
+  );
+
   const selectTab = useCallback(
     (id: string) => {
       if (id === activeTabIdRef.current || !tabExists(id)) return;
       setActiveTabId(id);
-      const tab = tabsRef.current.find((item) => item.id === id);
-      if (tab?.repoPath && !tab.loading) void load(id, tab.repoPath);
+      // Returning to a tab only refreshes if something actually changed.
+      void checkTab(id);
     },
-    [load, tabExists],
+    [checkTab, tabExists],
   );
 
   const closeTab = useCallback(
@@ -258,31 +763,34 @@ export function AppProvider({ children }: { children: ReactNode }) {
       delete requestIdRef.current[id];
       delete inFlightRef.current[id];
       delete pollInFlightRef.current[id];
+      delete loadMoreRequestRef.current[id];
+      delete statusRequestRef.current[id];
+      delete statusInFlightRef.current[id];
 
       if (current.length === 1) {
-        const fresh = makeTab();
-        setTabs([fresh]);
+        const fresh = makeTab(configRef.current);
+        updateTabs(() => [fresh]);
         setActiveTabId(fresh.id);
         return;
       }
       const remaining = current.filter((tab) => tab.id !== id);
-      setTabs(remaining);
+      updateTabs(() => remaining);
       if (activeTabIdRef.current === id) {
         const neighbour = remaining[Math.min(index, remaining.length - 1)];
         setActiveTabId(neighbour.id);
       }
     },
-    [],
+    [updateTabs],
   );
 
   const newTab = useCallback(() => {
-    const tab = makeTab();
+    const tab = makeTab(configRef.current);
     // Update the ref now: callers that create several tabs in one turn (e.g.
     // workspace folder auto-open) must not race on React's async state update.
-    commitTabs([...tabsRef.current, tab]);
+    updateTabs((prev) => [...prev, tab]);
     setActiveTabId(tab.id);
     return tab.id;
-  }, [commitTabs]);
+  }, [updateTabs]);
 
   const openRepo = useCallback(
     async (path: string, targetTabId?: string) => {
@@ -295,9 +803,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const wasEmpty = !tabsRef.current.find((tab) => tab.id === tabId)?.repoPath;
       const requestId = (requestIdRef.current[tabId] ?? 0) + 1;
       requestIdRef.current[tabId] = requestId;
+      loadMoreRequestRef.current[tabId] = (loadMoreRequestRef.current[tabId] ?? 0) + 1;
+      invalidateStatus(tabId);
+      const appendToken = loadMoreRequestRef.current[tabId];
       beginRequest(tabId);
       try {
-        const result = await api.openRepository(target);
+        const result = await api.openRepository(target, {
+          limit: configRef.current.pageSize,
+          scope: configRef.current.defaultScope,
+          includeStatus: false,
+        });
         if (requestId !== requestIdRef.current[tabId] || !tabExists(tabId)) return;
         const snap = snapshotFrom(result);
         // Compare only AFTER the backend resolves the canonical root: a
@@ -312,16 +827,27 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (duplicate) {
           // A freshly created "+" tab must not be left dangling behind.
           if (wasEmpty) closeTab(tabId);
+          else if (loadMoreRequestRef.current[tabId] === appendToken) releaseLoadMore(tabId);
           selectTab(duplicate.id);
           return;
         }
         if (snap) {
-          updateTab(tabId, {
-            snapshot: snap,
-            repoPath: canonical,
-            selectedHash: defaultHash(snap, null),
-            detailTab: 'inspector',
-          });
+          updateTabs((prev) =>
+            prev.map((item) =>
+              item.id === tabId
+                ? {
+                    ...item,
+                    snapshot: snap,
+                    repoPath: canonical,
+                    selectedHash: defaultHash(snap, null),
+                    detailTab: 'inspector' as DetailTab,
+                    ...paginationFromSnapshot(snap),
+                    loadingMore: false,
+                  }
+                : item,
+            ),
+          );
+          if (snap.status == null) void loadStatus(tabId, canonical);
         } else {
           updateTab(tabId, { repoPath: target });
           void load(tabId, target);
@@ -329,6 +855,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       } catch (error) {
         if (requestId !== requestIdRef.current[tabId]) return;
         reportError(error);
+        // The reopen cancelled any page append; don't leave its lock held.
+        if (loadMoreRequestRef.current[tabId] === appendToken) releaseLoadMore(tabId);
       } finally {
         if (tabExists(tabId)) endRequest(tabId);
       }
@@ -337,48 +865,43 @@ export function AppProvider({ children }: { children: ReactNode }) {
       beginRequest,
       closeTab,
       endRequest,
+      invalidateStatus,
       load,
+      loadStatus,
       pushToast,
+      releaseLoadMore,
       reportError,
       selectTab,
       tabExists,
       updateTab,
+      updateTabs,
     ],
   );
 
-  // Poll every tab with a repository so inactive tabs stay reasonably fresh.
-  // Each tab has its own in-flight and request-order guards.
+  // Poll ONLY the active tab, and only while both the window/document and (in
+  // VS Code) the webview panel are visible. A zero interval or an auto-refresh
+  // toggle disables polling entirely (GIT-65).
   useEffect(() => {
+    const { autoRefresh, pollIntervalSeconds } = config;
+    if (!autoRefresh || pollIntervalSeconds <= 0) return;
     const timer = window.setInterval(() => {
-      for (const tab of tabsRef.current) {
-        if (!tab.repoPath || pollInFlightRef.current[tab.id]) continue;
-        if ((inFlightRef.current[tab.id] ?? 0) > 0) continue;
-        pollInFlightRef.current[tab.id] = true;
-        const requestIdAtStart = requestIdRef.current[tab.id] ?? 0;
-        void api
-          .checkExternalChanges(tab.repoPath)
-          .then((changed) => {
-            if (
-              changed &&
-              tabExists(tab.id) &&
-              (inFlightRef.current[tab.id] ?? 0) === 0 &&
-              requestIdRef.current[tab.id] === requestIdAtStart
-            ) {
-              void load(tab.id, tab.repoPath ?? '');
-            }
-          })
-          .catch(() => {
-            // A transient watcher error must never break the UI.
-          })
-          .finally(() => {
-            // A tab closed mid-poll must not reappear in the bookkeeping map.
-            if (tabExists(tab.id)) pollInFlightRef.current[tab.id] = false;
-            else delete pollInFlightRef.current[tab.id];
-          });
-      }
-    }, 2500);
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (!webviewVisibleRef.current) return;
+      void checkActiveTab();
+    }, pollIntervalSeconds * 1000);
     return () => window.clearInterval(timer);
-  }, [load, tabExists]);
+  }, [config.autoRefresh, config.pollIntervalSeconds, checkActiveTab]);
+
+  // Returning to a visible window/document does one cheap check instead of a
+  // blind full reload, matching the tab-switch and webview-return behaviour.
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVisibility = () => {
+      if (!document.hidden && webviewVisibleRef.current) void checkActiveTab();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [checkActiveTab]);
 
   // The VS Code host pushes its workspace folders on startup. Handle them one
   // at a time: validate first so a non-Git folder never creates a tab or an
@@ -399,7 +922,31 @@ export function AppProvider({ children }: { children: ReactNode }) {
     };
 
     const unsubscribe = host.subscribeHostEvents((event) => {
-      if (event.type !== 'workspaceFolders' || disposed) return;
+      if (disposed) return;
+
+      if (event.type === 'config') {
+        const incoming: Partial<AppConfig> = {};
+        if (typeof event.config.pageSize === 'number') incoming.pageSize = event.config.pageSize;
+        if (typeof event.config.pollIntervalSeconds === 'number') {
+          incoming.pollIntervalSeconds = event.config.pollIntervalSeconds;
+          // VS Code's interval is authoritative: a positive value enables
+          // polling, zero disables it, regardless of the in-app checkbox.
+          incoming.autoRefresh = event.config.pollIntervalSeconds > 0;
+        }
+        const scope = scopeFromHost(event.config.defaultHistoryScope);
+        if (scope) incoming.defaultScope = scope;
+        // VS Code settings are authoritative; don't write them back to state.
+        applyConfig(incoming, false);
+        return;
+      }
+
+      if (event.type === 'visibility') {
+        webviewVisibleRef.current = event.visible;
+        if (event.visible) void checkActiveTab();
+        return;
+      }
+
+      if (event.type !== 'workspaceFolders') return;
 
       void (async () => {
         let firstTabId: string | null = null;
@@ -413,7 +960,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
           // repository is skipped silently — no toast, no dangling empty tab.
           let fetched: RepoSnapshot | null = null;
           try {
-            fetched = snapshotFrom(await api.openRepository(path));
+            fetched = snapshotFrom(
+              await api.openRepository(path, {
+                limit: configRef.current.pageSize,
+                scope: configRef.current.defaultScope,
+                includeStatus: false,
+              }),
+            );
           } catch {
             continue;
           }
@@ -445,14 +998,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
           if (empty) {
             tabId = empty.id;
           } else {
-            const fresh = makeTab();
-            commitTabs([...tabsRef.current, fresh]);
+            const fresh = makeTab(configRef.current);
+            updateTabs((prev) => [...prev, fresh]);
             tabId = fresh.id;
           }
 
           // The snapshot is already here — no second RPC, no request races.
-          commitTabs(
-            tabsRef.current.map((tab) =>
+          invalidateStatus(tabId);
+          updateTabs((prev) =>
+            prev.map((tab) =>
               tab.id === tabId
                 ? {
                     ...tab,
@@ -461,10 +1015,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
                     selectedHash: defaultHash(snapshot, null),
                     detailTab: 'inspector' as DetailTab,
                     loading: false,
+                    ...paginationFromSnapshot(snapshot),
+                    loadingMore: false,
                   }
                 : tab,
             ),
           );
+          if (snapshot.status == null) void loadStatus(tabId, canonical);
 
           openedRootsRef.current.add(key);
           if (!firstTabId) firstTabId = tabId;
@@ -479,7 +1036,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       disposed = true;
       unsubscribe();
     };
-  }, [commitTabs]);
+  }, [applyConfig, checkActiveTab, invalidateStatus, loadStatus, updateTabs]);
 
   const value = useMemo<AppState>(
     () => ({
@@ -492,8 +1049,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
       toasts,
       selectedHash: activeTab.selectedHash,
       detailTab: activeTab.detailTab,
+      historyScope: activeTab.historyScope,
+      historyLimit: activeTab.historyLimit,
+      hasMoreCommits: activeTab.hasMoreCommits,
+      loadingMore: activeTab.loadingMore,
+      historyAnchor: activeTab.historyAnchor,
+      config,
+      setConfig: applyConfig,
+      openHostSettings,
       refresh,
       refreshTab,
+      applyStatus,
+      applySnapshot,
+      ensureStatus,
+      setHistoryScope,
+      loadMore,
       openRepo,
       newTab,
       closeTab,
@@ -508,8 +1078,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
       activeTabId,
       activeTab,
       toasts,
+      config,
+      applyConfig,
+      openHostSettings,
       refresh,
       refreshTab,
+      applyStatus,
+      applySnapshot,
+      ensureStatus,
+      setHistoryScope,
+      loadMore,
       openRepo,
       newTab,
       closeTab,

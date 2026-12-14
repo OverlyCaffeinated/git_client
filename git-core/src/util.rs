@@ -7,6 +7,54 @@ use std::process::{Command, Output, Stdio};
 
 use crate::error::{GitError, Result};
 
+/// Test-only recorder of the `git` argv issued on the current thread. It lets a
+/// test assert which subprocesses a code path spawns without mutating global
+/// process state (which would race with other tests). Compiled out entirely in
+/// non-test builds.
+#[cfg(test)]
+pub(crate) mod git_call_log {
+    use std::cell::RefCell;
+    use std::sync::{Arc, Mutex};
+
+    thread_local! {
+        static LOG: RefCell<Option<Arc<Mutex<Vec<Vec<String>>>>>> = RefCell::new(None);
+    }
+
+    /// Records every `git` argv on this thread until dropped.
+    pub(crate) struct Recorder {
+        calls: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl Recorder {
+        pub(crate) fn start() -> Self {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            LOG.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&calls)));
+            Self { calls }
+        }
+
+        pub(crate) fn calls(&self) -> Vec<Vec<String>> {
+            self.calls.lock().expect("git call log poisoned").clone()
+        }
+    }
+
+    impl Drop for Recorder {
+        fn drop(&mut self) {
+            LOG.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    pub(crate) fn record(args: &[String]) {
+        LOG.with(|slot| {
+            if let Some(calls) = slot.borrow().as_ref() {
+                calls
+                    .lock()
+                    .expect("git call log poisoned")
+                    .push(args.to_vec());
+            }
+        });
+    }
+}
+
 /// Force a stable C message locale on a command whose output is parsed as text.
 ///
 /// Git translates stderr and `%(upstream:track)` (e.g. `ahead`/`behind`) via
@@ -33,6 +81,15 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    let args: Vec<S> = args.into_iter().collect();
+    #[cfg(test)]
+    git_call_log::record(
+        &args
+            .iter()
+            .map(|arg| arg.as_ref().to_string_lossy().into_owned())
+            .collect::<Vec<_>>(),
+    );
+
     let mut command = Command::new("git");
 
     // When `LC_CTYPE` was not configured by the caller, reuse the old `LC_ALL`

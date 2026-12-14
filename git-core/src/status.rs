@@ -6,15 +6,27 @@ use crate::util::run_git;
 use crate::GitRepo;
 
 impl GitRepo {
-    /// Parse `git status --porcelain=v1 -z --untracked-files=all` into the
+    /// Standalone working-tree status for the UI's post-paint `get_status`
+    /// command. Kept as a thin alias so the snapshot and RPC paths share one
+    /// parser.
+    pub fn get_status(&self) -> Result<WorkingTreeStatus> {
+        self.worktree_status()
+    }
+
+    /// Parse `git status --porcelain=v1 -z --untracked-files=normal` into the
     /// staged / unstaged / untracked buckets shown in the UI.
+    ///
+    /// `normal` collapses a wholly untracked directory to a single `dir/`
+    /// record instead of walking every file inside it (e.g. `node_modules`),
+    /// which keeps repo open / refresh off the critical path. The UI stages
+    /// such an entry as a literal pathspec and hides its "Open file" action.
     ///
     /// `-z` records are `XY path\0`; rename and copy records carry the original
     /// path as a second NUL-terminated field after the new path.
     pub fn worktree_status(&self) -> Result<WorkingTreeStatus> {
         let output = run_git(
             self.root(),
-            ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            ["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
         )?;
 
         let records: Vec<&[u8]> = output
@@ -226,12 +238,36 @@ mod tests {
             .iter()
             .all(|c| c.status == FileStatus::Modified));
 
+        // --untracked-files=normal collapses the wholly untracked directory to
+        // one record instead of enumerating every file inside it.
         let untracked: Vec<_> = status.untracked.iter().map(|c| c.path.as_str()).collect();
-        assert_eq!(untracked, vec!["nested/other.txt", "untracked.txt"]);
+        assert_eq!(untracked, vec!["nested/", "untracked.txt"]);
         assert!(status
             .untracked
             .iter()
             .all(|c| c.status == FileStatus::Untracked));
+    }
+
+    #[test]
+    fn status_collapses_untracked_directories_and_get_status_matches() {
+        let t = TestRepo::new();
+        t.write("base.txt", b"base\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "base"]);
+
+        t.write("newdir/one.txt", b"one\n");
+        t.write("newdir/two.txt", b"two\n");
+        t.write("loose.txt", b"loose\n");
+
+        let status = t.repo.get_status().expect("get_status");
+        let paths: Vec<_> = status.untracked.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, vec!["loose.txt", "newdir/"]);
+        assert!(status
+            .untracked
+            .iter()
+            .all(|c| c.status == FileStatus::Untracked));
+        assert_eq!(status.untracked.len(), 2, "the directory is one entry");
+        assert_eq!(status, t.repo.worktree_status().expect("worktree_status"));
     }
 
     #[test]

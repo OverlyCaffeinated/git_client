@@ -309,11 +309,14 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
                 <span style={{ color: 'var(--text-faint, #6e7681)' }}> </span>
                 <span style={{ color: '#ff7b72' }}>−{deletions}</span>
               </span>
-              <OpenFileButton
-                repoPath={repoPath}
-                relativePath={file.path}
-                line={firstLine && firstLine > 0 ? firstLine : undefined}
-              />
+              {/* A collapsed untracked directory (`dir/`) has no file to open. */}
+              {!file.path.endsWith('/') && (
+                <OpenFileButton
+                  repoPath={repoPath}
+                  relativePath={file.path}
+                  line={firstLine && firstLine > 0 ? firstLine : undefined}
+                />
+              )}
               {onToggleCollapse && (
                 <button
                   type="button"

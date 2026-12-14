@@ -6,39 +6,104 @@
 use std::fs;
 
 use crate::error::{GitError, GitErrorKind, Result};
-use crate::model::{DiffHunk, DiffLine, FileDiff, FileStatus, LineOrigin};
+use crate::model::{DiffHunk, DiffLine, FileDiff, FileDiffSummary, FileStatus, LineOrigin};
 use crate::util::{run_git, run_git_checked, run_git_text};
 use crate::GitRepo;
 
 /// Diffs larger than this are cut short; the UI offers to load the full text.
 pub(crate) const MAX_DIFF_LINES: usize = 5000;
+/// Safety net for the full ("load all") diff endpoints: a commit touching
+/// hundreds of files must not flood the RPC bridge even though the per-file
+/// cap above is respected. The lazy single-file endpoints are unaffected.
+pub(crate) const MAX_COMMIT_DIFF_LINES: usize = 10_000;
 
 impl GitRepo {
     /// Unified diffs for every changed file of a commit. Root commits are
     /// compared against the empty tree; merge commits against their first
     /// parent. The same parser used for working-tree diffs is reused here.
     pub fn commit_diff(&self, hash: &str) -> Result<Vec<FileDiff>> {
-        // Resolve before touching `rev-list`: a raw user string such as
-        // `--all` must never be interpreted as an option, and a name that
-        // collides with a worktree path must not be ambiguous.
-        let hash = resolve_commit(self, hash)?;
-        // "<commit> [<parent> ...]" — a root commit prints only its own hash.
-        let parents_line = run_git_text(
-            self.root(),
-            ["rev-list", "--parents", "-n", "1", hash.as_str()],
-        )?;
-        let mut fields = parents_line.split_whitespace();
-        let _commit = fields.next();
-        let base = match fields.next() {
-            Some(parent) => parent.to_string(),
-            None => {
-                // With stdin at EOF `hash-object` hashes an empty tree. Computing
-                // it (instead of hard-coding the SHA-1 value) also works for
-                // repositories using SHA-256 object ids.
-                run_git_text(self.root(), ["hash-object", "-t", "tree", "--stdin"])?
+        let (base, hash) = commit_base_and_hash(self, hash)?;
+        let files = self.diff_between_resolved(&base, &hash)?;
+        Ok(cap_total_lines(files, MAX_COMMIT_DIFF_LINES))
+    }
+
+    /// Lightweight changed-file metadata for a commit: exact `+`/`-` counts and
+    /// status from `git diff --raw --numstat -z`, without generating any hunk.
+    /// Root commits and merges use the same base as `commit_diff`.
+    pub fn commit_files(&self, hash: &str) -> Result<Vec<FileDiffSummary>> {
+        let (base, hash) = commit_base_and_hash(self, hash)?;
+        let args: Vec<String> = vec![
+            "-c".into(),
+            "core.quotePath=false".into(),
+            "diff".into(),
+            "--raw".into(),
+            "--numstat".into(),
+            "-z".into(),
+            "--find-renames".into(),
+            base,
+            hash,
+            "--".into(),
+        ];
+        let output = run_git(self.root(), args)?;
+        parse_file_summaries(&output.stdout)
+    }
+
+    /// Unified diff for exactly one file of a commit. Both the old and the new
+    /// path are passed for renames, and `--literal-pathspecs` keeps names with
+    /// globs, colons, spaces or leading dashes from being reinterpreted.
+    pub fn commit_file_diff(
+        &self,
+        hash: &str,
+        file_path: &str,
+        old_path: Option<&str>,
+    ) -> Result<Option<FileDiff>> {
+        let (base, hash) = commit_base_and_hash(self, hash)?;
+        self.diff_one_path(&base, &hash, file_path, old_path)
+    }
+
+    /// Diff one path between two already-resolved tokens (commit OIDs or the
+    /// empty tree of a root commit). Shared by commit single-file diffs.
+    fn diff_one_path(
+        &self,
+        from: &str,
+        to: &str,
+        file_path: &str,
+        old_path: Option<&str>,
+    ) -> Result<Option<FileDiff>> {
+        // An empty pathspec after `--` means "the whole repository"; never let
+        // a bad caller turn a single-file request into a full diff.
+        if file_path.is_empty() {
+            return Ok(None);
+        }
+        let mut args: Vec<String> = vec![
+            "-c".into(),
+            "core.quotePath=false".into(),
+            // Global option: it has to precede the subcommand (as in
+            // `stage_files`) to disable all pathspec magic.
+            "--literal-pathspecs".into(),
+            "diff".into(),
+            "--no-color".into(),
+            "--no-ext-diff".into(),
+            "--find-renames".into(),
+            "--full-index".into(),
+            "--src-prefix=a/".into(),
+            "--dst-prefix=b/".into(),
+        ];
+        args.extend(diff_revisions(from, to)?);
+        args.push("--".into());
+        if let Some(old) = old_path {
+            if !old.is_empty() && old != file_path {
+                args.push(old.to_string());
             }
-        };
-        self.diff_between_resolved(&base, &hash)
+        }
+        args.push(file_path.to_string());
+
+        let output = run_git(self.root(), args)?;
+        let files = parse_unified_diff(self, &String::from_utf8_lossy(&output.stdout))?;
+        // Both pathspecs can match (e.g. a copy's source was also modified).
+        // Git returns entries sorted by path, so `.next()` could be the old
+        // path rather than the file the caller actually selected.
+        Ok(files.into_iter().find(|file| file.path == file_path))
     }
 
     /// Diff between two tree-ish expressions. The special tokens `INDEX` and
@@ -88,6 +153,151 @@ impl GitRepo {
 
 fn is_special_token(value: &str) -> bool {
     value.eq_ignore_ascii_case("index") || value.eq_ignore_ascii_case("worktree")
+}
+
+/// Resolve a commit to the `(base, commit)` pair used by commit diffs: root
+/// commits compare against the empty tree, merges against their first parent.
+/// Both values are full OIDs so they can never be read as options or ambiguous
+/// ref/path names by `git diff`.
+fn commit_base_and_hash(repo: &GitRepo, hash: &str) -> Result<(String, String)> {
+    let hash = resolve_commit(repo, hash)?;
+    // "<commit> [<parent> ...]" — a root commit prints only its own hash.
+    let parents_line = run_git_text(
+        repo.root(),
+        ["rev-list", "--parents", "-n", "1", hash.as_str()],
+    )?;
+    let mut fields = parents_line.split_whitespace();
+    let _commit = fields.next();
+    let base = match fields.next() {
+        Some(parent) => parent.to_string(),
+        None => {
+            // With stdin at EOF `hash-object` hashes an empty tree. Computing
+            // it (instead of hard-coding the SHA-1 value) also works for
+            // repositories using SHA-256 object ids.
+            run_git_text(repo.root(), ["hash-object", "-t", "tree", "--stdin"])?
+        }
+    };
+    Ok((base, hash))
+}
+
+/// Parse the NUL-delimited `--raw` + `--numstat` block into lightweight file
+/// summaries. Git emits the raw records first (with status, modes and paths)
+/// and the numstat records second (with counts); each `R`/`C` raw record owns
+/// two paths (old then new) and its numstat record has an empty path field
+/// followed by those same two paths.
+fn parse_file_summaries(bytes: &[u8]) -> Result<Vec<FileDiffSummary>> {
+    let fields: Vec<&[u8]> = bytes.split(|&byte| byte == 0).filter(|f| !f.is_empty()).collect();
+    let mut raws: Vec<(String, Option<String>, FileStatus)> = Vec::new();
+    let mut stats: Vec<(usize, usize, bool)> = Vec::new();
+    let mut index = 0;
+
+    while index < fields.len() {
+        if fields[index].first() == Some(&b':') {
+            let header = String::from_utf8_lossy(fields[index]);
+            let mut parts = header[1..].split_whitespace();
+            let old_mode = parts.next().unwrap_or("");
+            let new_mode = parts.next().unwrap_or("").to_string();
+            let _old_hash = parts.next();
+            let _new_hash = parts.next();
+            let code = parts.next().unwrap_or("M").chars().next().unwrap_or('M');
+            index += 1;
+
+            let paired = matches!(code, 'R' | 'C');
+            let mut paths: Vec<String> = Vec::with_capacity(if paired { 2 } else { 1 });
+            for _ in 0..if paired { 2 } else { 1 } {
+                if index < fields.len() {
+                    paths.push(String::from_utf8_lossy(fields[index]).into_owned());
+                    index += 1;
+                }
+            }
+            let old_path = if paired { paths.first().cloned() } else { None };
+            let path = if paired {
+                paths.get(1).cloned().unwrap_or_else(|| paths.first().cloned().unwrap_or_default())
+            } else {
+                paths.first().cloned().unwrap_or_default()
+            };
+            let status = match code {
+                'A' => FileStatus::Added,
+                'D' => FileStatus::Deleted,
+                'R' => FileStatus::Renamed,
+                'C' => FileStatus::Copied,
+                'T' => FileStatus::TypeChanged,
+                'U' => FileStatus::Conflict,
+                // A mode-only change still arrives as `M`; report it like the
+                // unified parser does so both endpoints agree.
+                'M' if mode_type(old_mode) != mode_type(&new_mode) => FileStatus::TypeChanged,
+                _ => FileStatus::Modified,
+            };
+            raws.push((path, old_path, status));
+        } else {
+            let record = String::from_utf8_lossy(fields[index]);
+            // `splitn(3, ..)` keeps tabs that are part of the path itself; only
+            // the two count columns are separators.
+            let mut columns = record.splitn(3, '\t');
+            let added = columns.next().unwrap_or("");
+            let deleted = columns.next().unwrap_or("");
+            let path = columns.next().unwrap_or("");
+            let binary = added == "-" || deleted == "-";
+            let additions = added.parse().unwrap_or(0);
+            let deletions = deleted.parse().unwrap_or(0);
+            index += if path.is_empty() {
+                // Rename/copy: two more NUL fields carry the two paths. They
+                // were already read from the matching raw record above.
+                3
+            } else {
+                1
+            };
+            stats.push((additions, deletions, binary));
+        }
+    }
+
+    Ok(raws
+        .into_iter()
+        .enumerate()
+        .map(|(position, (path, old_path, status))| {
+            let (additions, deletions, is_binary) =
+                stats.get(position).copied().unwrap_or((0, 0, false));
+            FileDiffSummary {
+                path,
+                old_path,
+                status,
+                additions,
+                deletions,
+                is_binary,
+            }
+        })
+        .collect())
+}
+
+/// Bound the total number of hunk lines returned by a full diff endpoint.
+/// Files past the cap are still reported, with empty hunks and `truncated`
+/// set, so a 500-file commit stays cheap to serialize.
+pub(crate) fn cap_total_lines(mut files: Vec<FileDiff>, limit: usize) -> Vec<FileDiff> {
+    let total: usize = files.iter().map(|file| file.total_lines).sum();
+    if total <= limit {
+        return files;
+    }
+    let mut remaining = limit;
+    for file in &mut files {
+        if remaining == 0 {
+            // Binary/mode-only/pure-rename files have no hunks; flagging them
+            // would render "Diff truncated — showing the first 0 of 0 lines".
+            if !file.hunks.is_empty() {
+                file.truncated = true;
+            }
+            file.hunks.clear();
+            continue;
+        }
+        let kept: usize = file.hunks.iter().map(|hunk| hunk.lines.len()).sum();
+        if kept > remaining {
+            file.hunks = truncate_hunks(std::mem::take(&mut file.hunks), remaining);
+            file.truncated = true;
+            remaining = 0;
+        } else {
+            remaining -= kept;
+        }
+    }
+    files
 }
 
 /// Peel a user-supplied revision to a full commit OID. Leading dashes are
@@ -1270,5 +1480,273 @@ mod tests {
         let files = parse_unified_diff(&t.repo, text).expect("parse");
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].status, FileStatus::TypeChanged);
+    }
+
+    #[test]
+    fn commit_files_reports_counts_status_binary_and_renames() {
+        let t = TestRepo::new();
+        t.write("a.txt", b"one\n");
+        t.write("gone.txt", b"gone\n");
+        t.write("old.txt", b"same\n");
+        t.write("image.bin", b"\x00\x01");
+        let root = t.commit("base");
+
+        t.write("a.txt", b"one\ntwo\nthree\n");
+        fs::remove_file(t.dir.join("gone.txt")).expect("delete");
+        fs::rename(t.dir.join("old.txt"), t.dir.join("new.txt")).expect("rename");
+        t.write("image.bin", b"\x00\x01\x02\x03");
+        let second = t.commit("changes");
+
+        let files = t.repo.commit_files(&second.hash).expect("commit_files");
+        assert_eq!(files.len(), 4);
+        let by_path: std::collections::HashMap<_, _> =
+            files.iter().map(|file| (file.path.as_str(), file)).collect();
+
+        let modified = by_path["a.txt"];
+        assert_eq!(modified.status, FileStatus::Modified);
+        assert_eq!((modified.additions, modified.deletions), (2, 0));
+        assert!(!modified.is_binary);
+
+        assert_eq!(by_path["gone.txt"].status, FileStatus::Deleted);
+        let renamed = by_path["new.txt"];
+        assert_eq!(renamed.status, FileStatus::Renamed);
+        assert_eq!(renamed.old_path.as_deref(), Some("old.txt"));
+
+        let binary = by_path["image.bin"];
+        assert!(binary.is_binary);
+        assert_eq!((binary.additions, binary.deletions), (0, 0));
+
+        // A root commit is compared against the empty tree: all files added.
+        let root_files = t.repo.commit_files(&root.hash).expect("root files");
+        assert_eq!(root_files.len(), 4);
+        assert!(root_files.iter().all(|file| file.status == FileStatus::Added));
+        assert!(root_files
+            .iter()
+            .filter(|file| !file.is_binary)
+            .all(|file| file.additions == 1 && file.deletions == 0));
+    }
+
+    #[test]
+    fn commit_file_diff_loads_only_the_requested_file() {
+        let t = TestRepo::new();
+        t.write("a.txt", b"base\n");
+        t.write("b.txt", b"base\n");
+        t.commit("base");
+        t.write("a.txt", b"a only\n");
+        t.write("b.txt", b"b only\n");
+        let hash = t.commit("change").hash;
+
+        let one = t
+            .repo
+            .commit_file_diff(&hash, "a.txt", None)
+            .expect("one file")
+            .expect("a.txt changed");
+        assert_eq!(one.path, "a.txt");
+        let text = patch_text(std::slice::from_ref(&one));
+        assert!(text.contains("+a only"), "{text}");
+        assert!(!text.contains("b only"), "{text}");
+
+        assert!(t
+            .repo
+            .commit_file_diff(&hash, "missing.txt", None)
+            .expect("missing path")
+            .is_none());
+    }
+
+    #[test]
+    fn commit_file_diff_handles_renames_and_root_commits() {
+        let t = TestRepo::new();
+        t.write("old.txt", b"same content\n");
+        t.write("stable.txt", b"stable\n");
+        let root = t.commit("base");
+
+        fs::rename(t.dir.join("old.txt"), t.dir.join("new.txt")).expect("rename");
+        let renamed = t.commit("rename").hash;
+
+        let diff = t
+            .repo
+            .commit_file_diff(&renamed, "new.txt", Some("old.txt"))
+            .expect("rename diff")
+            .expect("rename exists");
+        assert_eq!(diff.status, FileStatus::Renamed);
+        assert_eq!(diff.path, "new.txt");
+        assert_eq!(diff.old_path.as_deref(), Some("old.txt"));
+        assert!(diff.notice.as_deref().is_some_and(|n| n.contains("similarity")));
+
+        // Root commits use the empty tree as their base.
+        let root_diff = t
+            .repo
+            .commit_file_diff(&root.hash, "stable.txt", None)
+            .expect("root diff")
+            .expect("root file");
+        assert_eq!(root_diff.status, FileStatus::Added);
+        assert!(patch_text(std::slice::from_ref(&root_diff)).contains("+stable"));
+    }
+
+    #[test]
+    fn commit_file_diff_uses_literal_pathspecs_for_odd_names() {
+        let odd: Vec<&str> = vec![
+            "app/users/[id]/page.tsx",
+            "a*b.txt",
+            "q?.txt",
+            ":leading.txt",
+            "with space.txt",
+        ];
+        let t = TestRepo::new();
+        for &path in &odd {
+            t.write(path, b"base\n");
+        }
+        t.commit("base");
+        for &path in &odd {
+            t.write(path, b"changed\n");
+        }
+        let hash = t.commit("change").hash;
+
+        for &path in &odd {
+            let diff = t
+                .repo
+                .commit_file_diff(&hash, path, None)
+                .unwrap_or_else(|err| panic!("literal pathspec {path:?}: {err}"))
+                .unwrap_or_else(|| panic!("no diff for {path:?}"));
+            assert_eq!(diff.path, path, "odd path {path:?}");
+            let text = patch_text(std::slice::from_ref(&diff));
+            assert!(text.contains("+changed"), "{path:?}: {text}");
+        }
+
+        // A leading dash is harmless because `--` terminates the pathspecs.
+        t.write("-dash.txt", b"base\n");
+        let first = t.commit("dash base").hash;
+        t.write("-dash.txt", b"dash changed\n");
+        let second = t.commit("dash change").hash;
+        let dash = t
+            .repo
+            .commit_file_diff(&second, "-dash.txt", None)
+            .expect("dash diff")
+            .expect("dash file");
+        assert_eq!(dash.path, "-dash.txt");
+        assert!(patch_text(std::slice::from_ref(&dash)).contains("+dash changed"));
+        assert!(t
+            .repo
+            .commit_file_diff(&first, "-dash.txt", None)
+            .expect("first dash diff")
+            .is_some());
+    }
+
+    #[test]
+    fn commit_diff_caps_total_lines_across_files() {
+        let t = TestRepo::new();
+        let content: String = (0..2600).map(|i| format!("line {}\n", i)).collect();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            t.write(name, content.as_bytes());
+        }
+        let hash = t.commit("four large files").hash;
+
+        let files = t.repo.commit_diff(&hash).expect("capped commit_diff");
+        assert_eq!(files.len(), 4);
+        let kept: usize = files.iter().map(|f| f.hunks.iter().map(|h| h.lines.len()).sum::<usize>()).sum();
+        assert_eq!(kept, MAX_COMMIT_DIFF_LINES);
+        assert!(files.iter().all(|file| file.total_lines == 2600));
+        assert!(files[3].truncated);
+    }
+
+    #[test]
+    fn commit_file_diff_rejects_empty_paths_and_keeps_requested_file() {
+        let t = TestRepo::new();
+        t.write("a.txt", b"original a\n");
+        t.write("source.txt", b"alpha\nbeta\ngamma\ndelta\n");
+        t.commit("base");
+
+        // The old path is replaced with different content while another file
+        // is renamed to z.txt. Both pathspecs therefore match, and Git sorts
+        // the modified a.txt before the renamed z.txt.
+        t.write("a.txt", b"brand new content\n");
+        fs::rename(t.dir.join("source.txt"), t.dir.join("z.txt")).expect("rename");
+        t.write("z.txt", b"alpha\nbeta\ngamma\nDELTA\n");
+        let hash = t.commit("replace and rename").hash;
+
+        assert!(t
+            .repo
+            .commit_file_diff(&hash, "", None)
+            .expect("empty file path")
+            .is_none());
+        assert!(t
+            .repo
+            .commit_file_diff(&hash, "a.txt", Some(""))
+            .expect("empty old pathspec")
+            .expect("a.txt changed")
+            .path
+            == "a.txt");
+
+        // An empty old path must not become a whole-repository pathspec.
+        let only = t
+            .repo
+            .commit_file_diff(&hash, "z.txt", Some(""))
+            .expect("empty old pathspec")
+            .expect("z.txt changed");
+        assert_eq!(only.path, "z.txt");
+        assert!(!patch_text(std::slice::from_ref(&only)).contains("brand new content"));
+
+        // Both pathspecs match: Git sorts the modified a.txt first, but the
+        // caller asked for z.txt. (Rename detection is pathspec-limited, so
+        // z.txt is reported as added here; the path is what matters.)
+        let selected = t
+            .repo
+            .commit_file_diff(&hash, "z.txt", Some("a.txt"))
+            .expect("selected diff")
+            .expect("z.txt changed");
+        assert_eq!(selected.path, "z.txt");
+        let text = patch_text(std::slice::from_ref(&selected));
+        assert!(text.contains("+DELTA"), "{text}");
+        assert!(!text.contains("brand new content"), "{text}");
+    }
+
+    #[test]
+    fn cap_total_lines_does_not_flag_files_without_hunks() {
+        let line = DiffLine {
+            origin: LineOrigin::Addition,
+            old_number: None,
+            new_number: Some(1),
+            content: "x".to_string(),
+        };
+        let big = FileDiff {
+            path: "big.txt".to_string(),
+            old_path: None,
+            status: FileStatus::Added,
+            is_binary: false,
+            old_size: None,
+            new_size: None,
+            hunks: vec![DiffHunk {
+                header: "@@ -0,0 +1,2 @@".to_string(),
+                old_start: 0,
+                old_lines: 0,
+                new_start: 1,
+                new_lines: 2,
+                lines: vec![line.clone(), line],
+            }],
+            truncated: false,
+            total_lines: 2,
+            notice: None,
+        };
+        let binary = FileDiff {
+            path: "binary.bin".to_string(),
+            old_path: None,
+            status: FileStatus::Modified,
+            is_binary: true,
+            old_size: Some(1),
+            new_size: Some(2),
+            hunks: Vec::new(),
+            truncated: false,
+            total_lines: 0,
+            notice: None,
+        };
+
+        let capped = cap_total_lines(vec![big, binary], 1);
+        assert!(capped[0].truncated);
+        assert_eq!(
+            capped[0].hunks.iter().map(|h| h.lines.len()).sum::<usize>(),
+            1
+        );
+        assert!(!capped[1].truncated, "a file with no hunks is not truncated");
+        assert!(capped[1].hunks.is_empty());
     }
 }

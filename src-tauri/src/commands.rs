@@ -5,13 +5,15 @@
 //! IPC event loop (GIT-30). Command names and argument order are unchanged so
 //! the TypeScript UI keeps working as-is.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tauri::State;
 
 use git_core::{
-    BranchOptions, CommitOptions, FileDiff, GitError, GitErrorKind, GitRepo, RepoSnapshot,
-    RepoValidation, RepoWatcher, Result, WatcherState,
+    BranchDeleteInfo, BranchOptions, CommitOptions, CommitSummary, FileDiff, FileDiffSummary,
+    root_and_fingerprint, GitError, GitErrorKind, GitRepo, HistoryOptions, HistoryPage,
+    RepoSnapshot, RepoValidation, RepoWatcher, Result, SnapshotOptions, WatcherState,
+    WorkingTreeStatus,
 };
 
 fn repo(path: &str) -> Result<GitRepo> {
@@ -63,14 +65,10 @@ pub async fn check_external_changes(
     path: String,
     state: State<'_, WatcherState>,
 ) -> Result<bool> {
-    let (root, current) = blocking(move || {
-        let r = repo(&path)?;
-        let root = r.root().to_path_buf();
-        // Fingerprint once on the blocking pool, outside the state lock.
-        let current = RepoWatcher::new(&root).fingerprint()?;
-        Ok((root, current))
-    })
-    .await?;
+    // Fingerprint on the blocking pool, outside the state lock. The helper
+    // caches the canonical root and git dirs, so steady-state polls spawn no
+    // `git rev-parse` subprocesses (unlike opening the repo on every tick).
+    let (root, current) = blocking(move || root_and_fingerprint(Path::new(&path))).await?;
     Ok(state.observe(&root, current))
 }
 
@@ -95,11 +93,15 @@ pub async fn validate_path(path: String) -> RepoValidation {
 #[tauri::command]
 pub async fn open_repository(
     path: String,
+    opts: Option<SnapshotOptions>,
     state: State<'_, WatcherState>,
 ) -> Result<RepoSnapshot> {
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
-        let snap = r.snapshot()?;
+        let snap = match &opts {
+            Some(opts) => r.snapshot_with_options(opts)?,
+            None => r.snapshot()?,
+        };
         Ok((r.root().to_path_buf(), snap))
     })
     .await
@@ -108,14 +110,43 @@ pub async fn open_repository(
 #[tauri::command]
 pub async fn get_snapshot(
     path: String,
+    opts: Option<SnapshotOptions>,
     state: State<'_, WatcherState>,
 ) -> Result<RepoSnapshot> {
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
-        let snap = r.snapshot()?;
+        let snap = match &opts {
+            Some(opts) => r.snapshot_with_options(opts)?,
+            None => r.snapshot()?,
+        };
         Ok((r.root().to_path_buf(), snap))
     })
     .await
+}
+
+/// Working-tree status loaded after the initial snapshot has painted. Reading
+/// status does not mutate the repository, so no watcher baseline is needed.
+#[tauri::command]
+pub async fn get_status(path: String) -> Result<WorkingTreeStatus> {
+    blocking(move || repo(&path)?.get_status()).await
+}
+
+/// One page of scoped history. Never re-sends branches, tags or status.
+#[tauri::command]
+pub async fn get_history_page(path: String, opts: HistoryOptions) -> Result<HistoryPage> {
+    blocking(move || repo(&path)?.walk_history_page(&opts)).await
+}
+
+/// Full metadata for one commit, including commits outside the loaded window.
+#[tauri::command]
+pub async fn get_commit_detail(path: String, hash: String) -> Result<Option<CommitSummary>> {
+    blocking(move || repo(&path)?.commit_detail(&hash)).await
+}
+
+/// On-demand delete confirmation details for a single local branch.
+#[tauri::command]
+pub async fn get_branch_delete_info(path: String, name: String) -> Result<BranchDeleteInfo> {
+    blocking(move || repo(&path)?.branch_delete_info(&name)).await
 }
 
 #[tauri::command]
@@ -123,9 +154,41 @@ pub async fn get_commit_diff(path: String, hash: String) -> Result<Vec<FileDiff>
     blocking(move || repo(&path)?.commit_diff(&hash)).await
 }
 
+/// Lightweight changed-file list for a commit (no hunks yet, GIT-64).
+#[tauri::command]
+pub async fn get_commit_files(path: String, hash: String) -> Result<Vec<FileDiffSummary>> {
+    blocking(move || repo(&path)?.commit_files(&hash)).await
+}
+
+/// One file's patch from a commit; `oldPath` is supplied for renames.
+#[tauri::command]
+pub async fn get_commit_file_diff(
+    path: String,
+    hash: String,
+    file_path: String,
+    old_path: Option<String>,
+) -> Result<Option<FileDiff>> {
+    blocking(move || repo(&path)?.commit_file_diff(&hash, &file_path, old_path.as_deref())).await
+}
+
 #[tauri::command]
 pub async fn get_working_diff(path: String, staged: bool) -> Result<Vec<FileDiff>> {
     blocking(move || repo(&path)?.working_diff(staged)).await
+}
+
+/// One file's patch from the index or work tree; untracked files are previewed
+/// individually instead of scanning every untracked file in the repository.
+#[tauri::command]
+pub async fn get_working_file_diff(
+    path: String,
+    staged: bool,
+    file_path: String,
+    old_path: Option<String>,
+) -> Result<Option<FileDiff>> {
+    blocking(move || {
+        repo(&path)?.working_file_diff(staged, &file_path, old_path.as_deref())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -133,12 +196,11 @@ pub async fn checkout_branch(
     path: String,
     name: String,
     state: State<'_, WatcherState>,
-) -> Result<RepoSnapshot> {
+) -> Result<()> {
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
         r.checkout_branch(&name)?;
-        let snap = r.snapshot()?;
-        Ok((r.root().to_path_buf(), snap))
+        Ok((r.root().to_path_buf(), ()))
     })
     .await
 }
@@ -148,12 +210,11 @@ pub async fn create_branch(
     path: String,
     opts: BranchOptions,
     state: State<'_, WatcherState>,
-) -> Result<RepoSnapshot> {
+) -> Result<()> {
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
         r.create_branch(&opts)?;
-        let snap = r.snapshot()?;
-        Ok((r.root().to_path_buf(), snap))
+        Ok((r.root().to_path_buf(), ()))
     })
     .await
 }
@@ -165,27 +226,28 @@ pub async fn delete_branch(
     force: bool,
     delete_remote: bool,
     state: State<'_, WatcherState>,
-) -> Result<RepoSnapshot> {
+) -> Result<()> {
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
         r.delete_branch(&name, force, delete_remote)?;
-        let snap = r.snapshot()?;
-        Ok((r.root().to_path_buf(), snap))
+        Ok((r.root().to_path_buf(), ()))
     })
     .await
 }
 
+/// Staging never changes commits or refs: return only the new working-tree
+/// status so the UI does not re-walk history for a one-file index change.
 #[tauri::command]
 pub async fn stage_files(
     path: String,
     paths: Vec<String>,
     state: State<'_, WatcherState>,
-) -> Result<RepoSnapshot> {
+) -> Result<WorkingTreeStatus> {
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
         r.stage_files(&paths)?;
-        let snap = r.snapshot()?;
-        Ok((r.root().to_path_buf(), snap))
+        let status = r.get_status()?;
+        Ok((r.root().to_path_buf(), status))
     })
     .await
 }
@@ -195,49 +257,51 @@ pub async fn unstage_files(
     path: String,
     paths: Vec<String>,
     state: State<'_, WatcherState>,
-) -> Result<RepoSnapshot> {
+) -> Result<WorkingTreeStatus> {
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
         r.unstage_files(&paths)?;
-        let snap = r.snapshot()?;
-        Ok((r.root().to_path_buf(), snap))
+        let status = r.get_status()?;
+        Ok((r.root().to_path_buf(), status))
     })
     .await
 }
 
 #[tauri::command]
-pub async fn stage_all(path: String, state: State<'_, WatcherState>) -> Result<RepoSnapshot> {
+pub async fn stage_all(path: String, state: State<'_, WatcherState>) -> Result<WorkingTreeStatus> {
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
         r.stage_all()?;
-        let snap = r.snapshot()?;
-        Ok((r.root().to_path_buf(), snap))
+        let status = r.get_status()?;
+        Ok((r.root().to_path_buf(), status))
     })
     .await
 }
 
 #[tauri::command]
-pub async fn unstage_all(path: String, state: State<'_, WatcherState>) -> Result<RepoSnapshot> {
+pub async fn unstage_all(path: String, state: State<'_, WatcherState>) -> Result<WorkingTreeStatus> {
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
         r.unstage_all()?;
-        let snap = r.snapshot()?;
-        Ok((r.root().to_path_buf(), snap))
+        let status = r.get_status()?;
+        Ok((r.root().to_path_buf(), status))
     })
     .await
 }
 
+/// History/ref mutations do not build a snapshot here. The UI performs a
+/// single scoped `get_snapshot` refresh after success, so the commit walk and
+/// ref listing happen exactly once (never twice as before).
 #[tauri::command]
 pub async fn commit(
     path: String,
     opts: CommitOptions,
     state: State<'_, WatcherState>,
-) -> Result<RepoSnapshot> {
+) -> Result<()> {
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
         r.commit(&opts)?;
-        let snap = r.snapshot()?;
-        Ok((r.root().to_path_buf(), snap))
+        Ok((r.root().to_path_buf(), ()))
     })
     .await
 }
@@ -247,34 +311,31 @@ pub async fn commit(
 /// baseline is refreshed from the resulting repository state.
 
 #[tauri::command]
-pub async fn fetch_remote(path: String, state: State<'_, WatcherState>) -> Result<RepoSnapshot> {
+pub async fn fetch_remote(path: String, state: State<'_, WatcherState>) -> Result<()> {
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
         r.fetch()?;
-        let snap = r.snapshot()?;
-        Ok((r.root().to_path_buf(), snap))
+        Ok((r.root().to_path_buf(), ()))
     })
     .await
 }
 
 #[tauri::command]
-pub async fn pull_remote(path: String, state: State<'_, WatcherState>) -> Result<RepoSnapshot> {
+pub async fn pull_remote(path: String, state: State<'_, WatcherState>) -> Result<()> {
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
         r.pull()?;
-        let snap = r.snapshot()?;
-        Ok((r.root().to_path_buf(), snap))
+        Ok((r.root().to_path_buf(), ()))
     })
     .await
 }
 
 #[tauri::command]
-pub async fn push_remote(path: String, state: State<'_, WatcherState>) -> Result<RepoSnapshot> {
+pub async fn push_remote(path: String, state: State<'_, WatcherState>) -> Result<()> {
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
         r.push()?;
-        let snap = r.snapshot()?;
-        Ok((r.root().to_path_buf(), snap))
+        Ok((r.root().to_path_buf(), ()))
     })
     .await
 }
