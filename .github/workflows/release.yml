@@ -70,7 +70,9 @@ jobs:
         with:
           node-version: '20'
           cache: npm
-          cache-dependency-path: ui/package-lock.json
+          cache-dependency-path: |
+            ui/package-lock.json
+            vscode-ext/package-lock.json
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -86,14 +88,26 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
             librsvg2-dev patchelf libssl-dev libxdo-dev
 
-      - name: Install UI dependencies
-        run: npm ci --prefix ui
+      # Fail fast here rather than after spinning up the 5 + 4 release targets.
+      - name: Install UI and extension dependencies
+        run: |
+          npm ci --prefix ui
+          npm ci --prefix vscode-ext
 
       - name: Build UI
         run: npm run build --prefix ui
 
+      - name: Build VS Code webview UI
+        run: npm run build:vscode --prefix ui
+
       - name: Test UI
         run: npm test --prefix ui
+
+      - name: Build VS Code extension
+        run: npm run build --prefix vscode-ext
+
+      - name: Test VS Code extension
+        run: npm test --prefix vscode-ext
 
       - name: Test Rust workspace
         run: cargo test --workspace
@@ -200,8 +214,9 @@ jobs:
           args: ${{ matrix.args }}
 
   # Platform-specific VS Code extensions. Each matrix leg ships the shared
-  # React UI plus a native git-rpc binary for its target, and attaches the
-  # resulting .vsix to the same Draft Release opened by publish-tauri.
+  # React UI plus a native git-rpc binary for its target and uploads the .vsix
+  # as a CI artifact. `attach-vsix` attaches them to the Draft Release opened
+  # by publish-tauri so no matrix leg can race to create a second draft.
   publish-vscode:
     name: VSIX ${{ matrix.label }}
     needs: verify
@@ -273,21 +288,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version="$(node -p "require('./vscode-ext/package.json').version")"
+          # -e + process.stdout.write avoids a trailing newline/\r that Windows
+          # `$(...)` would otherwise embed in the tag and asset filename.
+          version="$(node -e "process.stdout.write(require('./vscode-ext/package.json').version)")"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "tag=v$version" >> "$GITHUB_OUTPUT"
-          echo "asset=git-client-$version-${{ matrix.vsce_target }}.vsix" >> "$GITHUB_OUTPUT"
-          if [[ "$version" == *-* ]]; then
-            echo "prerelease=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "prerelease=false" >> "$GITHUB_OUTPUT"
-          fi
-          # Normalise the bool/string input to a string for a reliable `if:`.
-          if [[ "${{ inputs.dry_run }}" == "true" ]]; then
-            echo "dry_run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "dry_run=false" >> "$GITHUB_OUTPUT"
-          fi
+          echo "asset=git-client-v$version-${{ matrix.vsce_target }}.vsix" >> "$GITHUB_OUTPUT"
 
       - name: Build release git-rpc binary
         env:
@@ -314,17 +319,63 @@ jobs:
 
       - name: Package VSIX
         working-directory: vscode-ext
-        run: npx --yes @vscode/vsce package --target ${{ matrix.vsce_target }} --out "${{ steps.meta.outputs.asset }}"
+        # --allow-missing-repository is belt-and-braces; the manifest now has
+        # a repository, LICENSE and .vscodeignore so no non-interactive prompt.
+        run: npx --yes @vscode/vsce package --target ${{ matrix.vsce_target }} --out "${{ steps.meta.outputs.asset }}" --allow-missing-repository
 
-      - name: Upload VSIX to the Draft Release
-        if: ${{ steps.meta.outputs.dry_run != 'true' }}
+      - name: Upload VSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          # v4 requires a unique artifact name for every matrix leg.
+          name: vsix-${{ matrix.vsce_target }}
+          path: vscode-ext/${{ steps.meta.outputs.asset }}
+          if-no-files-found: error
+
+  # Exactly one job creates/updates the Release, after every Tauri and VSIX
+  # artifact exists. If the matrix legs did this themselves they would race:
+  # GitHub permits several Draft Releases with the same tag, and the VSIX legs
+  # would create the draft before publish-tauri adds its releaseBody warning.
+  attach-vsix:
+    name: Attach VSIX assets to the Draft Release
+    needs: [verify, publish-tauri, publish-vscode]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && inputs.dry_run != true }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Release tag
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          # tauri-action resolves its `tagName: v__VERSION__` from tauri.conf.json
+          # to this same v<version>; `verify` confirms all version files agree.
+          version="$(node -e "process.stdout.write(require('./vscode-ext/package.json').version)")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Download VSIX artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: vsix-*
+          path: vsix-artifacts
+          merge-multiple: true
+
+      - name: Attach VSIX assets to the Draft Release
         uses: softprops/action-gh-release@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: Git Client v${{ steps.meta.outputs.version }}
+          tag_name: v${{ steps.meta.outputs.version }}
+          # Keep it a draft. softprops v2 preserves the existing name, body and
+          # prerelease flag on update, so the Tauri releaseBody stays intact.
           draft: true
-          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
-          files: vscode-ext/${{ steps.meta.outputs.asset }}
+          files: vsix-artifacts/*.vsix
           fail_on_unmatched_files: true

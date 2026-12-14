@@ -133,13 +133,28 @@ Press **F5** in VS Code to launch the **Run Git Client Extension** configuration
 in `.vscode/launch.json` (its `preLaunchTask` rebuilds the UI and extension).
 Run `cargo build -p git-rpc` first if you have not built the helper yet.
 
-To produce an installable, platform-specific VSIX:
+To produce an installable, platform-specific VSIX, build the native backend
+**first** — the packaged extension loads `vscode-ext/bin/git-rpc`, which the
+extension build does not create:
 
 ```bash
+# From the repository root (use --target for cross-compiling if needed):
+cargo build --release -p git-rpc
+mkdir -p vscode-ext/bin
+cp target/release/git-rpc vscode-ext/bin/git-rpc       # git-rpc.exe on Windows
+
+# Then build the webview UI and the extension host:
+npm --prefix ui run build:vscode
+npm --prefix vscode-ext run build
+
 cd vscode-ext
-npx --yes @vscode/vsce package --target darwin-arm64
-code --install-extension overly-caffeinated-git-0.1.2-darwin-arm64.vsix
+npx --yes @vscode/vsce package --target darwin-arm64 \
+  --out git-client-v0.1.2-darwin-arm64.vsix
+code --install-extension git-client-v0.1.2-darwin-arm64.vsix
 ```
+
+Without the `vscode-ext/bin/git-rpc` copy, the installed VSIX fails at runtime
+with "git-rpc binary not found".
 
 Supported targets: `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`,
 `win32-x64`. Packaging does not need a token; `VSCE_PAT` is only for publishing

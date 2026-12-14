@@ -37,8 +37,10 @@ git push origin main --tags
 The `Release` workflow then:
 
 1. **verify** — checks that the tag version matches all four version files,
-   installs UI/Rust dependencies, runs `npm run build --prefix ui`,
-   `npm test --prefix ui`, and `cargo test --workspace`.
+   installs UI/extension dependencies, runs both UI builds
+   (`npm run build --prefix ui` and `npm run build:vscode --prefix ui`), the UI
+   and VS Code extension tests, and `cargo test --workspace`. Broken VS Code
+   builds therefore fail before the release matrix is started.
 2. **publish-tauri** — builds four targets in parallel with
    `tauri-apps/tauri-action@v0` using the `cargo tauri` CLI:
    - `macos-latest` → `aarch64-apple-darwin` (`.dmg`, `.app`)
@@ -49,7 +51,7 @@ The `Release` workflow then:
    false`). Each leg compiles a release `git-rpc` for its Rust target, builds
    `ui/dist-vscode` and `vscode-ext`, copies the binary into `vscode-ext/bin/`,
    packages with `npx @vscode/vsce package --target <target>`, and uploads the
-   `.vsix` to the same Draft Release:
+   `.vsix` as a CI artifact:
    - `darwin-arm64` (Rust `aarch64-apple-darwin`)
    - `darwin-x64` (Rust `x86_64-apple-darwin`)
    - `linux-x64` (Rust `x86_64-unknown-linux-gnu`)
@@ -57,7 +59,12 @@ The `Release` workflow then:
    - `linux-arm64` (Rust `aarch64-unknown-linux-gnu`, cross-linked with
      `gcc-aarch64-linux-gnu`; useful for Remote SSH / Dev Containers)
 
-Both publish jobs skip creating/updating the Release when `dry_run` is enabled.
+4. **attach-vsix** — waits for both publish jobs, downloads the five `.vsix`
+   artifacts and calls `softprops/action-gh-release` **once** to attach them to
+   the single Draft Release created by `publish-tauri`. Keeping this in one job
+   avoids the draft race (and preserves the Tauri `releaseBody` warning).
+
+All release-creation/upload steps are skipped when `dry_run` is enabled.
 
 Separately, **CI** runs on every PR and push to `main`: Rust tests and checks
 for the whole workspace, both UI builds and tests, and the `vscode-ext` build
@@ -109,8 +116,9 @@ npx --yes @vscode/vsce publish --target <target> --pat "$VSCE_PAT"
 ```
 
 Keep `private: true` in `vscode-ext/package.json` until you are ready to make
-the extension public; Marketplace publishing requires a non-private manifest,
-a `README.md` and a `repository` field.
+the extension public; Marketplace publishing also requires a non-private
+manifest and a `README.md`. The `repository` field and `LICENSE` are already
+present so local `vsce package` runs non-interactively.
 
 ## Testing the pipeline without a tag
 
@@ -118,7 +126,8 @@ Use **Actions → Release → Run workflow**:
 
 - Leave `tag` empty to build the current ref.
 - Tick `dry_run` to build both Tauri installers and `.vsix` files without
-  creating or modifying a Release (the upload steps are skipped).
+  creating or modifying a Release (artifact upload and `attach-vsix` are
+  skipped).
 - Supply `tag` (for example `v0.2.0`) to check out and verify that tag.
 
 This is useful for validating a workflow change or testing a build target
@@ -158,9 +167,10 @@ automatically when they are set.
   `npm run build`; check that `ui/package-lock.json` is committed.
 - **macOS Intel build fails** — it cross-compiles on `macos-latest`; confirm
   the `x86_64-apple-darwin` target was installed by the toolchain step.
-- **VSIX is missing from the draft** — check the `VSIX <label>` matrix leg; a
-  failed `git-rpc` cross-compile (especially `linux-arm64`) or a `vsce` packaging
-  error leaves no asset. `dry_run: true` intentionally skips all uploads.
+- **VSIX is missing from the draft** — check the `VSIX <label>` matrix leg and
+  then the `attach-vsix` job; a failed `git-rpc` cross-compile (especially
+  `linux-arm64`), a `vsce` packaging error or a failed artifact download leaves
+  no asset. `dry_run: true` intentionally skips all uploads.
 - **Extension cannot find git-rpc** — the packaged VSIX carries `bin/git-rpc`;
   during F5 debugging the client falls back to `target/debug/git-rpc`, so run
   `cargo build -p git-rpc` first.
