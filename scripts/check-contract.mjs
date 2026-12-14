@@ -200,6 +200,11 @@ for (const [method, key] of [
   ['delete_branch', 'deleteRemote'],
   ['create_branch', 'opts'],
   ['commit', 'opts'],
+  ['open_repository', 'opts'],
+  ['get_snapshot', 'opts'],
+  ['get_history_page', 'opts'],
+  ['get_commit_detail', 'hash'],
+  ['get_branch_delete_info', 'name'],
 ]) {
   if (!ui.get(method)?.params.has(key)) fail(`${method}: UI does not send camelCase key '${key}'`);
   if (!tauri.get(method)?.has(key)) fail(`${method}: Tauri does not accept camelCase key '${key}'`);
@@ -232,6 +237,65 @@ const branchRs = block(sources.model, 'pub struct BranchOptions {');
 if (!/^\s*pub\s+start_point\s*:/m.test(branchRs)) {
   fail('BranchOptions (git-core/src/model.rs) is missing the start_point field');
 }
+
+// GIT-61: paginated history is another shared surface. Both hosts take the
+// same camelCase opts objects, so the TS mirrors and serde models must agree.
+function requireFields(source, header, fields, label) {
+  const body = block(source, header);
+  for (const field of fields) {
+    if (!new RegExp(`^\\s*${field}\\??\\s*:`, 'm').test(body)) {
+      fail(`${label} is missing field '${field}'`);
+    }
+  }
+}
+
+requireFields(
+  sources.types,
+  'export interface HistoryOptions {',
+  ['limit', 'skip', 'scope', 'anchorHash'],
+  'HistoryOptions (ui/src/types.ts)',
+);
+requireFields(
+  sources.types,
+  'export interface SnapshotOptions extends HistoryOptions {',
+  ['includeStatus'],
+  'SnapshotOptions (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct HistoryOptions {',
+  ['pub limit', 'pub skip', 'pub scope', 'pub anchor_hash'],
+  'HistoryOptions (git-core/src/model.rs)',
+);
+requireFields(
+  sources.model,
+  'pub struct SnapshotOptions {',
+  ['pub limit', 'pub skip', 'pub scope', 'pub anchor_hash', 'pub include_status'],
+  'SnapshotOptions (git-core/src/model.rs)',
+);
+for (const structName of ['HistoryOptions', 'SnapshotOptions']) {
+  if (!hasCamelCaseSerde(sources.model, structName)) {
+    fail(`${structName} (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]`);
+  }
+}
+if (!/'currentBranch'/.test(sources.types) || !/'allRefs'/.test(sources.types)) {
+  fail('HistoryScope (ui/src/types.ts) must offer currentBranch and allRefs');
+}
+if (!/CurrentBranch/.test(sources.model) || !/AllRefs/.test(sources.model)) {
+  fail('HistoryScope (git-core/src/model.rs) must offer CurrentBranch and AllRefs');
+}
+requireFields(
+  sources.types,
+  'export interface RepoSnapshot {',
+  ['hasMoreCommits', 'historyScope', 'historyLimit', 'historyAnchor'],
+  'RepoSnapshot (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct RepoSnapshot {',
+  ['pub has_more_commits', 'pub history_scope', 'pub history_limit', 'pub history_anchor'],
+  'RepoSnapshot (git-core/src/model.rs)',
+);
 
 if (problems.length > 0) {
   console.error('Contract parity FAILED:');

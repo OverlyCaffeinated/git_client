@@ -1,9 +1,11 @@
 //! Repository loading, validation and live state snapshots (GIT-8).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::error::{GitError, GitErrorKind, Result};
-use crate::model::{HeadInfo, RepoSnapshot, RepoValidation};
+use crate::history::filter_decorations;
+use crate::model::{HeadInfo, RepoSnapshot, RepoValidation, SnapshotOptions, WorkingTreeStatus};
 use crate::util::{is_git_repo, repo_root, run_git_checked, run_git_text, short_hash};
 use crate::GitRepo;
 
@@ -116,28 +118,39 @@ impl GitRepo {
         })
     }
 
-    /// A complete point-in-time view consumed by the UI refresh loop.
+    /// A complete point-in-time view consumed by the UI refresh loop, using
+    /// the default history window (current branch, 1000 commits).
     pub fn snapshot(&self) -> Result<RepoSnapshot> {
+        self.snapshot_with_options(&SnapshotOptions::default())
+    }
+
+    /// Point-in-time view with an explicit history window. All ref metadata is
+    /// discovered in ONE `for-each-ref` pass; decorations are trimmed to the
+    /// loaded commit window so thousands of unloaded refs are never serialized.
+    pub fn snapshot_with_options(&self, opts: &SnapshotOptions) -> Result<RepoSnapshot> {
         let root = self.root().to_string_lossy().to_string();
         let path = root.clone();
         let head = self.head_info()?;
+        let history = opts.history_options();
+        let history_limit = history.limit();
 
         // An unborn HEAD has no *history* to walk, but orphan branches still
         // have refs: load them so users can switch back to an existing branch.
-        let commits = if head.unborn {
-            Vec::new()
+        let (commits, has_more_commits, history_anchor, head_hash) =
+            self.walk_history_commits(&history)?;
+        let refs = self.load_refs_with_head(head.commit_hash.as_deref())?;
+        let mut loaded: HashSet<String> =
+            commits.iter().map(|commit| commit.hash.clone()).collect();
+        if let Some(hash) = head_hash {
+            loaded.insert(hash);
+        }
+        let decorations = filter_decorations(refs.decorations, &loaded);
+
+        let status = if opts.include_status() {
+            self.worktree_status()?
         } else {
-            self.walk_history()?
+            WorkingTreeStatus::default()
         };
-        let decorations = if head.unborn {
-            std::collections::HashMap::new()
-        } else {
-            self.build_ref_index()?
-        };
-        let branches = self.list_branches()?;
-        let remote_branches = self.list_remote_branches()?;
-        let tags = self.list_tags()?;
-        let status = self.worktree_status()?;
         let (ahead, behind) = if head.unborn || head.detached {
             (0, 0)
         } else {
@@ -151,12 +164,16 @@ impl GitRepo {
             head,
             commits,
             decorations,
-            branches,
-            remote_branches,
-            tags,
+            branches: refs.branches,
+            remote_branches: refs.remote_branches,
+            tags: refs.tags,
             status,
             ahead,
             behind,
+            has_more_commits,
+            history_scope: history.scope(),
+            history_limit,
+            history_anchor,
         })
     }
 
@@ -315,5 +332,52 @@ mod tests {
         // The listed ref is usable: the user can still switch back.
         t.repo.checkout_branch(&original).expect("switch back");
         assert!(!t.repo.head_info().expect("head info").unborn);
+    }
+
+    #[test]
+    fn snapshot_paginates_and_trims_decorations_to_the_loaded_window() {
+        use crate::model::{HistoryOptions, HistoryScope};
+
+        let t = TestRepo::new();
+        t.write("a.txt", b"first\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "first"]);
+        let first = t.git(&["rev-parse", "HEAD"]);
+        t.git(&["tag", "v1", &first]);
+        t.write("b.txt", b"second\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "second"]);
+        let second = t.git(&["rev-parse", "HEAD"]);
+
+        let full = t.repo.snapshot().expect("default snapshot");
+        assert_eq!(full.commits.len(), 2);
+        assert_eq!(full.history_scope, HistoryScope::CurrentBranch);
+        assert_eq!(full.history_limit, HistoryOptions::DEFAULT_LIMIT);
+        assert!(!full.has_more_commits);
+        assert_eq!(full.history_anchor.as_deref(), Some(second.as_str()));
+
+        let paged = t
+            .repo
+            .snapshot_with_options(&SnapshotOptions {
+                limit: Some(1),
+                include_status: Some(false),
+                ..Default::default()
+            })
+            .expect("paged snapshot");
+        assert_eq!(paged.commits.len(), 1);
+        assert_eq!(paged.commits[0].hash, second);
+        assert!(paged.has_more_commits);
+        assert_eq!(paged.history_limit, 1);
+        assert_eq!(paged.history_scope, HistoryScope::CurrentBranch);
+        assert_eq!(paged.history_anchor.as_deref(), Some(second.as_str()));
+        assert!(paged.status.staged.is_empty());
+        assert!(paged.status.untracked.is_empty());
+        assert!(
+            !paged.decorations.contains_key(&first),
+            "decorations for unloaded commits must be filtered out"
+        );
+        assert!(paged.decorations.contains_key(&second));
+        // Ref lists are always complete, independent of the history window.
+        assert!(paged.tags.iter().any(|tag| tag.name == "v1"));
     }
 }

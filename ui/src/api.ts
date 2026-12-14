@@ -7,21 +7,30 @@
  */
 import { host } from './host';
 import type {
+  BranchDeleteInfo,
   BranchOptions,
   CommitOptions,
+  CommitSummary,
   FileDiff,
+  HistoryOptions,
+  HistoryPage,
   RepoSnapshot,
   RepoValidation,
+  SnapshotOptions,
 } from './types';
 
-export const openRepository = (path: string): Promise<RepoSnapshot> =>
-  host.invoke<RepoSnapshot>('open_repository', { path });
+export const openRepository = (
+  path: string,
+  opts?: SnapshotOptions,
+): Promise<RepoSnapshot> => host.invoke<RepoSnapshot>('open_repository', { path, opts });
 
 export const validatePath = (path: string): Promise<RepoValidation> =>
   host.invoke<RepoValidation>('validate_path', { path });
 
-export const getSnapshot = (path: string): Promise<RepoSnapshot> =>
-  host.invoke<RepoSnapshot>('get_snapshot', { path });
+export const getSnapshot = (
+  path: string,
+  opts?: SnapshotOptions,
+): Promise<RepoSnapshot> => host.invoke<RepoSnapshot>('get_snapshot', { path, opts });
 
 export const checkExternalChanges = (path: string): Promise<boolean> =>
   host.invoke<boolean>('check_external_changes', { path });
@@ -31,6 +40,22 @@ export const getCommitDiff = (path: string, hash: string): Promise<FileDiff[]> =
 
 export const getWorkingDiff = (path: string, staged: boolean): Promise<FileDiff[]> =>
   host.invoke<FileDiff[]>('get_working_diff', { path, staged });
+
+/** A single page of history; never re-sends branches, tags or status. */
+export const getHistoryPage = (path: string, opts: HistoryOptions): Promise<HistoryPage> =>
+  host.invoke<HistoryPage>('get_history_page', { path, opts });
+
+/** Metadata for a commit outside the loaded window, or null when missing. */
+export const getCommitDetail = (
+  path: string,
+  hash: string,
+): Promise<CommitSummary | null> => host.invoke<CommitSummary | null>('get_commit_detail', { path, hash });
+
+/** Delete-dialog details for one local branch, computed on demand. */
+export const getBranchDeleteInfo = (
+  path: string,
+  name: string,
+): Promise<BranchDeleteInfo> => host.invoke<BranchDeleteInfo>('get_branch_delete_info', { path, name });
 
 export const checkoutBranch = (path: string, name: string): Promise<RepoSnapshot> =>
   host.invoke<RepoSnapshot>('checkout_branch', { path, name });

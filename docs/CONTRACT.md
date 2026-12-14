@@ -165,12 +165,50 @@ impl RepoWatcher {
 
 Commands mirror the methods above and always return a fresh `RepoSnapshot`
 where useful:
-`open_repository(path)`, `validate_path(path)`, `get_snapshot(path)`,
+`open_repository(path, opts?)`, `validate_path(path)`,
+`get_snapshot(path, opts?)`, `get_history_page(path, opts)`,
+`get_commit_detail(path, hash)`, `get_branch_delete_info(path, name)`,
 `get_commit_diff(path, hash)`, `get_working_diff(path, staged)`,
 `checkout_branch(path, name)`, `create_branch(path, opts)`,
 `delete_branch(path, name, force, delete_remote)`, `stage_files(path, paths)`,
 `unstage_files(path, paths)`, `stage_all(path)`, `unstage_all(path)`,
 `commit(path, opts)`, `head_label(path)`.
+
+`opts` on `open_repository`/`get_snapshot` is an optional `SnapshotOptions`
+object; an omitted or JSON `null` value keeps the old defaults
+(`{ limit: 1000, scope: 'currentBranch' }`). `get_history_page` takes a
+required `HistoryOptions` object. Both use camelCase wire fields:
+
+```ts
+type HistoryScope = 'currentBranch' | 'allRefs';
+interface HistoryOptions {
+  limit?: number | null;      // default 1000, clamped to 1..=5000
+  skip?: number | null;       // default 0
+  scope?: HistoryScope | null;// default 'currentBranch'
+  anchorHash?: string | null; // pin the tip for drift-free 'currentBranch' paging
+}
+interface SnapshotOptions extends HistoryOptions {
+  includeStatus?: boolean | null; // default true; reserved for callers that only need refs
+}
+interface HistoryPage {
+  commits: CommitSummary[];
+  decorations: Record<string, Decoration[]>; // only hashes in this page (plus HEAD)
+  hasMore: boolean;
+  scope: HistoryScope;
+  anchor: string | null;
+}
+interface BranchDeleteInfo {
+  name: string;
+  isMerged: boolean;
+  unmergedCount: number;  // computed on demand, not in branch listings
+  hasRemote: boolean;
+}
+```
+
+`RepoSnapshot` additionally carries `hasMoreCommits`, `historyScope`,
+`historyLimit`, and `historyAnchor`. Branch listings keep `isMerged` /
+`unmergedCount` but no longer spawn a `rev-list` per branch: `unmergedCount`
+is `0` there, and the exact count is served by `get_branch_delete_info`.
 
 ## UI contract (`ui/src/types.ts` + `ui/src/api.ts`, owner: Worker D)
 
@@ -182,9 +220,9 @@ export const getSnapshot = (path: string): Promise<RepoSnapshot> =>
   invoke('get_snapshot', { path });
 ```
 Also export `openRepository`, `validatePath`, `getCommitDiff`,
-`getWorkingDiff`, `checkoutBranch`, `createBranch`, `deleteBranch`,
-`stageFiles`, `unstageFiles`, `stageAll`, `unstageAll`, `commitChanges`,
-`headLabel`.
+`getWorkingDiff`, `getHistoryPage`, `getCommitDetail`, `getBranchDeleteInfo`,
+`checkoutBranch`, `createBranch`, `deleteBranch`, `stageFiles`, `unstageFiles`,
+`stageAll`, `unstageAll`, `commitChanges`, `headLabel`.
 
 `store.ts` (Worker D) exports a small React context/hook:
 ```ts
@@ -287,7 +325,7 @@ pushRemote(path: string): Promise<RepoSnapshot>   // invoke('push_remote', { pat
 - **`git-core`** is UI- and host-agnostic. It owns `GitRepo`, every view model,
   `GitError`, and — since GIT-53 — the shared watcher lifecycle
   (`git_core::WatcherState`, re-exported from `git-core/src/lib.rs`).
-- **Desktop host:** `src-tauri` registers the 18 commands below with Tauri and
+- **Desktop host:** `src-tauri` registers the 21 commands below with Tauri and
   manages one `git_core::WatcherState` via `State`. The UI calls them through
   `@tauri-apps/api/core`'s `invoke`.
 - **VS Code host (planned):** a long-lived `git-rpc` process speaks the
@@ -366,16 +404,19 @@ spec: no `jsonrpc` version field, no `error.code`/`error.message` object, no
 notifications, and no batch requests. See `docs/adr/0002-dual-host-vscode.md`
 for the decision and rationale.
 
-### Command registry (all 18, names and params from `ui/src/api.ts`)
+### Command registry (all 21, names and params from `ui/src/api.ts`)
 
 | `method` | JS export (`ui/src/api.ts`) | `params` keys (camelCase) | `result` |
 | --- | --- | --- | --- |
-| `open_repository` | `openRepository` | `path` | `RepoSnapshot` |
+| `open_repository` | `openRepository` | `path`, `opts` (optional) | `RepoSnapshot` |
 | `validate_path` | `validatePath` | `path` | `RepoValidation` |
-| `get_snapshot` | `getSnapshot` | `path` | `RepoSnapshot` |
+| `get_snapshot` | `getSnapshot` | `path`, `opts` (optional) | `RepoSnapshot` |
 | `check_external_changes` | `checkExternalChanges` | `path` | `boolean` |
 | `get_commit_diff` | `getCommitDiff` | `path`, `hash` | `FileDiff[]` |
 | `get_working_diff` | `getWorkingDiff` | `path`, `staged` | `FileDiff[]` |
+| `get_history_page` | `getHistoryPage` | `path`, `opts` | `HistoryPage` |
+| `get_commit_detail` | `getCommitDetail` | `path`, `hash` | `CommitSummary \| null` |
+| `get_branch_delete_info` | `getBranchDeleteInfo` | `path`, `name` | `BranchDeleteInfo` |
 | `checkout_branch` | `checkoutBranch` | `path`, `name` | `RepoSnapshot` |
 | `create_branch` | `createBranch` | `path`, `opts` | `RepoSnapshot` |
 | `delete_branch` | `deleteBranch` | `path`, `name`, `force`, `deleteRemote` | `RepoSnapshot` |

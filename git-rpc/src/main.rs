@@ -22,8 +22,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use git_core::{
-    BranchOptions, CommitOptions, GitError, GitErrorKind, GitRepo, RepoWatcher, Result,
-    WatcherState,
+    BranchOptions, CommitOptions, GitError, GitErrorKind, GitRepo, HistoryOptions, RepoWatcher,
+    Result, SnapshotOptions, WatcherState,
 };
 
 /// Removes an id from the in-flight set when a worker finishes (or panics), so
@@ -353,15 +353,38 @@ fn param_value<T: serde::de::DeserializeOwned>(
     }
 }
 
+/// Like `param_value`, but an absent or explicit `null` means "use defaults".
+fn param_opt_value<T: serde::de::DeserializeOwned>(
+    params: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<T>> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|err| {
+                GitError::with_details(
+                    GitErrorKind::Other,
+                    format!("Invalid parameter '{key}'"),
+                    err.to_string(),
+                )
+            }),
+    }
+}
+
 /// The canonical command registry. Method names and params are taken verbatim
 /// from `ui/src/api.ts` / `docs/CONTRACT.md`; results match the Tauri commands.
 fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &WatcherState) -> Result<Value> {
     match method {
         "open_repository" | "get_snapshot" => {
             let path = param_string(params, "path")?;
+            let opts = param_opt_value::<SnapshotOptions>(params, "opts")?;
             let snapshot = blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
-                let snapshot = repo.snapshot()?;
+                let snapshot = match &opts {
+                    Some(opts) => repo.snapshot_with_options(opts)?,
+                    None => repo.snapshot()?,
+                };
                 Ok((repo.root().to_path_buf(), snapshot))
             })?;
             to_value(snapshot)
@@ -386,6 +409,21 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             let path = param_string(params, "path")?;
             let staged = param_bool(params, "staged")?;
             to_value(GitRepo::open(&path)?.working_diff(staged)?)
+        }
+        "get_history_page" => {
+            let path = param_string(params, "path")?;
+            let opts = param_value::<HistoryOptions>(params, "opts")?;
+            to_value(GitRepo::open(&path)?.walk_history_page(&opts)?)
+        }
+        "get_commit_detail" => {
+            let path = param_string(params, "path")?;
+            let hash = param_string(params, "hash")?;
+            to_value(GitRepo::open(&path)?.commit_detail(&hash)?)
+        }
+        "get_branch_delete_info" => {
+            let path = param_string(params, "path")?;
+            let name = param_string(params, "name")?;
+            to_value(GitRepo::open(&path)?.branch_delete_info(&name)?)
         }
         "checkout_branch" => {
             let path = param_string(params, "path")?;

@@ -92,6 +92,44 @@ export type Decoration =
   | { type: 'remoteBranch'; data: { remote: string; name: string } }
   | { type: 'tag'; data: { name: string; annotated: boolean } };
 
+/** Which refs a history walk starts from (default: current branch / HEAD). */
+export type HistoryScope = 'currentBranch' | 'allRefs';
+
+/** Options for one page of history. Omitted/null fields use defaults. */
+export interface HistoryOptions {
+  /** Default 1000, clamped to 1..=5000. */
+  limit?: number | null;
+  /** Default 0. */
+  skip?: number | null;
+  /** Default 'currentBranch'. */
+  scope?: HistoryScope | null;
+  /** Pin the tip while paging 'currentBranch' (drift-free). */
+  anchorHash?: string | null;
+}
+
+/** Options accepted by openRepository / getSnapshot. */
+export interface SnapshotOptions extends HistoryOptions {
+  /** Skip the working-tree scan when false (default true). */
+  includeStatus?: boolean | null;
+}
+
+/** One page returned by getHistoryPage. */
+export interface HistoryPage {
+  commits: CommitSummary[];
+  decorations: Record<string, Decoration[]>;
+  hasMore: boolean;
+  scope: HistoryScope;
+  anchor: string | null;
+}
+
+/** On-demand details for the delete-branch confirmation dialog. */
+export interface BranchDeleteInfo {
+  name: string;
+  isMerged: boolean;
+  unmergedCount: number;
+  hasRemote: boolean;
+}
+
 export interface BranchInfo {
   name: string;
   isActive: boolean;
@@ -100,7 +138,7 @@ export interface BranchInfo {
   ahead: number;
   behind: number;
   isMerged: boolean;
-  /** Commits on this branch not reachable from HEAD. */
+  /** Zero in listings; use getBranchDeleteInfo for the exact count. */
   unmergedCount: number;
 }
 
@@ -144,6 +182,14 @@ export interface RepoSnapshot {
   status: WorkingTreeStatus;
   ahead: number;
   behind: number;
+  /** True when more commits exist beyond the loaded history window. */
+  hasMoreCommits: boolean;
+  /** Scope used to load `commits`. */
+  historyScope: HistoryScope;
+  /** Effective per-page limit (clamped to 1..=5000). */
+  historyLimit: number;
+  /** HEAD OID for 'currentBranch'; pass as `HistoryOptions.anchorHash`. */
+  historyAnchor: string | null;
 }
 
 export interface DiffLine {

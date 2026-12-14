@@ -10,8 +10,9 @@ use std::path::PathBuf;
 use tauri::State;
 
 use git_core::{
-    BranchOptions, CommitOptions, FileDiff, GitError, GitErrorKind, GitRepo, RepoSnapshot,
-    RepoValidation, RepoWatcher, Result, WatcherState,
+    BranchDeleteInfo, BranchOptions, CommitOptions, CommitSummary, FileDiff, GitError,
+    GitErrorKind, GitRepo, HistoryOptions, HistoryPage, RepoSnapshot, RepoValidation, RepoWatcher,
+    Result, SnapshotOptions, WatcherState,
 };
 
 fn repo(path: &str) -> Result<GitRepo> {
@@ -95,11 +96,15 @@ pub async fn validate_path(path: String) -> RepoValidation {
 #[tauri::command]
 pub async fn open_repository(
     path: String,
+    opts: Option<SnapshotOptions>,
     state: State<'_, WatcherState>,
 ) -> Result<RepoSnapshot> {
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
-        let snap = r.snapshot()?;
+        let snap = match &opts {
+            Some(opts) => r.snapshot_with_options(opts)?,
+            None => r.snapshot()?,
+        };
         Ok((r.root().to_path_buf(), snap))
     })
     .await
@@ -108,14 +113,36 @@ pub async fn open_repository(
 #[tauri::command]
 pub async fn get_snapshot(
     path: String,
+    opts: Option<SnapshotOptions>,
     state: State<'_, WatcherState>,
 ) -> Result<RepoSnapshot> {
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
-        let snap = r.snapshot()?;
+        let snap = match &opts {
+            Some(opts) => r.snapshot_with_options(opts)?,
+            None => r.snapshot()?,
+        };
         Ok((r.root().to_path_buf(), snap))
     })
     .await
+}
+
+/// One page of scoped history. Never re-sends branches, tags or status.
+#[tauri::command]
+pub async fn get_history_page(path: String, opts: HistoryOptions) -> Result<HistoryPage> {
+    blocking(move || repo(&path)?.walk_history_page(&opts)).await
+}
+
+/// Full metadata for one commit, including commits outside the loaded window.
+#[tauri::command]
+pub async fn get_commit_detail(path: String, hash: String) -> Result<Option<CommitSummary>> {
+    blocking(move || repo(&path)?.commit_detail(&hash)).await
+}
+
+/// On-demand delete confirmation details for a single local branch.
+#[tauri::command]
+pub async fn get_branch_delete_info(path: String, name: String) -> Result<BranchDeleteInfo> {
+    blocking(move || repo(&path)?.branch_delete_info(&name)).await
 }
 
 #[tauri::command]

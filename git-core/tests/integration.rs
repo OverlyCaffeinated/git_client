@@ -14,7 +14,7 @@ use common::{
 };
 use git_core::{
     graph, BranchOptions, CommitOptions, CommitSummary, Decoration, FileStatus, GitErrorKind,
-    GitRepo, LineOrigin,
+    GitRepo, HistoryOptions, HistoryScope, LineOrigin, SnapshotOptions,
 };
 
 /// `walk_history` must be topological, and every parent must be present in the
@@ -1088,4 +1088,71 @@ fn push_sets_upstream_on_first_push_and_rejects_bad_states() {
         err.message
     );
     assert_eq!(ff_remote.tip(&base.branch), peer_tip);
+}
+
+// ---------------------------------------------------------------------------
+// GIT-61 — scoped/paginated history, on-demand commit and branch detail
+// ---------------------------------------------------------------------------
+
+#[test]
+fn history_pages_and_on_detail_queries_work_across_the_public_api() {
+    let fixture = Fixture::new("history-pagination");
+    let root = fixture.path();
+    let repo = &fixture.repo;
+    write_text(root, "a.txt", "first\n");
+    let first = commit_all(root, "first");
+    git(root, &["tag", "v1", &first]);
+
+    // A side branch holds a commit unreachable from the current branch.
+    git(root, &["checkout", "-q", "-b", "side"]);
+    write_text(root, "side.txt", "side only\n");
+    let side = commit_all(root, "side only");
+    git(root, &["checkout", "-q", &fixture.branch]);
+    write_text(root, "b.txt", "second\n");
+    let second = commit_all(root, "second");
+    write_text(root, "c.txt", "third\n");
+    let third = commit_all(root, "third");
+
+    let snapshot = repo
+        .snapshot_with_options(&SnapshotOptions {
+            limit: Some(2),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(snapshot.history_scope, HistoryScope::CurrentBranch);
+    assert_eq!(snapshot.history_limit, 2);
+    assert_eq!(snapshot.commits.len(), 2);
+    assert!(snapshot.has_more_commits);
+    assert_eq!(snapshot.history_anchor.as_deref(), Some(third.as_str()));
+    assert!(!snapshot.decorations.contains_key(&first));
+    assert!(snapshot.decorations.contains_key(&third));
+
+    let page = repo
+        .walk_history_page(&HistoryOptions {
+            scope: Some(HistoryScope::AllRefs),
+            limit: Some(20),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.scope, HistoryScope::AllRefs);
+    assert_eq!(page.anchor, None);
+    assert!(page.commits.iter().any(|commit| commit.hash == second));
+    assert!(page.commits.iter().any(|commit| commit.hash == side));
+
+    let detail = repo
+        .commit_detail(&side)
+        .unwrap()
+        .expect("off-page commit detail");
+    assert_eq!(detail.subject, "side only");
+
+    git(root, &["checkout", "-q", "side"]);
+    write_text(root, "side-later.txt", "later side work\n");
+    let unmerged_head = commit_all(root, "later side work");
+    git(root, &["checkout", "-q", &fixture.branch]);
+    let info = repo.branch_delete_info("side").unwrap();
+    assert_eq!(info.name, "side");
+    assert!(!info.is_merged);
+    assert_eq!(info.unmerged_count, 2);
+    assert!(!info.has_remote);
+    let _ = unmerged_head;
 }

@@ -5,10 +5,14 @@
 //! packed refs, reflog-based upstreams and exotic ref layouts behave exactly
 //! as they do on the command line.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::error::{GitError, GitErrorKind, Result};
-use crate::model::{BranchInfo, BranchOptions, RemoteBranchInfo, TagInfo};
+use crate::history::{decoration_sort_key, push_decoration};
+use crate::model::{
+    BranchDeleteInfo, BranchInfo, BranchOptions, Decoration, RemoteBranchInfo, TagInfo,
+};
 use crate::util::{run_git, run_git_checked, run_git_text, run_git_text_c_locale};
 use crate::GitRepo;
 
@@ -228,160 +232,234 @@ fn matching_remote_ref(root: &Path, branch: &str) -> Option<(String, String)> {
     None
 }
 
-impl GitRepo {
-    /// Local branches with tracking status and merge/ahead information.
-    pub fn list_branches(&self) -> Result<Vec<BranchInfo>> {
-        let root = self.root();
-        // `%(refname:short)` returns `heads/<name>` when a branch and a tag
-        // share a name, which breaks every operation keyed by that name. Use
-        // the full refname and strip the known prefix ourselves.
-        // `%(upstream:track)` supplies ahead/behind directly, removing one
-        // `rev-list` subprocess per tracked branch. Git localizes that text,
-        // so this call forces a C locale (see `run_git_text_c_locale`).
-        // `%(upstream)` keeps the full ref; `%(upstream:short)` would emit
-        // `remotes/<remote>/<branch>` on a name collision with a tag.
-        let format = format!(
-            "--format=%(refname)%1f%(objectname)%1f%(upstream)%1f%(upstream:track)%1f%(HEAD)"
-        );
-        let raw =
-            run_git_text_c_locale(root, ["for-each-ref", format.as_str(), "refs/heads/"])?;
+/// All ref metadata produced by ONE `git for-each-ref` pass. `snapshot()` uses
+/// this directly; the public `list_*` helpers stay as compatibility wrappers.
+#[derive(Debug, Default)]
+pub(crate) struct RefIndex {
+    pub branches: Vec<BranchInfo>,
+    pub remote_branches: Vec<RemoteBranchInfo>,
+    pub tags: Vec<TagInfo>,
+    pub decorations: HashMap<String, Vec<Decoration>>,
+    /// Commit hash -> first full ref name pointing at it (HEAD included).
+    pub ref_by_hash: HashMap<String, String>,
+}
 
-        let mut branches = Vec::new();
+/// Full refnames of local branches already merged into HEAD. A single batch
+/// call replaces the old per-branch `rev-list --count HEAD..<branch>` loop.
+fn merged_refs(root: &Path, head_born: bool) -> HashSet<String> {
+    if !head_born {
+        return HashSet::new();
+    }
+    run_git_text(
+        root,
+        [
+            "for-each-ref",
+            "--merged",
+            "HEAD",
+            "--format=%(refname)",
+            "refs/heads/",
+        ],
+    )
+    .unwrap_or_default()
+    .lines()
+    .map(str::trim)
+    .filter(|name| !name.is_empty())
+    .map(str::to_string)
+    .collect()
+}
+
+impl GitRepo {
+    /// Discover every ref in one pass, using the caller's HEAD OID when it is
+    /// already known (as in `snapshot()`) to avoid a second `rev-parse`.
+    pub(crate) fn load_refs(&self) -> Result<RefIndex> {
+        let head_hash = run_git_checked(self.root(), ["rev-parse", "--verify", "HEAD"])
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|hash| !hash.is_empty());
+        self.load_refs_with_head(head_hash.as_deref())
+    }
+
+    pub(crate) fn load_refs_with_head(&self, head_hash: Option<&str>) -> Result<RefIndex> {
+        let root = self.root();
+        let merged = merged_refs(root, head_hash.is_some());
+        // `%(refname:short)` returns `heads/<name>` on a branch/tag name
+        // collision, so the full refname is split here. `%(upstream:track)` is
+        // localized by git, hence the C-locale helper. `%(upstream)` keeps the
+        // full ref; `%(upstream:short)` would emit `remotes/<remote>/<branch>`
+        // on a collision.
+        let format = format!(
+            "--format=%(refname)%1f%(objectname)%1f%(objecttype)%1f%(upstream)%1f%(upstream:track)%1f%(HEAD)%1f%(*objectname)%1f%(*objecttype)"
+        );
+        let raw = run_git_text_c_locale(root, ["for-each-ref", format.as_str()])?;
+        let remotes = remote_names(root);
+        let mut refs = RefIndex::default();
+
+        if let Some(hash) = head_hash.filter(|hash| !hash.is_empty()) {
+            push_decoration(&mut refs.decorations, hash, Decoration::Head);
+            refs.ref_by_hash
+                .entry(hash.to_string())
+                .or_insert_with(|| "HEAD".to_string());
+        }
+
         for line in raw.lines() {
             let fields: Vec<&str> = line.split(UNIT).collect();
-            if fields.len() < 5 {
-                // Never let a malformed record invent a branch in the UI.
+            if fields.len() < 8 {
+                // Never let a malformed record invent a ref in the UI.
                 continue;
             }
             let full_ref = fields[0].trim();
-            let Some(name) = full_ref.strip_prefix("refs/heads/") else {
-                continue;
-            };
-            if name.is_empty() {
+            let object = fields[1].trim();
+            let object_type = fields[2].trim();
+            if object.is_empty() {
                 continue;
             }
-            let tip = if fields[1].is_empty() {
-                None
-            } else {
-                Some(fields[1].trim().to_string())
-            };
-            let upstream = if fields[2].is_empty() {
-                None
-            } else {
-                Some(short_ref_name(fields[2].trim()).to_string())
-            };
-            let (ahead, behind) = parse_track_counts(fields[3]);
-            let is_active = fields[4].trim() == "*";
 
-            // `HEAD..<branch>` is empty exactly when the branch tip is an
-            // ancestor of HEAD. A failed range (unborn/orphan HEAD or any
-            // rev-list error) is *not* merged; only Some(0) proves ancestry.
-            let (is_merged, unmerged_count) = match tip {
-                Some(_) => match count_commits(root, &format!("HEAD..{}", full_ref)) {
-                    Some(count) => (count == 0, count),
-                    None => (false, 0),
-                },
-                None => (false, 0),
-            };
-
-            branches.push(BranchInfo {
-                name: name.to_string(),
-                is_active,
-                tip_hash: tip,
-                upstream,
-                ahead,
-                behind,
-                is_merged,
-                unmerged_count,
-            });
+            if let Some(name) = full_ref.strip_prefix("refs/heads/") {
+                if name.is_empty() {
+                    continue;
+                }
+                let upstream = fields[3].trim();
+                let upstream_short = if upstream.is_empty() {
+                    None
+                } else {
+                    Some(short_ref_name(upstream).to_string())
+                };
+                let (ahead, behind) = parse_track_counts(fields[4]);
+                refs.branches.push(BranchInfo {
+                    name: name.to_string(),
+                    is_active: fields[5].trim() == "*",
+                    tip_hash: Some(object.to_string()),
+                    upstream: upstream_short.clone(),
+                    ahead,
+                    behind,
+                    // Only a batch `--merged HEAD` proof counts as merged.
+                    is_merged: merged.contains(full_ref),
+                    // Deferred: computing this per branch was the N+1 bottleneck.
+                    unmerged_count: 0,
+                });
+                push_decoration(
+                    &mut refs.decorations,
+                    object,
+                    Decoration::LocalBranch {
+                        name: name.to_string(),
+                        upstream: upstream_short,
+                    },
+                );
+                refs.ref_by_hash
+                    .entry(object.to_string())
+                    .or_insert_with(|| full_ref.to_string());
+            } else if let Some(short) = full_ref.strip_prefix("refs/remotes/") {
+                if short.is_empty() || short == "HEAD" || short.ends_with("/HEAD") {
+                    continue;
+                }
+                let Some((remote, name)) = split_remote_short(short, &remotes) else {
+                    continue;
+                };
+                if remote.is_empty() || name.is_empty() {
+                    continue;
+                }
+                refs.remote_branches.push(RemoteBranchInfo {
+                    remote: remote.clone(),
+                    name: name.clone(),
+                    full_name: short.to_string(),
+                    tip_hash: object.to_string(),
+                });
+                push_decoration(
+                    &mut refs.decorations,
+                    object,
+                    Decoration::RemoteBranch { remote, name },
+                );
+                refs.ref_by_hash
+                    .entry(object.to_string())
+                    .or_insert_with(|| full_ref.to_string());
+            } else if let Some(name) = full_ref.strip_prefix("refs/tags/") {
+                if name.is_empty() {
+                    continue;
+                }
+                // `for-each-ref` peels annotated tags for us; no per-tag
+                // `rev-parse`/`cat-file` subprocess is needed.
+                let (target, annotated) = if object_type == "commit" {
+                    (object, false)
+                } else if object_type == "tag" {
+                    let peeled = fields[6].trim();
+                    if fields[7].trim() != "commit" || peeled.is_empty() {
+                        continue;
+                    }
+                    (peeled, true)
+                } else {
+                    continue;
+                };
+                refs.tags.push(TagInfo {
+                    name: name.to_string(),
+                    target_hash: target.to_string(),
+                    annotated,
+                });
+                push_decoration(
+                    &mut refs.decorations,
+                    target,
+                    Decoration::Tag {
+                        name: name.to_string(),
+                        annotated,
+                    },
+                );
+                refs.ref_by_hash
+                    .entry(target.to_string())
+                    .or_insert_with(|| full_ref.to_string());
+            }
         }
-        Ok(branches)
+
+        for decorations in refs.decorations.values_mut() {
+            decorations.sort_by_key(decoration_sort_key);
+        }
+        Ok(refs)
+    }
+
+    /// Local branches with tracking status and batch-derived merge information.
+    /// `unmerged_count` is deliberately zero here — exact counts are computed
+    /// only when the user opens the delete dialog (see `branch_delete_info`).
+    pub fn list_branches(&self) -> Result<Vec<BranchInfo>> {
+        Ok(self.load_refs()?.branches)
     }
 
     /// Remote-tracking branches, e.g. `origin/main`, grouped by remote via the
     /// `remote` field. The symbolic `origin/HEAD` alias is omitted.
     pub fn list_remote_branches(&self) -> Result<Vec<RemoteBranchInfo>> {
-        let raw = run_git_text(
-            self.root(),
-            [
-                "for-each-ref",
-                "--format=%(refname)%1f%(objectname)",
-                "refs/remotes/",
-            ],
-        )?;
-        let remotes = remote_names(self.root());
-
-        let mut branches = Vec::new();
-        for line in raw.lines() {
-            let fields: Vec<&str> = line.split(UNIT).collect();
-            if fields.len() < 2 {
-                continue;
-            }
-            let full_ref = fields[0].trim();
-            let Some(short) = full_ref.strip_prefix("refs/remotes/") else {
-                continue;
-            };
-            if short.is_empty() || short == "HEAD" || short.ends_with("/HEAD") {
-                continue;
-            }
-            let Some((remote, name)) = split_remote_short(short, &remotes) else {
-                continue;
-            };
-            if remote.is_empty() || name.is_empty() {
-                continue;
-            }
-            branches.push(RemoteBranchInfo {
-                remote,
-                name,
-                full_name: short.to_string(),
-                tip_hash: fields[1].trim().to_string(),
-            });
-        }
-        Ok(branches)
+        Ok(self.load_refs()?.remote_branches)
     }
 
     /// Tags with their peeled commit. `annotated` is decided by the object type
     /// of the tag ref (`tag` vs `commit`).
     pub fn list_tags(&self) -> Result<Vec<TagInfo>> {
-        let raw = run_git_text(
-            self.root(),
-            [
-                "for-each-ref",
-                "--format=%(refname)%1f%(objectname)%1f%(*objectname)%1f%(objecttype)",
-                "refs/tags/",
-            ],
-        )?;
+        Ok(self.load_refs()?.tags)
+    }
 
-        let mut tags = Vec::new();
-        for line in raw.lines() {
-            let fields: Vec<&str> = line.split(UNIT).collect();
-            if fields.len() < 4 {
-                continue;
-            }
-            // Full refnames avoid `tags/<name>` when a tag and branch collide.
-            let Some(name) = fields[0].trim().strip_prefix("refs/tags/") else {
-                continue;
-            };
-            if name.is_empty() {
-                continue;
-            }
-            let object = fields[1].trim();
-            // Annotated tags peel to a commit; lightweight tags have no peeled
-            // entry and already point at the object we want.
-            let target = if fields[2].trim().is_empty() {
-                object
-            } else {
-                fields[2].trim()
-            };
-            tags.push(TagInfo {
-                name: name.to_string(),
-                target_hash: target.to_string(),
-                // `%(objecttype)` comes from the same for-each-ref call, so no
-                // `cat-file -t` subprocess is needed per tag.
-                annotated: fields[3].trim() == "tag",
-            });
+    /// On-demand details for one local branch, used by the delete confirmation
+    /// dialog. Unlike `list_branches()` this runs the (few) exact-count git
+    /// commands only for the branch the user actually asked about.
+    pub fn branch_delete_info(&self, name: &str) -> Result<BranchDeleteInfo> {
+        if name.trim().is_empty() || name.starts_with('-') {
+            return Err(GitError::new(
+                GitErrorKind::BranchNotFound,
+                "Choose a branch to delete.",
+            ));
         }
-        Ok(tags)
+        let root = self.root();
+        let full_ref = format!("refs/heads/{}", name);
+        let tip = tip_hash(root, &full_ref).ok_or_else(|| {
+            GitError::new(
+                GitErrorKind::BranchNotFound,
+                format!("Branch '{}' no longer exists.", name),
+            )
+        })?;
+
+        Ok(BranchDeleteInfo {
+            name: name.to_string(),
+            // A failing `merge-base` (e.g. unborn HEAD) means "not merged".
+            is_merged: is_ancestor(root, &tip, "HEAD"),
+            unmerged_count: count_commits(root, &format!("HEAD..{}", full_ref)).unwrap_or(0),
+            has_remote: matching_remote_ref(root, name).is_some(),
+        })
     }
 
     /// Ahead/behind counts for the current branch against its upstream.
@@ -752,7 +830,14 @@ mod tests {
         assert!(!wip.is_active);
         assert!(!wip.is_merged);
         assert_eq!(wip.tip_hash.as_deref(), Some(tip.as_str()));
-        assert_eq!(wip.unmerged_count, 1);
+        // Exact counts are deferred to the on-demand delete-info call; the
+        // branch listing must never run `rev-list` per branch.
+        assert_eq!(wip.unmerged_count, 0);
+        let info = repo
+            .branch_delete_info("wip")
+            .expect("on-demand branch delete info");
+        assert_eq!(info.unmerged_count, 1);
+        assert!(!info.is_merged);
 
         let err = repo
             .delete_branch("wip", false, false)
@@ -1067,7 +1152,14 @@ mod tests {
             .iter()
             .find(|b| b.name == "feature")
             .expect("feature");
-        assert_eq!(feature.unmerged_count, 1);
+        assert_eq!(
+            feature.unmerged_count, 0,
+            "no per-branch rev-list in the list"
+        );
+        let info = repo
+            .branch_delete_info("feature")
+            .expect("on-demand branch delete info");
+        assert_eq!(info.unmerged_count, 1);
     }
 
     #[test]
@@ -1154,5 +1246,121 @@ mod tests {
             .expect("delete local and remote");
         assert!(!tmp.has_ref("refs/heads/drop-remote"));
         assert!(!remote.has_ref("refs/heads/drop-remote"));
+    }
+
+    /// One `for-each-ref` pass must supply branches, remotes, tags, decorations
+    /// and the hash lookup map together (no four separate discovery passes).
+    #[test]
+    fn single_pass_ref_discovery_produces_all_views() {
+        let tmp = TempRepo::new();
+        let first = tmp.commit("a.txt", "a\n", "base");
+        tmp.git(&["branch", "keep"]);
+        tmp.git(&["tag", "v1", &first]);
+        tmp.git(&["remote", "add", "origin", "/tmp/git-core-dummy-origin.git"]);
+        tmp.git(&["update-ref", "refs/remotes/origin/main", &first]);
+        tmp.git(&[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ]);
+        tmp.git(&["config", "branch.main.remote", "origin"]);
+        tmp.git(&["config", "branch.main.merge", "refs/heads/main"]);
+        let repo = tmp.repo();
+
+        let refs = repo.load_refs().expect("single-pass ref discovery");
+        assert!(refs
+            .branches
+            .iter()
+            .any(|b| b.name == "main" && b.is_active));
+        assert!(refs
+            .branches
+            .iter()
+            .any(|b| b.name == "keep" && b.is_merged));
+        assert!(refs
+            .remote_branches
+            .iter()
+            .any(|b| b.full_name == "origin/main"));
+        assert!(refs.tags.iter().any(|t| t.name == "v1" && !t.annotated));
+        let decorations = refs.decorations.get(&first).expect("decorations at HEAD");
+        assert!(decorations.iter().any(|d| matches!(d, Decoration::Head)));
+        assert!(decorations
+            .iter()
+            .any(|d| matches!(d, Decoration::Tag { name, .. } if name == "v1")));
+        assert_eq!(
+            refs.ref_by_hash.get(&first).map(String::as_str),
+            Some("HEAD"),
+            "HEAD must be in the hash lookup map"
+        );
+    }
+
+    /// A snapshot with many unmerged branches must not serialize per-branch
+    /// counts (the old N+1 behaviour). Exact counts come from delete info only.
+    #[test]
+    fn many_unmerged_branches_have_zero_listed_counts_and_exact_delete_info() {
+        let tmp = TempRepo::new();
+        tmp.commit("base.txt", "base\n", "base");
+        for index in 0..12 {
+            let branch = format!("wip-{index}");
+            tmp.git(&["checkout", "-q", "-b", &branch]);
+            tmp.commit(&format!("f-{index}.txt"), "work\n", "wip work");
+            tmp.git(&["checkout", "-q", "main"]);
+        }
+        let repo = tmp.repo();
+
+        let branches = repo.list_branches().expect("list branches");
+        let wip: Vec<_> = branches
+            .iter()
+            .filter(|b| b.name.starts_with("wip-"))
+            .collect();
+        assert_eq!(wip.len(), 12);
+        assert!(
+            wip.iter().all(|b| !b.is_merged && b.unmerged_count == 0),
+            "listing must defer exact counts: {wip:?}"
+        );
+        for index in 0..12 {
+            let branch = format!("wip-{index}");
+            let info = repo
+                .branch_delete_info(&branch)
+                .expect("on-demand delete info");
+            assert_eq!(info.name, branch);
+            assert_eq!(info.unmerged_count, 1);
+            assert!(!info.is_merged);
+            assert!(!info.has_remote);
+        }
+    }
+
+    #[test]
+    fn branch_delete_info_reports_remote_and_rejects_missing_branches() {
+        let remote = TempRepo::bare();
+        let tmp = TempRepo::new();
+        let url = remote.path.to_string_lossy().to_string();
+        tmp.git(&["remote", "add", "origin", &url]);
+        tmp.commit("a.txt", "a\n", "base");
+        tmp.git(&["push", "-q", "-u", "origin", "main"]);
+        tmp.git(&["branch", "tracked"]);
+        tmp.git(&["branch", "local-only"]);
+        tmp.git(&[
+            "push",
+            "-q",
+            "origin",
+            "refs/heads/tracked:refs/heads/tracked",
+        ]);
+        tmp.git(&["fetch", "-q", "origin"]);
+        let repo = tmp.repo();
+
+        let merged = repo
+            .branch_delete_info("tracked")
+            .expect("merged branch info");
+        assert!(merged.is_merged);
+        assert_eq!(merged.unmerged_count, 0);
+        assert!(merged.has_remote, "tracked branch has a remote counterpart");
+
+        let local = repo
+            .branch_delete_info("local-only")
+            .expect("local branch info");
+        assert!(!local.has_remote);
+
+        let missing = repo.branch_delete_info("nope").expect_err("missing branch");
+        assert_eq!(missing.kind, GitErrorKind::BranchNotFound);
     }
 }
