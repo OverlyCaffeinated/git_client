@@ -1,0 +1,14 @@
+[package]
+name = "git-rpc"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "git-rpc"
+path = "src/main.rs"
+
+[dependencies]
+git-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,413 @@
+//! End-to-end stdio JSON-RPC tests against a real temporary Git repository.
+//!
+//! The binary is spawned with piped stdin/stdout; tests exchange NDJSON exactly
+//! as the planned VS Code extension host will, then correlate responses by id.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "RPC Test")
+        .env("GIT_AUTHOR_EMAIL", "rpc@example.com")
+        .env("GIT_COMMITTER_NAME", "RPC Test")
+        .env("GIT_COMMITTER_EMAIL", "rpc@example.com")
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// An isolated repository that cleans itself up after each test.
+struct TempRepo {
+    path: PathBuf,
+}
+
+impl TempRepo {
+    fn new() -> Self {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let raw = std::env::temp_dir().join(format!(
+            "git-rpc-test-{}-{id}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&raw).expect("create temp dir");
+        // Canonicalize so the path we send over the wire matches git's
+        // `--show-toplevel` (macOS TMPDIR is often a symlink to /private/var).
+        let path = std::fs::canonicalize(&raw).expect("canonicalize temp dir");
+        git(&path, &["init", "-q", "-b", "main"]);
+        git(&path, &["config", "user.name", "RPC Test"]);
+        git(&path, &["config", "user.email", "rpc@example.com"]);
+        Self { path }
+    }
+
+    fn path(&self) -> &str {
+        self.path.to_str().expect("utf-8 path")
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        let target = self.path.join(rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dir");
+        }
+        std::fs::write(target, content).expect("write file");
+    }
+
+    /// Simulate an external tool committing directly through the CLI.
+    fn commit_file(&self, rel: &str, content: &str) {
+        self.write(rel, content);
+        git(&self.path, &["add", "-A"]);
+        git(&self.path, &["commit", "-q", "-m", "external"]);
+    }
+}
+
+impl Drop for TempRepo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// A thin client over the spawned `git-rpc` process.
+struct RpcClient {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    next_id: i64,
+    /// Responses that arrived before the one a caller is waiting for (the
+    /// protocol explicitly allows out-of-order replies).
+    pending: Vec<Value>,
+}
+
+impl RpcClient {
+    fn spawn() -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_git-rpc"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "RPC Test")
+            .env("GIT_AUTHOR_EMAIL", "rpc@example.com")
+            .env("GIT_COMMITTER_NAME", "RPC Test")
+            .env("GIT_COMMITTER_EMAIL", "rpc@example.com")
+            .spawn()
+            .expect("spawn git-rpc");
+        let stdin = child.stdin.take().expect("stdin pipe");
+        let stdout = child.stdout.take().expect("stdout pipe");
+        Self {
+            child: Some(child),
+            stdin: Some(stdin),
+            stdout: BufReader::new(stdout),
+            next_id: 1,
+            pending: Vec::new(),
+        }
+    }
+
+    fn next_id(&mut self) -> i64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn send_line(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().expect("stdin still open");
+        writeln!(stdin, "{line}").expect("write request");
+        stdin.flush().expect("flush request");
+    }
+
+    fn send_raw(&mut self, request: &Value) {
+        self.send_line(&request.to_string());
+    }
+
+    fn send(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id();
+        self.send_raw(&json!({ "id": id, "method": method, "params": params }));
+        self.response(id)
+    }
+
+    /// Read one line. A failure here means a request's JSON was split across
+    /// lines by another worker writing at the same time.
+    fn read_response(&mut self) -> Value {
+        let mut line = String::new();
+        let read = self.stdout.read_line(&mut line).expect("read response");
+        assert!(read > 0, "git-rpc closed stdout before responding");
+        serde_json::from_str(line.trim())
+            .unwrap_or_else(|err| panic!("invalid or interleaved JSON line {line:?}: {err}"))
+    }
+
+    fn response(&mut self, id: i64) -> Value {
+        if let Some(index) = self
+            .pending
+            .iter()
+            .position(|value| value.get("id").and_then(Value::as_i64) == Some(id))
+        {
+            return self.pending.remove(index);
+        }
+        loop {
+            let response = self.read_response();
+            if response.get("id").and_then(Value::as_i64) == Some(id) {
+                return response;
+            }
+            self.pending.push(response);
+        }
+    }
+
+    fn close_stdin(&mut self) {
+        self.stdin = None;
+    }
+
+    fn take_child(&mut self) -> Child {
+        self.child.take().expect("child still owned")
+    }
+}
+
+impl Drop for RpcClient {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn assert_ok(response: &Value) -> Value {
+    assert_eq!(response["ok"], true, "unexpected error: {response}");
+    response["result"].clone()
+}
+
+#[test]
+fn validate_path_reports_valid_and_missing_repositories() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    let result = assert_ok(&client.send("validate_path", json!({ "path": path })));
+    assert_eq!(result["valid"], true);
+    assert_eq!(result["path"], path);
+    assert_eq!(result["root"], path);
+    assert_eq!(result["isEmpty"], true);
+    assert_eq!(result["reason"], Value::Null);
+
+    let missing = format!("{path}-does-not-exist");
+    let result = assert_ok(&client.send("validate_path", json!({ "path": missing })));
+    assert_eq!(result["valid"], false);
+    assert!(result["reason"].as_str().is_some());
+}
+
+#[test]
+fn open_repository_and_get_snapshot_return_camel_case_models() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    let result = assert_ok(&client.send("open_repository", json!({ "path": path })));
+    assert_eq!(result["root"], path);
+    assert_eq!(result["head"]["unborn"], true);
+    assert_eq!(result["commits"].as_array().map(Vec::len), Some(0));
+
+    repo.commit_file("a.txt", "a\n");
+    let result = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
+    assert_eq!(result["head"]["branch"], "main");
+    assert_eq!(result["head"]["unborn"], false);
+    assert_eq!(result["commits"].as_array().map(Vec::len), Some(1));
+    assert_eq!(result["commits"][0]["subject"], "external");
+    assert_eq!(result["status"]["untracked"].as_array().map(Vec::len), Some(0));
+}
+
+#[test]
+fn check_external_changes_observes_the_shared_watcher_baseline() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    // Opening a repo refreshes the watcher baseline, just as in the Tauri host.
+    assert_ok(&client.send("open_repository", json!({ "path": path })));
+    let result = assert_ok(&client.send("check_external_changes", json!({ "path": path })));
+    assert_eq!(result, false);
+
+    repo.commit_file("b.txt", "b\n");
+    let result = assert_ok(&client.send("check_external_changes", json!({ "path": path })));
+    assert_eq!(result, true, "external CLI commit must be detected");
+
+    // The poll advances the baseline, so the next poll is quiet again.
+    let result = assert_ok(&client.send("check_external_changes", json!({ "path": path })));
+    assert_eq!(result, false);
+}
+
+#[test]
+fn staging_and_commit_round_trip_through_the_commands() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    repo.write("staged.txt", "one\n");
+
+    let result = assert_ok(&client.send(
+        "stage_files",
+        json!({ "path": path, "paths": ["staged.txt"] }),
+    ));
+    let staged = result["status"]["staged"].as_array().expect("staged array");
+    assert_eq!(staged.len(), 1);
+    assert_eq!(staged[0]["path"], "staged.txt");
+
+    let result = assert_ok(&client.send(
+        "unstage_files",
+        json!({ "path": path, "paths": ["staged.txt"] }),
+    ));
+    assert_eq!(result["status"]["staged"].as_array().map(Vec::len), Some(0));
+    assert_eq!(
+        result["status"]["untracked"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    let result = assert_ok(&client.send("stage_all", json!({ "path": path })));
+    assert_eq!(result["status"]["staged"].as_array().map(Vec::len), Some(1));
+
+    let result = assert_ok(&client.send(
+        "commit",
+        json!({
+            "path": path,
+            "opts": { "summary": "Add staged file", "description": "with a body" }
+        }),
+    ));
+    assert_eq!(result["commits"].as_array().map(Vec::len), Some(1));
+    assert_eq!(result["commits"][0]["subject"], "Add staged file");
+    assert_eq!(result["status"]["staged"].as_array().map(Vec::len), Some(0));
+
+    let result = assert_ok(&client.send("head_label", json!({ "path": path })));
+    assert_eq!(result, "main");
+}
+
+#[test]
+fn unknown_method_returns_structured_error_without_stopping_the_daemon() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    let response = client.send("no_such_method", json!({ "path": path }));
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["error"]["kind"], "other");
+    assert!(response["error"]["message"]
+        .as_str()
+        .expect("message")
+        .contains("Unknown method"));
+    assert_eq!(response["error"]["hint"], Value::Null);
+
+    // The daemon must remain usable after a protocol error.
+    let result = assert_ok(&client.send("head_label", json!({ "path": path })));
+    assert_eq!(result, "No commits yet");
+}
+
+#[test]
+fn malformed_json_returns_structured_errors_and_does_not_crash() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    client.send_line("{ this is not json");
+    let response = client.read_response();
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["id"], Value::Null);
+    assert_eq!(response["error"]["kind"], "other");
+    assert!(response["error"]["details"].as_str().is_some());
+
+    client.send_line("[1, 2, 3]");
+    let response = client.read_response();
+    assert_eq!(response["id"], Value::Null);
+    assert_eq!(response["ok"], false);
+    assert!(response["error"]["message"]
+        .as_str()
+        .expect("message")
+        .contains("JSON object"));
+
+    client.send_raw(&json!({ "id": 99, "method": "head_label" }));
+    let response = client.read_response();
+    assert_eq!(response["id"], 99);
+    assert_eq!(response["ok"], false);
+    assert!(response["error"]["message"]
+        .as_str()
+        .expect("message")
+        .contains("params"));
+
+    let result = assert_ok(&client.send("head_label", json!({ "path": path })));
+    assert_eq!(result, "No commits yet");
+}
+
+#[test]
+fn pipelined_concurrent_requests_are_complete_and_correlated_by_id() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    repo.commit_file("a.txt", "a\n");
+
+    let mut ids = Vec::new();
+    let mut methods = HashMap::new();
+    for index in 0..12 {
+        let id = client.next_id();
+        ids.push(id);
+        let (method, params) = match index % 3 {
+            0 => ("head_label", json!({ "path": path })),
+            1 => ("get_snapshot", json!({ "path": path })),
+            _ => ("get_working_diff", json!({ "path": path, "staged": false })),
+        };
+        methods.insert(id, method);
+        client.send_raw(&json!({ "id": id, "method": method, "params": params }));
+    }
+
+    let mut seen = HashSet::new();
+    for _ in &ids {
+        let response = client.read_response();
+        assert_eq!(response["ok"], true, "unexpected error: {response}");
+        let id = response["id"].as_i64().expect("integer id");
+        assert!(ids.contains(&id), "unexpected response id {id}");
+        assert!(seen.insert(id), "duplicate response for id {id}");
+
+        match methods[&id] {
+            "head_label" => assert_eq!(response["result"], "main"),
+            "get_snapshot" => assert_eq!(response["result"]["root"], path),
+            "get_working_diff" => assert!(response["result"].is_array()),
+            other => panic!("unexpected method {other}"),
+        }
+    }
+    assert_eq!(seen.len(), ids.len());
+}
+
+#[test]
+fn eof_closes_the_daemon_cleanly() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let result = assert_ok(&client.send("head_label", json!({ "path": repo.path() })));
+    assert_eq!(result, "No commits yet");
+
+    client.close_stdin();
+    let mut child = client.take_child();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(child.wait());
+    });
+    let status = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("git-rpc should exit promptly on stdin EOF")
+        .expect("wait for git-rpc");
+    assert!(status.success(), "git-rpc exited with {status}");
+}

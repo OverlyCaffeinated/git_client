@@ -1,5 +1,5 @@
 [workspace]
-members = ["git-core", "src-tauri"]
+members = ["git-core", "git-rpc", "src-tauri"]
 resolver = "2"
 
 [workspace.package]
