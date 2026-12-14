@@ -30,20 +30,24 @@ git/                         workspace root
 │   │   ├── watcher.rs       polling external-change detector
 │   │   └── util.rs          git CLI invocation + parsing helpers
 │   └── tests/               integration suite + `common` fixture helpers
+├── git-rpc/                 stdio JSON-RPC helper around GitRepo (VS Code backend)
 ├── src-tauri/               Tauri v2 shell: commands.rs mirrors GitRepo methods
 │   └── tauri.conf.json      bundler config for macOS / Linux / Windows
-├── ui/                      React + TypeScript app (Vite), embedded by Tauri
-│   └── src/                 api.ts, types.ts, store.ts, components
+├── ui/                      React + TypeScript app (Vite), embedded by both hosts
+│   └── src/                 api.ts, types.ts, store.ts, components, host bridge
+├── vscode-ext/              VS Code extension host + packaged webview assets
 └── docs/
     ├── CONTRACT.md          authoritative cross-worker interface
     └── adr/0001-tech-stack.md
 ```
 
-Data flow: UI → `invoke('command', args)` → Tauri command → `GitRepo` method →
-installed `git` CLI → view models (`RepoSnapshot`, `FileDiff`, …) back to React.
-One `RepoSnapshot` per refresh keeps the UI consistent; the graph is a pure
-function of `commits` + `decorations`, and both commit and working-tree diffs go
-through the same `diff_between` parser.
+Data flow (desktop): UI → `invoke('command', args)` → Tauri command → `GitRepo`
+method → installed `git` CLI → view models (`RepoSnapshot`, `FileDiff`, …) back
+to React. Data flow (VS Code): the same UI runs in a webview, calls the shared
+`HostBridge`, and reaches `GitRepo` through `git-rpc` over newline-delimited
+JSON on stdio. One `RepoSnapshot` per refresh keeps the UI consistent; the graph
+is a pure function of `commits` + `decorations`, and both commit and working-tree
+diffs go through the same `diff_between` parser.
 
 The backend deliberately uses the `git` executable instead of `git2`/`gix`:
 there is no `cmake`/`pkg-config` here to build vendored libgit2, and using the
@@ -54,7 +58,8 @@ swap. See the ADR for details.
 ## Prerequisites
 
 - **Rust 1.95+** (stable toolchain, `rustfmt`, `clippy` optional)
-- **Node.js 20+** and npm (for the `ui/` React app)
+- **Node.js 20+** and npm (for the `ui/` React app and `vscode-ext/`)
+- **VS Code 1.90+** (only for the extension host; F5 debugging uses `.vscode/launch.json`)
 - **`git` CLI** on `PATH` (this is the Git backend, both at runtime and in tests)
 - **macOS only:** Xcode Command Line Tools (`xcode-select --install`) plus the
   standard Tauri prerequisites; Linux needs WebKitGTK/GLib dev packages, Windows
@@ -63,18 +68,27 @@ swap. See the ADR for details.
 
 ## Build, test, and run
 
+The full local verification of both hosts is one script:
+
+```bash
+./scripts/verify.sh
+```
+
+It runs `cargo test --workspace`, builds `git-rpc`, type-checks and builds the
+UI in both flavours, and builds/tests `vscode-ext`.
+
+### Desktop (Tauri)
+
 ```bash
 # Rust unit + integration tests (no UI build required)
 cargo test -p git-core
-
-# Just the end-to-end fixture suite
-cargo test -p git-core --test integration
+cargo test -p git-core --test integration   # just the end-to-end fixtures
+cargo test --workspace                      # git-core, git-rpc and src-tauri
 
 # UI: install deps, type-check/build static assets
 cd ui && npm install && npm run build
 
-# Dev app — needs the Tauri CLI installed (see below), or use the two-terminal
-# alternative immediately beneath this block
+# Dev app — needs the Tauri CLI installed (see below)
 cd src-tauri && cargo tauri dev
 
 # Release bundles (.app/.dmg, .deb/AppImage, .msi/NSIS)
@@ -91,13 +105,45 @@ cd ui && npm install && npm run dev
 cd /path/to/git && cargo run -p git-app
 ```
 
-In the app, type an absolute path to any local Git repository into the top bar
-and press **Open** (or `Cmd/Ctrl+O`). A browser-only `npm run dev` will not work:
-the UI calls native Tauri commands, so it must run inside the desktop window.
+In the desktop app, type an absolute path to any local Git repository into the
+top bar and press **Open** (or `Cmd/Ctrl+O`). A browser-only `npm run dev` will
+not work: the UI calls host commands, so it must run inside a host window.
 
 `cargo tauri` comes from the Tauri v2 CLI (`cargo install tauri-cli --version '^2' --locked`
 or the `taurify` initializer). The UI build output must be the `frontendDist`
 configured in `src-tauri/tauri.conf.json`.
+
+### VS Code extension
+
+Both hosts share the same Rust core and React UI; the extension talks to
+`git-rpc` over stdio instead of Tauri commands. Build the backend once, then the
+VS Code-flavoured UI and the extension host:
+
+```bash
+cargo build -p git-rpc
+npm --prefix ui run build:vscode
+npm --prefix vscode-ext run build
+```
+
+The RPC client looks for `target/debug/git-rpc` during development and for
+`vscode-ext/bin/git-rpc` in a packaged extension; the extension build copies
+`ui/dist-vscode/` into `vscode-ext/media/` for the webview.
+
+Press **F5** in VS Code to launch the **Run Git Client Extension** configuration
+in `.vscode/launch.json` (its `preLaunchTask` rebuilds the UI and extension).
+Run `cargo build -p git-rpc` first if you have not built the helper yet.
+
+To produce an installable, platform-specific VSIX:
+
+```bash
+cd vscode-ext
+npx --yes @vscode/vsce package --target darwin-arm64
+code --install-extension overly-caffeinated-git-0.1.2-darwin-arm64.vsix
+```
+
+Supported targets: `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`,
+`win32-x64`. Packaging does not need a token; `VSCE_PAT` is only for publishing
+to the Marketplace (see [`docs/RELEASING.md`](docs/RELEASING.md)).
 
 The root `package.json` is intentionally dependency-free: it only delegates
 `npm run dev/build/test` to `ui/`, so Tauri's hook commands work whether
@@ -106,10 +152,13 @@ The root `package.json` is intentionally dependency-free: it only delegates
 ## Releases
 
 Pushing a version tag (`vX.Y.Z`) runs the `Release` GitHub Actions workflow,
-which verifies the version, tests the workspace, builds macOS (arm64 + x64),
-Linux and Windows installers, and opens a Draft Release for review. See
+which verifies the version in all four manifests, tests the workspace, builds
+macOS (arm64 + x64), Linux and Windows **Tauri installers** plus platform-specific
+**`.vsix` extensions**, and attaches all of them to a Draft Release for review.
+Every PR and push to `main` is checked by the `CI` workflow. See
 [`docs/RELEASING.md`](docs/RELEASING.md) for the full maintainer guide,
-including `scripts/bump-version.sh` and how to run the workflow manually.
+including `scripts/bump-version.sh`, VSIX installation, optional Marketplace
+publishing, and how to run the release workflow manually.
 
 ## Features by phase
 

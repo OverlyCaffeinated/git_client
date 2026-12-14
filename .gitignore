@@ -21,6 +21,8 @@ ui/tests/.shortcuts.test.cjs
 # VS Code extension build output (generated from ui/dist-vscode)
 vscode-ext/dist/
 vscode-ext/media/
+vscode-ext/bin/
+*.vsix
 vscode-ext/tests/.rpcClient.test.cjs
 vscode-ext/tests/.pathSafety.test.cjs
 

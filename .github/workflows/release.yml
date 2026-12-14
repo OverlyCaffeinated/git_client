@@ -46,14 +46,16 @@ jobs:
           cargo_version="$(awk '/^\[workspace\.package\]/{in_section=1; next} /^\[/{in_section=0} in_section && /^version[[:space:]]*=/{gsub(/["[:space:]]/, "", $3); print $3; exit}' Cargo.toml)"
           tauri_version="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' src-tauri/tauri.conf.json | head -n 1)"
           ui_version="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' ui/package.json | head -n 1)"
+          vscode_version="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' vscode-ext/package.json | head -n 1)"
 
           echo "Tag: $expected"
-          echo "  Cargo.toml:            $cargo_version"
-          echo "  tauri.conf.json:       $tauri_version"
-          echo "  ui/package.json:       $ui_version"
+          echo "  Cargo.toml:                $cargo_version"
+          echo "  tauri.conf.json:           $tauri_version"
+          echo "  ui/package.json:           $ui_version"
+          echo "  vscode-ext/package.json:   $vscode_version"
 
           failed=0
-          for pair in "Cargo.toml:$cargo_version" "src-tauri/tauri.conf.json:$tauri_version" "ui/package.json:$ui_version"; do
+          for pair in "Cargo.toml:$cargo_version" "src-tauri/tauri.conf.json:$tauri_version" "ui/package.json:$ui_version" "vscode-ext/package.json:$vscode_version"; do
             file="${pair%%:*}"
             value="${pair#*:}"
             if [[ "$value" != "$expected" ]]; then
@@ -196,3 +198,133 @@ jobs:
           releaseDraft: ${{ steps.meta.outputs.draft == 'true' }}
           prerelease: ${{ steps.meta.outputs.draft == 'true' && steps.meta.outputs.prerelease == 'true' }}
           args: ${{ matrix.args }}
+
+  # Platform-specific VS Code extensions. Each matrix leg ships the shared
+  # React UI plus a native git-rpc binary for its target, and attaches the
+  # resulting .vsix to the same Draft Release opened by publish-tauri.
+  publish-vscode:
+    name: VSIX ${{ matrix.label }}
+    needs: verify
+    runs-on: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            label: macOS Apple Silicon
+            rust_target: aarch64-apple-darwin
+            vsce_target: darwin-arm64
+          - platform: macos-latest
+            label: macOS Intel
+            rust_target: x86_64-apple-darwin
+            vsce_target: darwin-x64
+          - platform: ubuntu-22.04
+            label: Linux x86_64
+            rust_target: x86_64-unknown-linux-gnu
+            vsce_target: linux-x64
+          - platform: windows-latest
+            label: Windows x86_64
+            rust_target: x86_64-pc-windows-msvc
+            vsce_target: win32-x64
+          - platform: ubuntu-22.04
+            label: Linux ARM64 (Remote SSH / Dev Containers)
+            rust_target: aarch64-unknown-linux-gnu
+            vsce_target: linux-arm64
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: |
+            ui/package-lock.json
+            vscode-ext/package-lock.json
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.vsce_target }}
+
+      # git-rpc is pure Rust (it shells out to the installed git CLI), so an
+      # aarch64 Linux bundle only needs a cross linker, not the Tauri/GTK stack.
+      - name: Install Linux ARM64 cross linker
+        if: matrix.rust_target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Install UI and extension dependencies
+        run: |
+          npm ci --prefix ui
+          npm ci --prefix vscode-ext
+
+      - name: Release metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./vscode-ext/package.json').version")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "asset=git-client-$version-${{ matrix.vsce_target }}.vsix" >> "$GITHUB_OUTPUT"
+          if [[ "$version" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+          # Normalise the bool/string input to a string for a reliable `if:`.
+          if [[ "${{ inputs.dry_run }}" == "true" ]]; then
+            echo "dry_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "dry_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build release git-rpc binary
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release -p git-rpc --target ${{ matrix.rust_target }}
+
+      - name: Build VS Code webview UI
+        run: npm run build:vscode --prefix ui
+
+      - name: Build VS Code extension
+        run: npm run build --prefix vscode-ext
+
+      - name: Stage git-rpc into the extension bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p vscode-ext/bin
+          if [[ "${{ matrix.vsce_target }}" == win32-* ]]; then
+            cp "target/${{ matrix.rust_target }}/release/git-rpc.exe" vscode-ext/bin/git-rpc.exe
+          else
+            cp "target/${{ matrix.rust_target }}/release/git-rpc" vscode-ext/bin/git-rpc
+            chmod +x vscode-ext/bin/git-rpc
+          fi
+
+      - name: Package VSIX
+        working-directory: vscode-ext
+        run: npx --yes @vscode/vsce package --target ${{ matrix.vsce_target }} --out "${{ steps.meta.outputs.asset }}"
+
+      - name: Upload VSIX to the Draft Release
+        if: ${{ steps.meta.outputs.dry_run != 'true' }}
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Git Client v${{ steps.meta.outputs.version }}
+          draft: true
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          files: vscode-ext/${{ steps.meta.outputs.asset }}
+          fail_on_unmatched_files: true

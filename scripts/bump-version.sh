@@ -26,7 +26,7 @@ awk -v version="$version" '
 ' Cargo.toml > "$tmp"
 mv "$tmp" Cargo.toml
 
-# 2 & 3. Tauri config and the UI package manifest (preserve key order).
+# 2, 3 & 4. Tauri config and the two npm package manifests (preserve key order).
 node -e '
   const fs = require("fs");
   const [file, version] = process.argv.slice(1);
@@ -43,20 +43,30 @@ node -e '
   fs.writeFileSync(file, JSON.stringify(json, null, 2) + "\n");
 ' ui/package.json "$version"
 
+node -e '
+  const fs = require("fs");
+  const [file, version] = process.argv.slice(1);
+  const json = JSON.parse(fs.readFileSync(file, "utf8"));
+  json.version = version;
+  fs.writeFileSync(file, JSON.stringify(json, null, 2) + "\n");
+' vscode-ext/package.json "$version"
+
 # Keep lockfiles in sync with the manifests.
 echo "Refreshing lockfiles..."
 cargo check --workspace >/dev/null
 npm install --package-lock-only --prefix ui >/dev/null
+npm install --package-lock-only --prefix vscode-ext >/dev/null
 
 echo
 echo "Version updated in:"
 echo "  Cargo.toml"
 echo "  src-tauri/tauri.conf.json"
 echo "  ui/package.json"
-echo "  Cargo.lock / ui/package-lock.json"
+echo "  vscode-ext/package.json"
+echo "  Cargo.lock / ui/package-lock.json / vscode-ext/package-lock.json"
 echo
 echo "Review the diff, then run:"
-echo "  git add Cargo.toml Cargo.lock src-tauri/tauri.conf.json ui/package.json ui/package-lock.json"
+echo "  git add Cargo.toml Cargo.lock src-tauri/tauri.conf.json ui/package.json ui/package-lock.json vscode-ext/package.json vscode-ext/package-lock.json"
 echo "  git commit -m \"Release v$version\""
 echo "  git tag -a v$version -m \"Release v$version\""
 echo "  git push origin main --tags"

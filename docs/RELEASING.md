@@ -1,28 +1,34 @@
 # Releasing Git Client
 
 Releases are produced by GitHub Actions. Pushing a semver tag builds native
-installers for macOS (Apple Silicon + Intel), Linux x86_64 and Windows x86_64,
-and opens a **Draft** GitHub Release with the artifacts attached. Nothing is
-published automatically — a maintainer reviews the draft and publishes it.
+Tauri installers for macOS (Apple Silicon + Intel), Linux x86_64 and Windows
+x86_64, plus platform-specific VS Code `.vsix` packages for those platforms
+(and Linux ARM64), and opens a **Draft** GitHub Release with all artifacts
+attached. Nothing is published automatically — a maintainer reviews the draft
+and publishes it.
 
 ## Prerequisites
 
 - Write access to `OverlyCaffeinated/git_client`.
 - Local tools: `git`, Rust 1.95+ with `cargo`, Node 20+ and `npm`, `python3` (for
   the YAML validation helper below, optional).
-- The version must be identical in three tracked files:
-  `Cargo.toml` (`[workspace.package] version`), `src-tauri/tauri.conf.json`, and
-  `ui/package.json`. Both lockfiles (`Cargo.lock`, `ui/package-lock.json`) are
+- The version must be identical in four tracked manifests:
+  `Cargo.toml` (`[workspace.package] version`), `src-tauri/tauri.conf.json`,
+  `ui/package.json`, and `vscode-ext/package.json`. The three lockfiles
+  (`Cargo.lock`, `ui/package-lock.json`, `vscode-ext/package-lock.json`) are
   refreshed by the bump script.
+- For local VSIX packaging: `npx` (ships with Node) fetches `@vscode/vsce`.
+  A `VSCE_PAT` is only needed to publish to the Marketplace, not to package.
 
 ## Cutting a release
 
 ```bash
 ./scripts/bump-version.sh 0.2.0          # or 0.2.0-rc.1 for a prerelease
-git diff                                 # review all five changed files
+git diff                                 # review all seven changed files
 git add Cargo.toml Cargo.lock \
         src-tauri/tauri.conf.json \
-        ui/package.json ui/package-lock.json
+        ui/package.json ui/package-lock.json \
+        vscode-ext/package.json vscode-ext/package-lock.json
 git commit -m "Release v0.2.0"
 git tag -a v0.2.0 -m "Release v0.2.0"
 git push origin main --tags
@@ -30,7 +36,7 @@ git push origin main --tags
 
 The `Release` workflow then:
 
-1. **verify** — checks that the tag version matches all three version files,
+1. **verify** — checks that the tag version matches all four version files,
    installs UI/Rust dependencies, runs `npm run build --prefix ui`,
    `npm test --prefix ui`, and `cargo test --workspace`.
 2. **publish-tauri** — builds four targets in parallel with
@@ -39,6 +45,23 @@ The `Release` workflow then:
    - `macos-latest` → `x86_64-apple-darwin` (`.dmg`, `.app`)
    - `ubuntu-22.04` → `.deb`, `.rpm`, `.AppImage`
    - `windows-latest` → `.msi`, `*-setup.exe` (NSIS)
+3. **publish-vscode** — builds five `.vsix` targets in parallel (`fail-fast:
+   false`). Each leg compiles a release `git-rpc` for its Rust target, builds
+   `ui/dist-vscode` and `vscode-ext`, copies the binary into `vscode-ext/bin/`,
+   packages with `npx @vscode/vsce package --target <target>`, and uploads the
+   `.vsix` to the same Draft Release:
+   - `darwin-arm64` (Rust `aarch64-apple-darwin`)
+   - `darwin-x64` (Rust `x86_64-apple-darwin`)
+   - `linux-x64` (Rust `x86_64-unknown-linux-gnu`)
+   - `win32-x64` (Rust `x86_64-pc-windows-msvc`)
+   - `linux-arm64` (Rust `aarch64-unknown-linux-gnu`, cross-linked with
+     `gcc-aarch64-linux-gnu`; useful for Remote SSH / Dev Containers)
+
+Both publish jobs skip creating/updating the Release when `dry_run` is enabled.
+
+Separately, **CI** runs on every PR and push to `main`: Rust tests and checks
+for the whole workspace, both UI builds and tests, and the `vscode-ext` build
+and tests.
 
 If the tag contains `-` (for example `v0.2.0-rc.1`), the draft is flagged as a
 prerelease.
@@ -47,19 +70,55 @@ prerelease.
 
 1. Open **Releases** in the repository and find the Draft Release named
    `Git Client vX.Y.Z`.
-2. Confirm all four targets uploaded installers. A missing artifact usually
-   means that matrix job failed — check the Actions run before publishing.
+2. Confirm all four Tauri installers **and** five `git-client-vX.Y.Z-<target>.vsix`
+   assets are attached. A missing artifact usually means that matrix job failed —
+   check the Actions run before publishing.
 3. Click **Generate release notes**. Categories come from `.github/release.yml`
    (Features, Bug Fixes, Maintenance, Other Changes); PRs labelled
    `ignore-for-release` and bot-authored PRs are excluded.
 4. Review the notes and click **Publish release**.
+
+## Installing a VSIX
+
+The `.vsix` files on the release are self-contained: each bundles the React UI
+and a native `git-rpc` for its target. Pick the one matching your OS/CPU and
+install it from the command line:
+
+```bash
+code --install-extension git-client-v0.2.0-darwin-arm64.vsix
+# or download first, then point at the local file:
+code --install-extension ~/Downloads/git-client-v0.2.0-win32-x64.vsix
+```
+
+Reload the VS Code window, then run **Overly Caffeinated Git: Open** from the
+Command Palette or the SCM title bar. `linux-arm64` is intended for ARM Remote
+SSH / Dev Containers hosts. To build a VSIX yourself, see the VS Code section of
+[`README.md`](../README.md); no token is required for local packaging or
+file-based installation.
+
+## Optional: publish to the Marketplace
+
+The workflow only attaches `.vsix` files to the GitHub Release; it does **not**
+push to the Visual Studio Marketplace. To enable that later, add a repository
+secret `VSCE_PAT` (a Personal Access Token with Marketplace publish rights) and
+run the publish step for a single target:
+
+```bash
+cd vscode-ext
+npx --yes @vscode/vsce publish --target <target> --pat "$VSCE_PAT"
+```
+
+Keep `private: true` in `vscode-ext/package.json` until you are ready to make
+the extension public; Marketplace publishing requires a non-private manifest,
+a `README.md` and a `repository` field.
 
 ## Testing the pipeline without a tag
 
 Use **Actions → Release → Run workflow**:
 
 - Leave `tag` empty to build the current ref.
-- Tick `dry_run` to build bundles without creating or modifying a Release.
+- Tick `dry_run` to build both Tauri installers and `.vsix` files without
+  creating or modifying a Release (the upload steps are skipped).
 - Supply `tag` (for example `v0.2.0`) to check out and verify that tag.
 
 This is useful for validating a workflow change or testing a build target
@@ -99,3 +158,9 @@ automatically when they are set.
   `npm run build`; check that `ui/package-lock.json` is committed.
 - **macOS Intel build fails** — it cross-compiles on `macos-latest`; confirm
   the `x86_64-apple-darwin` target was installed by the toolchain step.
+- **VSIX is missing from the draft** — check the `VSIX <label>` matrix leg; a
+  failed `git-rpc` cross-compile (especially `linux-arm64`) or a `vsce` packaging
+  error leaves no asset. `dry_run: true` intentionally skips all uploads.
+- **Extension cannot find git-rpc** — the packaged VSIX carries `bin/git-rpc`;
+  during F5 debugging the client falls back to `target/debug/git-rpc`, so run
+  `cargo build -p git-rpc` first.
