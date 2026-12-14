@@ -309,9 +309,9 @@ actionable messages; pull merge/rebase conflicts map to
 ### Tauri commands (`src-tauri/src/commands.rs`, registered in `src-tauri/src/lib.rs`)
 
 ```rust
-async fn fetch_remote(path: String, state: State<_, WatcherState>) -> Result<RepoSnapshot>;
-async fn pull_remote(path: String, state: State<_, WatcherState>) -> Result<RepoSnapshot>;
-async fn push_remote(path: String, state: State<_, WatcherState>) -> Result<RepoSnapshot>;
+async fn fetch_remote(path: String, state: State<_, WatcherState>) -> Result<()>;
+async fn pull_remote(path: String, state: State<_, WatcherState>) -> Result<()>;
+async fn push_remote(path: String, state: State<_, WatcherState>) -> Result<()>;
 ```
 
 Each uses `blocking_with_clean`: the network I/O runs on the blocking pool and
@@ -322,9 +322,9 @@ refresh (GIT-63).
 ### Frontend (`ui/src/api.ts`)
 
 ```ts
-fetchRemote(path: string): Promise<RepoSnapshot>  // invoke('fetch_remote', { path })
-pullRemote(path: string): Promise<RepoSnapshot>   // invoke('pull_remote', { path })
-pushRemote(path: string): Promise<RepoSnapshot>   // invoke('push_remote', { path })
+fetchRemote(path: string): Promise<void>  // invoke('fetch_remote', { path })
+pullRemote(path: string): Promise<void>   // invoke('pull_remote', { path })
+pushRemote(path: string): Promise<void>   // invoke('push_remote', { path })
 ```
 
 ## Dual-host architecture and JSON-RPC wire contract (GIT-53 / GIT-52)
