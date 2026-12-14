@@ -1,0 +1,132 @@
+/**
+ * Minimal `vscode` stand-in used only by the bundled webviewPanel tests.
+ *
+ * The production build leaves `vscode` external (VS Code injects it). For unit
+ * tests esbuild remaps `vscode` to this file via `--alias`, so no extension host
+ * is needed to exercise the panel's HTML, asset paths and singleton lifecycle.
+ */
+import { EventEmitter } from 'node:events';
+import { join } from 'node:path';
+
+type Listener = (...args: any[]) => void;
+type Disposable = { dispose(): void };
+
+export const ViewColumn = { One: 1 };
+
+export class Position {
+  constructor(
+    readonly line: number,
+    readonly character: number,
+  ) {}
+}
+export class Selection {
+  constructor(
+    readonly anchor: Position,
+    readonly active: Position,
+  ) {}
+}
+export class Range {
+  constructor(
+    readonly start: Position,
+    readonly end: Position,
+  ) {}
+}
+
+class UriValue {
+  constructor(readonly fsPath: string) {}
+  toString(): string {
+    return `vscode-webview://root${this.fsPath.replace(/\\/g, '/')}`;
+  }
+}
+
+export const Uri = {
+  file(path: string): UriValue {
+    return new UriValue(path);
+  },
+  joinPath(base: { fsPath: string }, ...segments: string[]): UriValue {
+    return new UriValue(join(base.fsPath, ...segments));
+  },
+};
+
+export class FakeWebview {
+  cspSource = 'vscode-webview://root';
+  html = '';
+  readonly posted: Record<string, unknown>[] = [];
+  private readonly messages = new EventEmitter();
+
+  asWebviewUri(uri: { fsPath: string }): UriValue {
+    return new UriValue(uri.fsPath);
+  }
+
+  postMessage(message: unknown): Promise<void> {
+    this.posted.push(message as Record<string, unknown>);
+    return Promise.resolve();
+  }
+
+  onDidReceiveMessage(
+    listener: Listener,
+    _thisArg?: unknown,
+    disposables?: Disposable[],
+  ): Disposable {
+    this.messages.on('message', listener);
+    const disposable = { dispose: () => this.messages.off('message', listener) };
+    disposables?.push(disposable);
+    return disposable;
+  }
+
+  /** Test helper: deliver a message from the webview to the extension. */
+  fire(data: unknown): void {
+    this.messages.emit('message', data);
+  }
+}
+
+export class FakePanel {
+  readonly webview = new FakeWebview();
+  readonly revealed: unknown[] = [];
+  disposed = false;
+  private readonly onDispose = new EventEmitter();
+
+  onDidDispose(listener: Listener, _thisArg?: unknown, disposables?: Disposable[]): Disposable {
+    this.onDispose.on('dispose', listener);
+    const disposable = { dispose: () => this.onDispose.off('dispose', listener) };
+    disposables?.push(disposable);
+    return disposable;
+  }
+
+  reveal(column?: unknown): void {
+    this.revealed.push(column);
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.onDispose.emit('dispose');
+  }
+}
+
+export const window = {
+  panels: [] as FakePanel[],
+  createWebviewPanel(): FakePanel {
+    const panel = new FakePanel();
+    window.panels.push(panel);
+    return panel;
+  },
+  showOpenDialog(): Promise<undefined> {
+    return Promise.resolve(undefined);
+  },
+  showWarningMessage(): Promise<undefined> {
+    return Promise.resolve(undefined);
+  },
+  showTextDocument(): Promise<{ selection: unknown; revealRange(): void }> {
+    return Promise.resolve({ selection: undefined, revealRange: () => undefined });
+  },
+};
+
+export const workspace = {
+  workspaceFolders: undefined as unknown,
+  openTextDocument(): Promise<unknown> {
+    return Promise.resolve({});
+  },
+};
+
+export const ExtensionMode = { Development: 1 };

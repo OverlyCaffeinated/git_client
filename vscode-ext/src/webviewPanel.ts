@@ -28,6 +28,8 @@ interface GitErrorLike {
 }
 
 interface WebviewAssets {
+  /** Segments below `media/` where the bundle was found (`['assets']` or `[]`). */
+  relativeDir: string[];
   script: string;
   style?: string;
 }
@@ -57,8 +59,10 @@ function asGitError(error: unknown): GitErrorLike {
 
 /** Vite hashes its bundles, so discover the built JS/CSS on disk each load. */
 function findAssets(mediaDir: string): WebviewAssets {
-  const assetsDir = join(mediaDir, 'assets');
-  const dir = existsSync(assetsDir) ? assetsDir : mediaDir;
+  // Return the directory we actually scanned so buildHtml can build matching
+  // URIs instead of hardcoding `assets` for the fallback case.
+  const relativeDir = existsSync(join(mediaDir, 'assets')) ? ['assets'] : [];
+  const dir = join(mediaDir, ...relativeDir);
   const files = readdirSync(dir, { withFileTypes: true })
     .filter((entry) => entry.isFile())
     .map((entry) => entry.name);
@@ -68,7 +72,7 @@ function findAssets(mediaDir: string): WebviewAssets {
       `Bundled webview JS not found in ${dir}. Run "npm --prefix ui run build:vscode" and "npm --prefix vscode-ext run build".`,
     );
   }
-  return { script, style: files.find((file) => file.endsWith('.css')) };
+  return { relativeDir, script, style: files.find((file) => file.endsWith('.css')) };
 }
 
 /** True for a folder that is itself (or lies inside) a Git work tree. */
@@ -94,7 +98,6 @@ export class GitClientPanel {
   private readonly mediaUri: vscode.Uri;
   private readonly rpc: RpcClient;
   private readonly disposables: vscode.Disposable[] = [];
-  private readonly timers: ReturnType<typeof setTimeout>[] = [];
   private disposed = false;
 
   private constructor(extensionUri: vscode.Uri, rpc: RpcClient) {
@@ -118,17 +121,8 @@ export class GitClientPanel {
     );
     this.panel.onDidDispose(() => this.onPanelDisposed(), undefined, this.disposables);
     this.panel.webview.html = this.buildHtml();
-
-    // The shared UI does not currently post `ready`; retry the initial folders
-    // until the webview has loaded. The store deduplicates replays, so extra
-    // posts are harmless. A `ready` message still triggers an immediate send.
-    for (const delay of [150, 600, 1500]) {
-      this.timers.push(
-        setTimeout(() => {
-          if (!this.disposed) this.sendWorkspaceFolders();
-        }, delay),
-      );
-    }
+    // Workspace folders are pushed when the UI posts `{ type: 'ready' }` (see
+    // the `case 'ready'` handler) — no blind startup retries needed.
   }
 
   /** Create the panel or bring the existing one to the foreground. */
@@ -151,16 +145,20 @@ export class GitClientPanel {
     const assets = findAssets(this.mediaUri.fsPath);
     const webview = this.panel.webview;
     const scriptUri = webview.asWebviewUri(
-      vscode.Uri.joinPath(this.mediaUri, 'assets', assets.script),
+      vscode.Uri.joinPath(this.mediaUri, ...assets.relativeDir, assets.script),
     );
     const styleUri = assets.style
-      ? webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'assets', assets.style))
+      ? webview.asWebviewUri(
+          vscode.Uri.joinPath(this.mediaUri, ...assets.relativeDir, assets.style),
+        )
       : undefined;
     const nonce = randomBytes(16).toString('base64');
+    // CSP directives require single quotes; double quotes would terminate the
+    // surrounding `content="..."` HTML attribute and produce an invalid policy.
     const csp = [
-      `default-src "none";`,
-      `style-src ${webview.cspSource} "unsafe-inline";`,
-      `script-src "nonce-${nonce}";`,
+      `default-src 'none';`,
+      `style-src ${webview.cspSource} 'unsafe-inline';`,
+      `script-src 'nonce-${nonce}';`,
       `img-src ${webview.cspSource} data:;`,
       `font-src ${webview.cspSource} data:;`,
     ].join(' ');
@@ -289,8 +287,9 @@ export class GitClientPanel {
   private disposeResources(): void {
     if (this.disposed) return;
     this.disposed = true;
-    for (const timer of this.timers) clearTimeout(timer);
-    this.timers.length = 0;
+    // `dispose()` tears down `onDidDispose` before VS Code fires it, so the
+    // singleton must be cleared here too or a later `show()` reveals a dead panel.
+    if (GitClientPanel.current === this) GitClientPanel.current = undefined;
     while (this.disposables.length) this.disposables.pop()?.dispose();
   }
 

@@ -1,0 +1,123 @@
+/** Unit tests for GitClientPanel's HTML, asset paths and singleton lifecycle. */
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, test } from 'node:test';
+import { GitClientPanel } from '../src/webviewPanel';
+import type { RpcClient } from '../src/rpcClient';
+import { Uri, window, type FakePanel } from './vscodeMock';
+
+const tempRoots: string[] = [];
+
+after(() => {
+  GitClientPanel.disposeCurrent();
+  for (const root of tempRoots) rmSync(root, { recursive: true, force: true });
+});
+
+/** Create a fake extension with a built bundle in `media/` or `media/assets/`. */
+function makeExtension(nested: boolean): string {
+  const root = mkdtempSync(join(tmpdir(), 'ocg-panel-'));
+  tempRoots.push(root);
+  const dir = nested ? join(root, 'media', 'assets') : join(root, 'media');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'app-abc123.js'), 'console.log(1);');
+  writeFileSync(join(dir, 'style-abc123.css'), 'body{}');
+  return root;
+}
+
+function rpc(): RpcClient {
+  return { call: () => Promise.resolve(), dispose: () => undefined } as unknown as RpcClient;
+}
+
+/** Show the panel and return the underlying fake webview panel. */
+function show(extensionPath: string): FakePanel {
+  GitClientPanel.show(Uri.file(extensionPath), rpc());
+  return window.panels[window.panels.length - 1];
+}
+
+test('CSP directives use single quotes and keep the HTML attribute intact', () => {
+  GitClientPanel.disposeCurrent();
+  const html = show(makeExtension(true)).webview.html;
+
+  assert.match(html, /default-src 'none';/);
+  assert.match(html, /style-src vscode-webview:\/\/root 'unsafe-inline';/);
+  assert.match(html, /script-src 'nonce-[A-Za-z0-9+/=]+';/);
+  assert.doesNotMatch(html, /"(?:none|unsafe-inline|nonce-)/);
+
+  // With double-quoted directives this capture stops at `content="default-src "`.
+  const policy = html.match(/content="([^"]*)"/)?.[1] ?? '';
+  assert.ok(policy.includes("default-src 'none';"));
+  assert.ok(policy.includes("style-src vscode-webview://root 'unsafe-inline';"));
+  assert.ok(policy.includes("script-src 'nonce-"));
+  GitClientPanel.disposeCurrent();
+});
+
+test('asset URIs use the directory findAssets actually discovered', () => {
+  GitClientPanel.disposeCurrent();
+
+  const nested = show(makeExtension(true)).webview.html;
+  assert.match(nested, /\/media\/assets\/app-abc123\.js/);
+  assert.match(nested, /\/media\/assets\/style-abc123\.css/);
+  GitClientPanel.disposeCurrent();
+
+  const flat = show(makeExtension(false)).webview.html;
+  assert.match(flat, /\/media\/app-abc123\.js/);
+  assert.doesNotMatch(flat, /\/media\/assets\//);
+  GitClientPanel.disposeCurrent();
+});
+
+test('workspace folders are pushed only on the UI ready message', async () => {
+  GitClientPanel.disposeCurrent();
+  const view = show(makeExtension(true)).webview;
+
+  assert.deepEqual(view.posted, [], 'no blind startup retry posts');
+
+  view.fire({ type: 'ready' });
+  await Promise.resolve();
+  assert.deepEqual(view.posted, [
+    { type: 'hostEvent', event: { type: 'workspaceFolders', folders: [] } },
+  ]);
+  GitClientPanel.disposeCurrent();
+});
+
+test('dispose clears the singleton so show() creates a fresh panel', () => {
+  GitClientPanel.disposeCurrent();
+  const root = makeExtension(true);
+
+  const first = show(root);
+  GitClientPanel.disposeCurrent();
+  assert.equal(first.disposed, true);
+
+  // A stale singleton would call reveal() on a disposed panel here.
+  const second = show(root);
+  assert.notEqual(second, first);
+  assert.deepEqual(second.revealed, []);
+
+  const again = show(root);
+  assert.equal(again, second);
+  assert.deepEqual(second.revealed, [1]);
+  GitClientPanel.disposeCurrent();
+});
+
+test('webviewPanel relies on the ready handshake, not retry timers', () => {
+  const source = readFileSync(join(__dirname, '..', 'src', 'webviewPanel.ts'), 'utf8');
+  assert.doesNotMatch(source, /setTimeout/);
+  assert.doesNotMatch(source, /\[\s*150\s*,\s*600\s*,\s*1500\s*\]/);
+  assert.match(source, /case 'ready':/);
+});
+
+test('manifest places the icon on the command and keeps the palette title short', () => {
+  const manifest = JSON.parse(readFileSync(join(__dirname, '..', 'package.json'), 'utf8'));
+  const command = manifest.contributes.commands.find(
+    (entry: { command: string }) => entry.command === 'overlyCaffeinatedGit.open',
+  );
+  assert.ok(command);
+  assert.equal(command.title, 'Open');
+  assert.equal(command.category, 'Overly Caffeinated Git');
+  assert.equal(command.icon, '$(git-branch)');
+
+  for (const entries of Object.values(manifest.contributes.menus) as Record<string, unknown>[][]) {
+    for (const entry of entries) assert.equal('icon' in entry, false);
+  }
+});
