@@ -59,9 +59,18 @@ The `Release` workflow then:
 
 Both publish jobs skip creating/updating the Release when `dry_run` is enabled.
 
-Separately, **CI** runs on every PR and push to `main`: Rust tests and checks
-for the whole workspace, both UI builds and tests, and the `vscode-ext` build
-and tests.
+Separately, **CI** runs on every PR and push to `main`: the dual-host command
+contract check, Rust tests and checks for the whole workspace, both UI builds
+and tests, and the `vscode-ext` build and tests. The release `verify` job runs
+the contract check too before building any artifacts.
+
+## Smoke verification before publishing
+
+Complete the repeatable dual-host checklist in [`VERIFYING.md`](VERIFYING.md)
+for both the Tauri desktop app and a locally packaged `.vsix`, and attach the
+signed-off results to the release review. Automated checks cover the shared
+logic; the smoke checklist covers native dialogs, themes, rendering, external
+change polling and orphan-process cleanup.
 
 If the tag contains `-` (for example `v0.2.0-rc.1`), the draft is flagged as a
 prerelease.

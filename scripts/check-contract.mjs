@@ -1,0 +1,245 @@
+#!/usr/bin/env node
+/**
+ * Dual-host command contract parity check (GIT-59).
+ *
+ * The shared React UI calls commands through `ui/src/api.ts`. The same names
+ * and camelCase parameter keys must be understood by both hosts:
+ *
+ *   - Tauri desktop: `#[tauri::command]` functions in `src-tauri/src/commands.rs`
+ *     (Tauri camel-cases Rust argument names on the wire), and the generated
+ *     handler list in `src-tauri/src/lib.rs`.
+ *   - VS Code: `match method` dispatch arms in `git-rpc/src/main.rs`, whose
+ *     `param_*` helpers read the camelCase keys out of the request object.
+ *
+ * This script extracts those three surfaces (plus the registry documented in
+ * `docs/CONTRACT.md` and the nested `opts` models) by source inspection and
+ * fails if any name or key is missing or inconsistent. No build or network
+ * access is required, so it is safe to run in both CI and `scripts/verify.sh`.
+ */
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const read = (relative) => readFileSync(join(root, relative), 'utf8');
+
+const sources = {
+  ui: read('ui/src/api.ts'),
+  tauri: read('src-tauri/src/commands.rs'),
+  lib: read('src-tauri/src/lib.rs'),
+  rpc: read('git-rpc/src/main.rs'),
+  types: read('ui/src/types.ts'),
+  model: read('git-core/src/model.rs'),
+  doc: read('docs/CONTRACT.md'),
+};
+
+const problems = [];
+const fail = (message) => problems.push(message);
+const show = (set) => [...set].sort().join(', ') || '(none)';
+
+function sameSet(a, b) {
+  return a.size === b.size && [...a].every((item) => b.has(item));
+}
+
+function snakeToCamel(name) {
+  return name.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
+}
+
+/** Parse the keys of a shorthand object literal such as `{ path, deleteRemote }`. */
+function parseParamKeys(literal) {
+  const keys = new Set();
+  for (const entry of literal.split(',')) {
+    const key = entry.trim().split(':')[0].trim();
+    if (key) keys.add(key);
+  }
+  return keys;
+}
+
+/** `ui/src/api.ts`: JS export -> { method, params }. */
+function extractUiCommands(source) {
+  const commands = new Map();
+  const pattern =
+    /export const (\w+)[\s\S]*?=>\s*host\.invoke(?:<[^>]*>)?\(\s*'([\w]+)'\s*,\s*\{([^}]*)\}\s*\)/g;
+  for (const match of source.matchAll(pattern)) {
+    const [, exportName, method, literal] = match;
+    commands.set(method, { exportName, params: parseParamKeys(literal) });
+  }
+  return commands;
+}
+
+/** `src-tauri/src/commands.rs`: Tauri camel-cases Rust argument names. */
+function extractTauriCommands(source) {
+  const commands = new Map();
+  const pattern = /#\[tauri::command(?:\([^)]*\))?\]\s*(?:pub\s+)?(?:async\s+)?fn\s+(\w+)\s*\(([^)]*)\)/g;
+  for (const match of source.matchAll(pattern)) {
+    const [, method, rawParams] = match;
+    const params = new Set();
+    for (const raw of rawParams.split(',')) {
+      const param = raw.trim().match(/^(?:mut\s+)?(\w+)\s*:\s*(.+)$/);
+      if (!param) continue;
+      const [, name, type] = param;
+      // Managed state is injected by Tauri; it never appears in the JSON params.
+      if (/\bState\s*</.test(type)) continue;
+      params.add(snakeToCamel(name));
+    }
+    commands.set(method, params);
+  }
+  return commands;
+}
+
+/** `git-rpc/src/main.rs`: direct arms of the `match method` in `dispatch`. */
+function extractRpcCommands(source) {
+  const dispatch = source.indexOf('fn dispatch(');
+  const match = source.indexOf('match method {', dispatch);
+  if (dispatch === -1 || match === -1) return new Map();
+
+  const commands = new Map();
+  const lines = source.slice(match + 'match method {'.length).split('\n');
+  let depth = 0;
+  let current = null;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (depth === 0) {
+      // A top-level arm is one or more quoted method names joined by `|`.
+      const header = trimmed.match(/^((?:"[a-z_]+")(?:\s*\|\s*"[a-z_]+")*)\s*=>/);
+      if (header) {
+        current = new Set();
+        for (const name of header[1].matchAll(/"([a-z_]+)"/g)) {
+          commands.set(name[1], current);
+        }
+      }
+    }
+    if (current && depth >= 1) {
+      for (const read of line.matchAll(/param_\w+(?:::<[^>]*>)?\(\s*params\s*,\s*"([^"]+)"/g)) {
+        current.add(read[1]);
+      }
+    }
+    for (const character of line) {
+      if (character === '{') depth += 1;
+      else if (character === '}') depth -= 1;
+    }
+    if (depth < 0) break; // closed the outer `match method`
+  }
+  return commands;
+}
+
+/** Method names documented in the shared registry table. */
+function extractDocCommands(source) {
+  const methods = new Set();
+  // The second column holds a lower-camel-case JS export; this also skips the
+  // table header, whose second column starts with "JS export".
+  for (const match of source.matchAll(/^\|\s*`([a-z_]+)`\s*\|\s*`[a-z]/gm)) {
+    methods.add(match[1]);
+  }
+  return methods;
+}
+
+function block(source, header) {
+  const start = source.indexOf(header);
+  if (start === -1) return '';
+  const end = source.indexOf('\n}', start);
+  return end === -1 ? '' : source.slice(start, end);
+}
+
+function hasCamelCaseSerde(source, structName) {
+  const position = source.indexOf(`pub struct ${structName} {`);
+  if (position === -1) return false;
+  const before = source.slice(Math.max(0, position - 200), position);
+  return /#\[serde\([^\]]*rename_all\s*=\s*"camelCase"[^\]]*\)\]\s*$/m.test(before);
+}
+
+const ui = extractUiCommands(sources.ui);
+const tauri = extractTauriCommands(sources.tauri);
+const rpc = extractRpcCommands(sources.rpc);
+const documented = extractDocCommands(sources.doc);
+
+if (ui.size === 0) fail('could not extract any host.invoke commands from ui/src/api.ts');
+if (tauri.size === 0) fail('could not extract any #[tauri::command] functions from src-tauri/src/commands.rs');
+if (rpc.size === 0) fail('could not extract any dispatch arms from git-rpc/src/main.rs');
+if (documented.size === 0) fail('could not extract the command registry from docs/CONTRACT.md');
+
+for (const method of new Set([...ui.keys(), ...tauri.keys(), ...rpc.keys(), ...documented])) {
+  const surfaces = [
+    ui.has(method) && 'ui/src/api.ts',
+    tauri.has(method) && 'src-tauri/src/commands.rs',
+    rpc.has(method) && 'git-rpc/src/main.rs',
+  ].filter(Boolean);
+  if (surfaces.length < 3) {
+    const missing = [
+      !ui.has(method) && 'ui/src/api.ts',
+      !tauri.has(method) && 'src-tauri/src/commands.rs',
+      !rpc.has(method) && 'git-rpc/src/main.rs',
+    ].filter(Boolean);
+    fail(`${method}: missing from ${missing.join(', ')} (found only in ${show(new Set(surfaces))})`);
+    continue;
+  }
+  if (!documented.has(method)) fail(`${method}: missing from the docs/CONTRACT.md registry`);
+
+  const uiParams = ui.get(method).params;
+  const tauriParams = tauri.get(method);
+  const rpcParams = rpc.get(method);
+  if (!sameSet(uiParams, tauriParams)) {
+    fail(`${method} params: UI has {${show(uiParams)}} but Tauri has {${show(tauriParams)}}`);
+  }
+  if (!sameSet(uiParams, rpcParams)) {
+    fail(`${method} params: UI has {${show(uiParams)}} but git-rpc reads {${show(rpcParams)}}`);
+  }
+}
+
+// Every registered Tauri command must also be wired into generate_handler!.
+for (const method of tauri.keys()) {
+  if (!new RegExp(`\\bcommands::${method}\\b`).test(sources.lib)) {
+    fail(`${method}: #[tauri::command] exists but is not registered in src-tauri/src/lib.rs`);
+  }
+}
+
+// Known multi-word camelCase keys deserve explicit guards in case a future
+// refactor stops exercising them through the generic set comparison above.
+for (const [method, key] of [
+  ['delete_branch', 'deleteRemote'],
+  ['create_branch', 'opts'],
+  ['commit', 'opts'],
+]) {
+  if (!ui.get(method)?.params.has(key)) fail(`${method}: UI does not send camelCase key '${key}'`);
+  if (!tauri.get(method)?.has(key)) fail(`${method}: Tauri does not accept camelCase key '${key}'`);
+  if (!rpc.get(method)?.has(key)) fail(`${method}: git-rpc does not read camelCase key '${key}'`);
+}
+
+// Nested `opts` objects are deserialized by serde with camelCase fields. Both
+// the TS mirror and the Rust model must agree (e.g. startPoint / start_point).
+const branchTs = block(sources.types, 'export interface BranchOptions {');
+for (const key of ['name', 'startPoint', 'checkout']) {
+  if (!new RegExp(`^\\s*${key}\\??\\s*:`, 'm').test(branchTs)) {
+    fail(`BranchOptions (ui/src/types.ts) is missing camelCase field '${key}'`);
+  }
+}
+if (/\bstart_point\b/.test(branchTs)) {
+  fail('BranchOptions (ui/src/types.ts) uses snake_case start_point; the wire key is startPoint');
+}
+const commitTs = block(sources.types, 'export interface CommitOptions {');
+for (const key of ['summary', 'description']) {
+  if (!new RegExp(`^\\s*${key}\\??\\s*:`, 'm').test(commitTs)) {
+    fail(`CommitOptions (ui/src/types.ts) is missing field '${key}'`);
+  }
+}
+for (const structName of ['BranchOptions', 'CommitOptions']) {
+  if (!hasCamelCaseSerde(sources.model, structName)) {
+    fail(`${structName} (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]`);
+  }
+}
+const branchRs = block(sources.model, 'pub struct BranchOptions {');
+if (!/^\s*pub\s+start_point\s*:/m.test(branchRs)) {
+  fail('BranchOptions (git-core/src/model.rs) is missing the start_point field');
+}
+
+if (problems.length > 0) {
+  console.error('Contract parity FAILED:');
+  for (const problem of problems) console.error(`  - ${problem}`);
+  process.exit(1);
+}
+
+console.log(
+  `Contract parity OK: ${ui.size} commands (UI / Tauri / git-rpc / docs) with identical camelCase params.`,
+);
+console.log(`  Commands: ${show(new Set(ui.keys()))}`);

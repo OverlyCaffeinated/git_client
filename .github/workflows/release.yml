@@ -78,6 +78,9 @@ jobs:
       - name: Cache Rust build
         uses: swatinem/rust-cache@v2
 
+      - name: Check dual-host command contract
+        run: node scripts/check-contract.mjs
+
       # `cargo test --workspace` compiles src-tauri, which needs the same GTK
       # system libraries as the bundlers even though verify does no packaging.
       - name: Install Linux system dependencies

@@ -14,9 +14,11 @@ class FakeProcess extends EventEmitter implements RpcProcess {
   readonly stdout = new PassThrough();
   readonly stderr = new PassThrough();
   killed = false;
+  killCount = 0;
 
   kill(): boolean {
     this.killed = true;
+    this.killCount += 1;
     return true;
   }
 }
@@ -125,6 +127,58 @@ test('spawn errors reject pending requests and allow a restart', async () => {
   client.dispose();
 });
 
+test('keeps many concurrent calls independent and resolves each by id', async () => {
+  const { client, processes } = harness();
+  const calls = Array.from({ length: 8 }, (_, index) =>
+    client.call<number>('get_working_diff', { path: `/repo-${index}`, staged: false }),
+  );
+
+  const child = processes[0];
+  // Replies arrive in a deliberately shuffled order; each promise must still
+  // resolve with the value that belongs to its own request id.
+  for (const index of [7, 3, 0, 5, 1, 6, 2, 4]) reply(child, index + 1, index * 10);
+
+  assert.deepEqual(await Promise.all(calls), [0, 10, 20, 30, 40, 50, 60, 70]);
+  client.dispose();
+});
+
+test('a crash rejects every pending call and restarts exactly one child', async () => {
+  const { client, processes, logs } = harness();
+  const first = client.call('get_snapshot', { path: '/one' });
+  const second = client.call('head_label', { path: '/two' });
+  assert.equal(processes.length, 1);
+
+  processes[0].emit('exit', null, 'SIGKILL');
+  await assert.rejects(first, /exited unexpectedly \(signal SIGKILL\)/);
+  await assert.rejects(second, /exited unexpectedly \(signal SIGKILL\)/);
+  assert.ok(logs.some((line) => line.includes('SIGKILL')));
+
+  const next = client.call<string>('head_label', { path: '/three' });
+  assert.equal(processes.length, 2);
+  const another = client.call<string>('head_label', { path: '/four' });
+  assert.equal(processes.length, 2, 'a healthy replacement child is reused');
+
+  reply(processes[1], 4, 'four');
+  reply(processes[1], 3, 'three');
+  assert.equal(await next, 'three');
+  assert.equal(await another, 'four');
+  client.dispose();
+});
+
+test('ignores stale or non-numeric response ids without disturbing live calls', async () => {
+  const { client, processes, logs } = harness();
+  const pending = client.call<string>('head_label', { path: '/one' });
+
+  processes[0].stdout.write(`${JSON.stringify({ id: 99, ok: true, result: 'stale' })}\n`);
+  processes[0].stdout.write(`${JSON.stringify({ id: '1', ok: true, result: 'wrong type' })}\n`);
+  reply(processes[0], 1, 'main');
+
+  assert.equal(await pending, 'main');
+  assert.ok(logs.some((line) => line.includes('no pending request for id 99')));
+  assert.ok(logs.some((line) => line.includes('without a numeric id')));
+  client.dispose();
+});
+
 test('dispose kills the child, rejects pending calls and refuses new ones', async () => {
   const { client, processes } = harness();
   const pending = client.call('head_label', { path: '/one' });
@@ -134,4 +188,15 @@ test('dispose kills the child, rejects pending calls and refuses new ones', asyn
   assert.equal(processes[0].killed, true);
   await assert.rejects(pending, /disposed/);
   await assert.rejects(client.call('head_label', { path: '/two' }), /disposed/);
+});
+
+test('dispose is idempotent and never kills the same child twice', () => {
+  const { client, processes } = harness();
+  client.call('head_label', { path: '/one' }).catch(() => undefined);
+
+  client.dispose();
+  client.dispose();
+
+  assert.equal(processes.length, 1);
+  assert.equal(processes[0].killCount, 1);
 });

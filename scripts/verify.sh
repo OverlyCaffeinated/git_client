@@ -3,6 +3,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+echo "==> Dual-host contract parity (UI / Tauri / git-rpc)"
+node scripts/check-contract.mjs
+
 echo "==> Rust: format check"
 cargo fmt --all -- --check || true
 

@@ -7,6 +7,23 @@ on:
       - main
 
 jobs:
+  contract:
+    name: Dual-host contract parity
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # Source-only check: no installs or builds needed. Fails when a command
+      # or camelCase parameter key drifts between the UI, Tauri and git-rpc.
+      - name: Check command contract across UI, Tauri and git-rpc
+        run: node scripts/check-contract.mjs
+
   rust:
     name: Rust workspace
     runs-on: ubuntu-latest
