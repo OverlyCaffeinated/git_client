@@ -14,7 +14,7 @@ use std::any::Any;
 use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -23,8 +23,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use git_core::{
-    BranchOptions, CommitOptions, GitError, GitErrorKind, GitRepo, HistoryOptions, RepoWatcher,
-    Result, SnapshotOptions, WatcherState,
+    root_and_fingerprint, BranchOptions, CommitOptions, GitError, GitErrorKind, GitRepo,
+    HistoryOptions, RepoWatcher, Result, SnapshotOptions, WatcherState,
 };
 
 /// Removes an id from the in-flight set when a worker finishes (or panics), so
@@ -454,9 +454,9 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
         }
         "check_external_changes" => {
             let path = param_string(params, "path")?;
-            let repo = GitRepo::open(&path)?;
-            let root = repo.root().to_path_buf();
-            let current = RepoWatcher::new(&root).fingerprint()?;
+            // The cached helper resolves the root only on a miss, so repeated
+            // polls spawn no `git rev-parse` subprocesses.
+            let (root, current) = root_and_fingerprint(Path::new(&path))?;
             to_value(watchers.observe(&root, current))
         }
         "get_commit_diff" => {

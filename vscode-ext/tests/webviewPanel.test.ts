@@ -95,7 +95,7 @@ test('asset URIs use the directory findAssets actually discovered', () => {
   GitClientPanel.disposeCurrent();
 });
 
-test('ready pushes workspace folders, config and visibility (no startup retries)', async () => {
+test('ready pushes config and visibility before workspace folders (no startup retries)', async () => {
   GitClientPanel.disposeCurrent();
   const view = show(makeExtension(true)).webview;
 
@@ -104,7 +104,6 @@ test('ready pushes workspace folders, config and visibility (no startup retries)
   view.fire({ type: 'ready' });
   await Promise.resolve();
   assert.deepEqual(view.posted, [
-    { type: 'hostEvent', event: { type: 'workspaceFolders', folders: [] } },
     {
       type: 'hostEvent',
       event: {
@@ -117,6 +116,7 @@ test('ready pushes workspace folders, config and visibility (no startup retries)
       },
     },
     { type: 'hostEvent', event: { type: 'visibility', visible: true } },
+    { type: 'hostEvent', event: { type: 'workspaceFolders', folders: [] } },
   ]);
   GitClientPanel.disposeCurrent();
 });

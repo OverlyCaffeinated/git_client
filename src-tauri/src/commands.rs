@@ -5,14 +5,15 @@
 //! IPC event loop (GIT-30). Command names and argument order are unchanged so
 //! the TypeScript UI keeps working as-is.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tauri::State;
 
 use git_core::{
     BranchDeleteInfo, BranchOptions, CommitOptions, CommitSummary, FileDiff, FileDiffSummary,
-    GitError, GitErrorKind, GitRepo, HistoryOptions, HistoryPage, RepoSnapshot, RepoValidation,
-    RepoWatcher, Result, SnapshotOptions, WatcherState, WorkingTreeStatus,
+    root_and_fingerprint, GitError, GitErrorKind, GitRepo, HistoryOptions, HistoryPage,
+    RepoSnapshot, RepoValidation, RepoWatcher, Result, SnapshotOptions, WatcherState,
+    WorkingTreeStatus,
 };
 
 fn repo(path: &str) -> Result<GitRepo> {
@@ -64,14 +65,10 @@ pub async fn check_external_changes(
     path: String,
     state: State<'_, WatcherState>,
 ) -> Result<bool> {
-    let (root, current) = blocking(move || {
-        let r = repo(&path)?;
-        let root = r.root().to_path_buf();
-        // Fingerprint once on the blocking pool, outside the state lock.
-        let current = RepoWatcher::new(&root).fingerprint()?;
-        Ok((root, current))
-    })
-    .await?;
+    // Fingerprint on the blocking pool, outside the state lock. The helper
+    // caches the canonical root and git dirs, so steady-state polls spawn no
+    // `git rev-parse` subprocesses (unlike opening the repo on every tick).
+    let (root, current) = blocking(move || root_and_fingerprint(Path::new(&path))).await?;
     Ok(state.observe(&root, current))
 }
 

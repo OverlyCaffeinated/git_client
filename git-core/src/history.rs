@@ -229,10 +229,17 @@ impl GitRepo {
         let (commits, has_more, anchor, head_hash) = self.walk_history_commits(opts)?;
         let mut hashes: HashSet<String> =
             commits.iter().map(|commit| commit.hash.clone()).collect();
-        if let Some(hash) = head_hash {
-            hashes.insert(hash);
+        if let Some(hash) = head_hash.as_deref() {
+            hashes.insert(hash.to_string());
         }
-        let decorations = filter_decorations(self.build_ref_index()?, &hashes);
+        // The walk already resolved HEAD; the decoration-only loader reuses it
+        // instead of re-running `rev-parse`, `--merged HEAD` or ahead/behind
+        // tracking on every page.
+        let decorations = filter_decorations(
+            self.load_decorations_with_head(head_hash.as_deref())?
+                .decorations,
+            &hashes,
+        );
         Ok(HistoryPage {
             commits,
             decorations,
@@ -787,5 +794,122 @@ mod tests {
             !page.decorations.contains_key(&old),
             "a tag on an unloaded commit must not be serialized in the page"
         );
+    }
+
+    /// A page must resolve HEAD once and load decorations with a single,
+    /// restricted `for-each-ref`; no `--merged HEAD`, no ahead/behind tracking
+    /// and no second `rev-parse`. The full loader still supplies those fields
+    /// for callers that need branch metadata.
+    #[test]
+    fn walk_history_page_uses_lightweight_decoration_loader() {
+        let repo = init("page-git-calls");
+        let head = commit_file(&repo.path, "a.txt", "one");
+        git_ok(&repo.path, &["branch", "keep"]);
+        git_ok(&repo.path, &["tag", "v1", &head]);
+        git_ok(
+            &repo.path,
+            &["update-ref", "refs/remotes/origin/main", &head],
+        );
+        git_ok(&repo.path, &["config", "remote.origin.url", "."]);
+        git_ok(
+            &repo.path,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+        );
+        git_ok(&repo.path, &["config", "branch.main.remote", "origin"]);
+        git_ok(
+            &repo.path,
+            &["config", "branch.main.merge", "refs/heads/main"],
+        );
+        let git_repo = repo.git_repo();
+
+        let recorder = crate::util::git_call_log::Recorder::start();
+        let page = git_repo
+            .walk_history_page(&HistoryOptions::default())
+            .expect("page");
+        let calls = recorder.calls();
+        drop(recorder);
+
+        let head_resolves: Vec<_> = calls
+            .iter()
+            .filter(|argv| {
+                argv.iter().any(|arg| arg == "rev-parse")
+                    && argv.iter().any(|arg| arg == "--verify")
+                    && argv.iter().any(|arg| arg == "HEAD")
+            })
+            .collect();
+        assert_eq!(head_resolves.len(), 1, "HEAD resolved once: {calls:?}");
+        assert!(
+            !calls
+                .iter()
+                .any(|argv| argv.iter().any(|arg| arg == "--merged")),
+            "paged history must not compute --merged HEAD: {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|argv| argv.iter().any(|arg| arg.contains("upstream:track"))),
+            "paged history must not compute ahead/behind: {calls:?}"
+        );
+
+        let ref_passes: Vec<_> = calls
+            .iter()
+            .filter(|argv| argv.iter().any(|arg| arg == "for-each-ref"))
+            .collect();
+        assert_eq!(ref_passes.len(), 1, "one ref pass per page: {calls:?}");
+        for prefix in ["refs/heads/", "refs/remotes/", "refs/tags/"] {
+            assert!(
+                ref_passes[0].iter().any(|arg| arg == prefix),
+                "for-each-ref restricted to {prefix}: {:?}",
+                ref_passes[0]
+            );
+        }
+        assert!(
+            !ref_passes[0].iter().any(|arg| {
+                arg.starts_with("refs/")
+                    && !["refs/heads/", "refs/remotes/", "refs/tags/"].contains(&arg.as_str())
+            }),
+            "unexpected ref namespace: {:?}",
+            ref_passes[0]
+        );
+
+        // Decoration parity: all four badge kinds are still on the page.
+        let decorations = page.decorations.get(&head).expect("head decorations");
+        assert!(decorations.iter().any(|d| matches!(d, Decoration::Head)));
+        assert!(decorations
+            .iter()
+            .any(|d| matches!(d, Decoration::LocalBranch { name, upstream }
+                if name == "main" && upstream.as_deref() == Some("origin/main"))));
+        assert!(decorations
+            .iter()
+            .any(|d| matches!(d, Decoration::RemoteBranch { .. })));
+        assert!(decorations
+            .iter()
+            .any(|d| matches!(d, Decoration::Tag { name, .. } if name == "v1")));
+
+        // Other callers still get the full metadata pass.
+        let recorder = crate::util::git_call_log::Recorder::start();
+        let _ = git_repo.build_ref_index().expect("full ref index");
+        let full_calls = recorder.calls();
+        drop(recorder);
+        assert!(
+            full_calls
+                .iter()
+                .any(|argv| argv.iter().any(|arg| arg == "--merged")),
+            "full loader must still prove merges: {full_calls:?}"
+        );
+        let full_pass = full_calls
+            .iter()
+            .find(|argv| argv.iter().any(|arg| arg.contains("upstream:track")))
+            .expect("full loader must request upstream tracking");
+        for prefix in ["refs/heads/", "refs/remotes/", "refs/tags/"] {
+            assert!(
+                full_pass.iter().any(|arg| arg == prefix),
+                "full for-each-ref restricted to {prefix}: {full_pass:?}"
+            );
+        }
     }
 }

@@ -101,7 +101,11 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
   const closeRef = React.useRef<HTMLButtonElement | null>(null);
   const previousFocus = React.useRef<HTMLElement | null>(null);
   const initialAppliedRef = React.useRef(false);
-  const requestRef = React.useRef(0);
+  // Per-path counters keep a slow File A from blocking File B (or cancelling
+  // File B's result), while `allRequestRef` keeps "All files" independent of
+  // single-file clicks (GIT-64 review).
+  const pathRequestRef = React.useRef<Map<string, number>>(new Map());
+  const allRequestRef = React.useRef(0);
   const loadPatchRef = React.useRef<(summary: FileDiffSummary) => Promise<void>>(async () => {});
 
   const safeFiles = React.useMemo(() => (Array.isArray(files) ? files : []), [files]);
@@ -110,7 +114,8 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
     if (!open) return;
     previousFocus.current = document.activeElement as HTMLElement | null;
     initialAppliedRef.current = false;
-    requestRef.current += 1;
+    pathRequestRef.current.clear();
+    allRequestRef.current += 1;
     setFilter('');
     setCollapsed(new Set());
     setSelectedPath(null);
@@ -129,7 +134,8 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
   const loadPatch = React.useCallback(
     async (summary: FileDiffSummary): Promise<void> => {
       if (!source || patches[summary.path] || loadingPaths.has(summary.path)) return;
-      const requestId = ++requestRef.current;
+      const requestId = (pathRequestRef.current.get(summary.path) ?? 0) + 1;
+      pathRequestRef.current.set(summary.path, requestId);
       setLoadingPaths((previous) => new Set(previous).add(summary.path));
       setErrors((previous) => ({ ...previous, [summary.path]: '' }));
       try {
@@ -142,16 +148,19 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
                 summary.path,
                 summary.oldPath,
               );
-        if (requestId !== requestRef.current) return;
+        if (requestId !== pathRequestRef.current.get(summary.path)) return;
         setPatches((previous) => ({
           ...previous,
           [summary.path]: patch ?? placeholderFile(summary),
         }));
       } catch (reason) {
-        if (requestId !== requestRef.current) return;
+        if (requestId !== pathRequestRef.current.get(summary.path)) return;
         setErrors((previous) => ({ ...previous, [summary.path]: formatError(reason) }));
       } finally {
-        if (requestId === requestRef.current) {
+        // A newer request for a *different* path must not leave this path's
+        // spinner active forever; only a newer request for this same path
+        // (after a close/reopen) may skip the cleanup.
+        if (requestId === pathRequestRef.current.get(summary.path)) {
           setLoadingPaths((previous) => {
             const next = new Set(previous);
             next.delete(summary.path);
@@ -169,14 +178,18 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
   React.useEffect(() => {
     if (!open || initialAppliedRef.current || loading || safeFiles.length === 0) return;
     initialAppliedRef.current = true;
-    const initial = initialPath ? safeFiles.find((file) => file.path === initialPath) : undefined;
+    // Without a requested path, focus the first file rather than opening on
+    // the "nothing loaded yet" empty state.
+    const initial = initialPath
+      ? safeFiles.find((file) => file.path === initialPath)
+      : safeFiles[0];
     setSelectedPath(initial?.path ?? null);
     if (initial) void loadPatchRef.current(initial);
   }, [open, loading, initialPath, safeFiles]);
 
   const loadAll = React.useCallback(async (): Promise<void> => {
     if (!source || allPatches || allLoading) return;
-    const requestId = ++requestRef.current;
+    const requestId = ++allRequestRef.current;
     setAllLoading(true);
     setAllError(null);
     try {
@@ -184,11 +197,11 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
         source.kind === 'commit'
           ? await getCommitDiff(source.repoPath, source.hash)
           : await getWorkingDiff(source.repoPath, source.staged);
-      if (requestId === requestRef.current) setAllPatches(all ?? []);
+      if (requestId === allRequestRef.current) setAllPatches(all ?? []);
     } catch (reason) {
-      if (requestId === requestRef.current) setAllError(formatError(reason));
+      if (requestId === allRequestRef.current) setAllError(formatError(reason));
     } finally {
-      if (requestId === requestRef.current) setAllLoading(false);
+      if (requestId === allRequestRef.current) setAllLoading(false);
     }
   }, [source, allPatches, allLoading]);
   const loadAllRef = React.useRef(loadAll);
@@ -212,10 +225,12 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
   const visibleFiles = React.useMemo(() => {
     if (selectedPath) {
       if (!matchingPaths.has(selectedPath)) return [];
-      const fromAll = allPatches?.find((file) => file.path === selectedPath);
-      if (fromAll) return [fromAll];
+      // A lazily fetched single-file patch is authoritative: `allPatches`
+      // may be a truncated stub from the capped full-diff endpoint.
       const patch = patches[selectedPath];
-      return patch ? [patch] : [];
+      if (patch) return [patch];
+      const fromAll = allPatches?.find((file) => file.path === selectedPath);
+      return fromAll ? [fromAll] : [];
     }
     const loaded = allPatches ?? Object.values(patches);
     return loaded.filter((file) => matchingPaths.has(file.path));
@@ -408,14 +423,16 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
                   : 'No patch is available for this file.'}
               </div>
             )}
-            <DiffView
-              files={visibleFiles}
-              loading={mainLoading}
-              repoPath={repoPath}
-              fileId={(_file, index) => fileId(index)}
-              collapsedPaths={collapsed}
-              onToggleCollapse={toggleCollapse}
-            />
+            {(mainLoading || visibleFiles.length > 0) && (
+              <DiffView
+                files={visibleFiles}
+                loading={mainLoading}
+                repoPath={repoPath}
+                fileId={(_file, index) => fileId(index)}
+                collapsedPaths={collapsed}
+                onToggleCollapse={toggleCollapse}
+              />
+            )}
           </main>
         </div>
       </div>

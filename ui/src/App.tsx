@@ -23,7 +23,7 @@ import { TopBar, type SyncOperation } from './components/TopBar';
 import { Sidebar } from './components/Sidebar';
 import { Timeline } from './components/Timeline';
 import { Inspector } from './components/Inspector';
-import { countFileChanges, DiffView } from './components/DiffView';
+import { DiffView } from './components/DiffView';
 import { StagingPanel } from './components/StagingPanel';
 import { CommitComposer } from './components/CommitComposer';
 import { EmptyState } from './components/EmptyState';
@@ -90,19 +90,6 @@ function snapshotFrom(value: unknown): RepoSnapshot | null {
   return null;
 }
 
-/** Full FileDiffs -> lightweight summaries for the lazy full-diff modal. */
-function toSummary(file: FileDiff): FileDiffSummary {
-  const { additions, deletions } = countFileChanges(file);
-  return {
-    path: file.path,
-    oldPath: file.oldPath,
-    status: file.status,
-    additions,
-    deletions,
-    isBinary: file.isBinary,
-  };
-}
-
 /* ---------- Branch dialogs (GIT-37) ---------- */
 type DeleteStep = 'confirm' | 'force' | 'remote';
 
@@ -110,6 +97,8 @@ interface DeleteDialogState {
   /** Always the local branch name, never a remote-qualified name. */
   target: string;
   unmerged: number;
+  /** An unborn/orphan HEAD can be unmerged with zero commits to count. */
+  isMerged: boolean;
   hasRemote: boolean;
   force: boolean;
   step: DeleteStep;
@@ -378,15 +367,14 @@ export default function App() {
   const workingStaged = effectiveSelection?.staged ?? (status ? status.staged.length > 0 : true);
   const visibleWorkingDiff = useMemo(
     () =>
-      showAllWorkingFiles || !effectiveSelection
+      showAllWorkingFiles
         ? workingDiff
         : selectedPatch
           ? [selectedPatch]
           : [],
-    [workingDiff, showAllWorkingFiles, effectiveSelection, selectedPatch],
+    [workingDiff, showAllWorkingFiles, selectedPatch],
   );
-  const changesLoading =
-    showAllWorkingFiles || !effectiveSelection ? diffLoading : selectedPatchLoading;
+  const changesLoading = showAllWorkingFiles ? diffLoading : selectedPatchLoading;
 
   // Persist sidebar widths across sessions through the host (localStorage in
   // Tauri, webview state in VS Code).
@@ -455,13 +443,17 @@ export default function App() {
   }, [activeTabId, repoPath]);
 
   useEffect(() => {
-    if (selectedWorkingFile && !effectiveSelection) {
+    // A background refresh briefly has no status (it is fetched separately).
+    // Keep the user's file selection until a real status is available to
+    // validate it against; the repo/tab-switch effect above resets it when the
+    // repository actually changes.
+    if (selectedWorkingFile && status && !effectiveSelection) {
       workingFileRequestRef.current += 1;
       setSelectedWorkingFile(null);
       setShowAllWorkingFiles(false);
       setSelectedPatch(null);
     }
-  }, [selectedWorkingFile, effectiveSelection]);
+  }, [selectedWorkingFile, effectiveSelection, status]);
 
   // Full working-tree diff is loaded ONLY for the explicit "All files" view.
   // `snapshot` is replaced on every refresh, so a visible all-files view is
@@ -469,7 +461,8 @@ export default function App() {
   useEffect(() => {
     if (rightTab !== 'changes' || !repoPath || !showAllWorkingFiles) {
       setDiffLoading(false);
-      if (!repoPath) setWorkingDiff([]);
+      // Never leave a stale "All files" diff behind for a selected-file view.
+      setWorkingDiff([]);
       return;
     }
     let cancelled = false;
@@ -501,6 +494,49 @@ export default function App() {
     pushToast,
   ]);
 
+  // The selected file's patch must follow status/snapshot refreshes, not just
+  // the original click: a partially staged file can change while it stays in
+  // the same bucket, and `snapshot` is replaced on every refresh (GIT-63).
+  // `snapshot` replaces `status`, so `status` is listed for clarity only.
+  useEffect(() => {
+    const requestId = ++workingFileRequestRef.current;
+    if (
+      rightTab !== 'changes' ||
+      !repoPath ||
+      !status ||
+      !effectiveSelection ||
+      showAllWorkingFiles
+    ) {
+      setSelectedPatch(null);
+      setSelectedPatchLoading(false);
+      return;
+    }
+    const { path: filePath, staged, oldPath } = effectiveSelection;
+    setSelectedPatch(null);
+    setSelectedPatchLoading(true);
+    api
+      .getWorkingFileDiff(repoPath, staged, filePath, oldPath)
+      .then((file) => {
+        if (requestId === workingFileRequestRef.current) setSelectedPatch(file);
+      })
+      .catch((error: unknown) => {
+        if (requestId !== workingFileRequestRef.current) return;
+        setSelectedPatch(null);
+        pushToast('error', errorMessage(error), errorDetails(error));
+      })
+      .finally(() => {
+        if (requestId === workingFileRequestRef.current) setSelectedPatchLoading(false);
+      });
+  }, [
+    rightTab,
+    repoPath,
+    effectiveSelection,
+    showAllWorkingFiles,
+    snapshot,
+    status,
+    pushToast,
+  ]);
+
   const runMutation = useCallback(
     async (action: (path: string) => Promise<unknown>, success?: string): Promise<boolean> => {
       if (!repoPath) return false;
@@ -512,12 +548,12 @@ export default function App() {
         const result = await action(originPath);
         if (isWorkingTreeStatus(result)) {
           // Staging touched only the index: merge status, keep the snapshot.
-          applyStatus(originTabId, result);
+          applyStatus(originTabId, result, originPath);
         } else {
           const snap = snapshotFrom(result);
           if (snap) {
             // One snapshot was computed by the backend — use it directly.
-            applySnapshot(originTabId, snap);
+            applySnapshot(originTabId, snap, originPath);
           } else {
             // Void / OperationResult: exactly one scoped refresh, never two.
             await refreshTab(originTabId);
@@ -598,11 +634,15 @@ export default function App() {
 
   const handleCommit = useCallback(
     async (summary: string, description: string): Promise<boolean> => {
-      // Block duplicate submissions and commits during conflict resolution.
-      // The composer disables its button for these cases too; this guard keeps
-      // the invariant even if the handler is invoked another way.
+      // Block duplicate submissions, conflict resolution, and commits while
+      // working-tree status is still loading. The composer keeps its inputs
+      // enabled during that window, so this handler is the submission guard.
+      // The composer disables its button for these cases too; this keeps the
+      // invariant even if the handler is invoked another way.
       const tabId = activeTabId;
-      if (commitInFlight.current[tabId] || !repoPath || hasConflicts) return false;
+      if (commitInFlight.current[tabId] || !repoPath || hasConflicts || statusLoading) {
+        return false;
+      }
       commitInFlight.current[tabId] = true;
       setCommittingTabs((prev) => ({ ...prev, [tabId]: true }));
       try {
@@ -615,7 +655,7 @@ export default function App() {
         setCommittingTabs((prev) => ({ ...prev, [tabId]: false }));
       }
     },
-    [repoPath, activeTabId, hasConflicts, runMutation],
+    [repoPath, activeTabId, hasConflicts, statusLoading, runMutation],
   );
 
   // Every remote sync captures its originating tab and path before the IPC
@@ -635,7 +675,7 @@ export default function App() {
       try {
         const result = await call(originPath);
         const snap = snapshotFrom(result);
-        if (snap) applySnapshot(originTabId, snap);
+        if (snap) applySnapshot(originTabId, snap, originPath);
         else await refreshTab(originTabId); // one scoped refresh only
         pushToast('success', success);
       } catch (error) {
@@ -726,12 +766,19 @@ export default function App() {
           setDeleteDialog({
             target: info?.name || target,
             unmerged: info?.unmergedCount ?? 0,
+            isMerged: info?.isMerged ?? true,
             hasRemote: !!info?.hasRemote,
             force: false,
             step: 'confirm',
           });
         } catch (error) {
-          if (requestId !== deleteRequestRef.current) return;
+          if (
+            requestId !== deleteRequestRef.current ||
+            activeTabIdRef.current !== originTabId ||
+            repoPathRef.current !== originPath
+          ) {
+            return;
+          }
           pushToast('error', errorMessage(error), errorDetails(error));
         }
       })();
@@ -757,7 +804,9 @@ export default function App() {
     if (!dialog) return;
     const force = dialog.force || dialog.step === 'force';
 
-    if (dialog.step === 'confirm' && dialog.unmerged > 0) {
+    // An unborn/orphan HEAD may report zero unmerged commits yet still be
+    // unmerged — it must not bypass the force-delete confirmation.
+    if (dialog.step === 'confirm' && (!dialog.isMerged || dialog.unmerged > 0)) {
       setDeleteDialog({ ...dialog, step: 'force' });
       return;
     }
@@ -781,32 +830,13 @@ export default function App() {
     finishDelete(force, false);
   }, [deleteDialog, finishDelete]);
 
-  // A StagingPanel click loads only that file: never the whole working tree,
-  // and never a scan of all untracked files on the backend (GIT-64).
-  const handleSelectFile = useCallback(
-    (path: string, staged: boolean, oldPath: string | null) => {
-      setSelectedWorkingFile({ path, staged, oldPath });
-      setShowAllWorkingFiles(false);
-      if (!repoPath) return;
-      const requestId = ++workingFileRequestRef.current;
-      setSelectedPatch(null);
-      setSelectedPatchLoading(true);
-      api
-        .getWorkingFileDiff(repoPath, staged, path, oldPath)
-        .then((file) => {
-          if (requestId === workingFileRequestRef.current) setSelectedPatch(file);
-        })
-        .catch((error: unknown) => {
-          if (requestId !== workingFileRequestRef.current) return;
-          setSelectedPatch(null);
-          pushToast('error', errorMessage(error), errorDetails(error));
-        })
-        .finally(() => {
-          if (requestId === workingFileRequestRef.current) setSelectedPatchLoading(false);
-        });
-    },
-    [repoPath, pushToast],
-  );
+  // A StagingPanel click selects only that file: the effect above fetches one
+  // patch, never the whole working tree or a scan of all untracked files
+  // (GIT-64).
+  const handleSelectFile = useCallback((path: string, staged: boolean, oldPath: string | null) => {
+    setSelectedWorkingFile({ path, staged, oldPath });
+    setShowAllWorkingFiles(false);
+  }, []);
 
   // The Inspector already loaded this commit's summaries — reuse them so the
   // modal can open focused with no loading flash and fetch patches itself.
@@ -822,27 +852,26 @@ export default function App() {
   );
 
   const openWorkingDiff = useCallback(() => {
-    if (!repoPath) return;
-    const requestId = ++fullDiffRequestRef.current;
+    if (!repoPath || !status) return;
+    fullDiffRequestRef.current += 1;
+    // Build the summary list from the status snapshot already in memory.
+    // The modal fetches only the patches the user asks for; eagerly calling
+    // getWorkingDiff here would compute every hunk only to throw it away.
+    const changes = workingStaged ? status.staged : [...status.unstaged, ...status.untracked];
     setFullDiff({ kind: 'working' });
-    setFullDiffFiles([]);
+    setFullDiffFiles(
+      changes.map((file) => ({
+        path: file.path,
+        oldPath: file.oldPath,
+        status: file.status,
+        additions: 0,
+        deletions: 0,
+        isBinary: false,
+      })),
+    );
     setFullDiffInitialPath(effectiveSelection?.path ?? null);
-    setFullDiffLoading(true);
-    // Explicit action only: the full endpoint is capped by git-core.
-    api
-      .getWorkingDiff(repoPath, workingStaged)
-      .then((files) => {
-        if (requestId !== fullDiffRequestRef.current) return;
-        setFullDiffFiles((files ?? []).map(toSummary));
-        setFullDiffLoading(false);
-      })
-      .catch((error: unknown) => {
-        if (requestId !== fullDiffRequestRef.current) return;
-        setFullDiffFiles([]);
-        setFullDiffLoading(false);
-        pushToast('error', errorMessage(error), errorDetails(error));
-      });
-  }, [repoPath, workingStaged, effectiveSelection?.path, pushToast]);
+    setFullDiffLoading(false);
+  }, [repoPath, status, workingStaged, effectiveSelection?.path]);
 
   const closeFullDiff = useCallback(() => {
     fullDiffRequestRef.current += 1;

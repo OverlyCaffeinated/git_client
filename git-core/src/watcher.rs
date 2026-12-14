@@ -22,13 +22,17 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use crate::error::Result;
 use crate::util::run_git_text;
 
-/// Git directories resolved on the first fingerprint for a repository path.
-/// A linked worktree has a *private* git dir (`HEAD`, `index`, active ref) and
-/// a *shared* common dir (`packed-refs`, `refs/`), so both are retained.
+/// Git directories and canonical work-tree root resolved on the first
+/// fingerprint for a repository path. A linked worktree has a *private* git dir
+/// (`HEAD`, `index`, active ref) and a *shared* common dir (`packed-refs`,
+/// `refs/`), so both are retained. The root is cached alongside them so a
+/// steady-state `check_external_changes` poll never re-runs `GitRepo::open`'s
+/// two `git rev-parse` subprocesses just to learn which watcher key to observe.
 #[derive(Clone)]
 struct ResolvedDirs {
     git_dir: PathBuf,
     common_dir: PathBuf,
+    root: PathBuf,
 }
 
 /// Process-wide resolution cache. Hosts construct a fresh `RepoWatcher` for
@@ -59,6 +63,10 @@ fn resolve_dirs(path: &Path) -> Result<ResolvedDirs> {
         }
     }
 
+    // Cache miss: this is the only point that pays for subprocess-based
+    // resolution. `GitRepo::open` supplies the canonical work-tree root; the
+    // git dirs come from `git rev-parse` so linked worktrees resolve correctly.
+    let root = crate::GitRepo::open(path)?.root().to_path_buf();
     let git_dir_text = run_git_text(path, ["rev-parse", "--absolute-git-dir"])?;
     let git_dir = PathBuf::from(git_dir_text);
     let common_dir_text = run_git_text(path, ["rev-parse", "--git-common-dir"])?;
@@ -66,6 +74,7 @@ fn resolve_dirs(path: &Path) -> Result<ResolvedDirs> {
     let dirs = ResolvedDirs {
         git_dir,
         common_dir,
+        root,
     };
     let mut cache = git_dir_cache().lock().unwrap_or_else(|e| e.into_inner());
     if cache.len() >= MAX_RESOLVED_DIRS {
@@ -103,42 +112,7 @@ impl RepoWatcher {
     /// shared common dir: commits/amends hit the active branch ref while
     /// branches created elsewhere hit the common `refs/` directory mtimes.
     pub fn fingerprint(&self) -> Result<String> {
-        let ResolvedDirs {
-            git_dir,
-            common_dir,
-        } = resolve_dirs(&self.path)?;
-
-        let mut hasher = DefaultHasher::new();
-        // Keep watches on distinct git dirs (including separate worktrees)
-        // from sharing a fingerprint purely by coincidence of metadata.
-        git_dir.to_string_lossy().hash(&mut hasher);
-
-        let head = git_dir.join("HEAD");
-        hash_file(&mut hasher, &head, true);
-        hash_file(&mut hasher, &git_dir.join("index"), false);
-        hash_file(&mut hasher, &common_dir.join("packed-refs"), false);
-
-        // A commit/amend rewrites only the tiny loose ref file that HEAD names,
-        // leaving directory mtimes untouched — hash that file's contents too.
-        if let Some(branch_ref) = symbolic_ref(&head) {
-            branch_ref.to_string_lossy().hash(&mut hasher);
-            hash_file(&mut hasher, &git_dir.join(&branch_ref), true);
-            if !same_dir(&git_dir, &common_dir) {
-                hash_file(&mut hasher, &common_dir.join(&branch_ref), true);
-            }
-        }
-
-        hash_ref_dirs(&mut hasher, &git_dir);
-
-        // For an ordinary repository the common dir *is* the git dir (git
-        // reports it as a relative `.git`), so avoid hashing it twice.
-        if !same_dir(&git_dir, &common_dir) {
-            "shared-common-dir".hash(&mut hasher);
-            common_dir.to_string_lossy().hash(&mut hasher);
-            hash_ref_dirs(&mut hasher, &common_dir);
-        }
-
-        Ok(format!("{:016x}", hasher.finish()))
+        Ok(fingerprint_from(&resolve_dirs(&self.path)?))
     }
 
     /// Baseline recorded by the last successful `mark_clean()`, if any.
@@ -174,6 +148,60 @@ impl RepoWatcher {
         self.last_fingerprint = Some(self.fingerprint()?);
         Ok(())
     }
+}
+
+/// Resolve a repository's canonical root and its current fingerprint together.
+///
+/// Both hosts call this from `check_external_changes` instead of opening the
+/// repo first: the root and git dirs are cached after the first call for a path,
+/// so steady-state polls spawn **no** `git rev-parse` subprocesses. Resolution
+/// (via `GitRepo::open`) only happens on a cache miss or after the repository's
+/// `HEAD` disappears (it was moved or removed).
+pub fn root_and_fingerprint(path: &Path) -> Result<(PathBuf, String)> {
+    let dirs = resolve_dirs(path)?;
+    let root = dirs.root.clone();
+    Ok((root, fingerprint_from(&dirs)))
+}
+
+/// Hash the git state covered by a fingerprint, given already-resolved dirs.
+fn fingerprint_from(dirs: &ResolvedDirs) -> String {
+    let ResolvedDirs {
+        git_dir,
+        common_dir,
+        ..
+    } = dirs;
+
+    let mut hasher = DefaultHasher::new();
+    // Keep watches on distinct git dirs (including separate worktrees)
+    // from sharing a fingerprint purely by coincidence of metadata.
+    git_dir.to_string_lossy().hash(&mut hasher);
+
+    let head = git_dir.join("HEAD");
+    hash_file(&mut hasher, &head, true);
+    hash_file(&mut hasher, &git_dir.join("index"), false);
+    hash_file(&mut hasher, &common_dir.join("packed-refs"), false);
+
+    // A commit/amend rewrites only the tiny loose ref file that HEAD names,
+    // leaving directory mtimes untouched — hash that file's contents too.
+    if let Some(branch_ref) = symbolic_ref(&head) {
+        branch_ref.to_string_lossy().hash(&mut hasher);
+        hash_file(&mut hasher, &git_dir.join(&branch_ref), true);
+        if !same_dir(&git_dir, &common_dir) {
+            hash_file(&mut hasher, &common_dir.join(&branch_ref), true);
+        }
+    }
+
+    hash_ref_dirs(&mut hasher, &git_dir);
+
+    // For an ordinary repository the common dir *is* the git dir (git
+    // reports it as a relative `.git`), so avoid hashing it twice.
+    if !same_dir(&git_dir, &common_dir) {
+        "shared-common-dir".hash(&mut hasher);
+        common_dir.to_string_lossy().hash(&mut hasher);
+        hash_ref_dirs(&mut hasher, &common_dir);
+    }
+
+    format!("{:016x}", hasher.finish())
 }
 
 /// At most this many watchers are kept alive; entries are evicted by age and
@@ -280,17 +308,29 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Cap for files whose *contents* are hashed. Refs and HEAD are tiny; a
+/// corrupt or malicious target must never make us read an unbounded file.
+const MAX_HASHED_FILE_BYTES: u64 = 4096;
+
 /// Hash a single file's existence, size, modification time and optionally its
 /// contents. Missing/unreadable files hash a stable sentinel instead of
 /// failing: an unborn repository simply has no `index` or `packed-refs` yet.
+/// Contents are read only for a real regular file (never a symlink/FIFO) and
+/// only within [`MAX_HASHED_FILE_BYTES`], so a hostile ref target cannot make
+/// us follow a link or stream an arbitrarily large file.
 fn hash_file(hasher: &mut DefaultHasher, path: &Path, include_contents: bool) {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            meta.is_file().hash(hasher);
+            let is_file = meta.is_file();
+            is_file.hash(hasher);
             hash_metadata(hasher, &meta);
             if include_contents {
-                if let Ok(bytes) = fs::read(path) {
-                    bytes.hash(hasher);
+                if is_file && meta.len() <= MAX_HASHED_FILE_BYTES {
+                    if let Ok(bytes) = fs::read(path) {
+                        bytes.hash(hasher);
+                    } else {
+                        (-1i64).hash(hasher);
+                    }
                 } else {
                     (-1i64).hash(hasher);
                 }
@@ -315,8 +355,9 @@ fn hash_metadata(hasher: &mut DefaultHasher, meta: &fs::Metadata) {
 }
 
 /// Return the ref path (`refs/heads/main`) a symbolic HEAD points at. Refuse
-/// absolute paths and `..` segments so a corrupted HEAD cannot make us read
-/// outside the git dir.
+/// anything that could escape the git dir: Windows separators/prefixes,
+/// absolute/rooted paths and `..` components. A valid ref is exactly a
+/// slash-separated list of normal components starting with `refs/`.
 fn symbolic_ref(head: &Path) -> Option<PathBuf> {
     let bytes = fs::read(head).ok()?;
     let text = String::from_utf8_lossy(&bytes);
@@ -324,8 +365,11 @@ fn symbolic_ref(head: &Path) -> Option<PathBuf> {
     if value.is_empty()
         || value.contains('\n')
         || value.contains('\r')
-        || Path::new(value).is_absolute()
-        || value.split('/').any(|part| part == "..")
+        || value.contains('\\')
+        || !value.starts_with("refs/")
+        || !Path::new(value)
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
     {
         return None;
     }
@@ -344,6 +388,28 @@ fn hash_ref_dirs(hasher: &mut DefaultHasher, git_dir: &Path) {
     for relative in ["refs", "refs/heads", "refs/remotes", "refs/tags"] {
         hash_file(hasher, &git_dir.join(relative), false);
     }
+
+    // `git fetch` writes `refs/remotes/<remote>/*`, which only bumps the mtime
+    // of the `<remote>` subdirectory. Hash those explicitly *before* the shared
+    // budget: with >=256 loose local branches a sorted DFS of `refs/` would
+    // spend its whole budget inside `refs/heads` and never reach `remotes`.
+    let remotes = git_dir.join("refs").join("remotes");
+    if let Ok(entries) = fs::read_dir(&remotes) {
+        let mut remote_dirs: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| fs::symlink_metadata(path).map(|meta| meta.is_dir()).unwrap_or(false))
+            .collect();
+        remote_dirs.sort();
+        for path in remote_dirs {
+            let relative = path.strip_prefix(git_dir).unwrap_or(&path);
+            relative.to_string_lossy().hash(hasher);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) => hash_metadata(hasher, &meta),
+                Err(_) => (-1i64).hash(hasher),
+            }
+        }
+    }
+
     let mut budget = REF_SCAN_BUDGET;
     hash_ref_tree_bounded(hasher, git_dir, &git_dir.join("refs"), &mut budget);
 }
@@ -489,6 +555,11 @@ mod tests {
                 fs::canonicalize(&dirs.git_dir).expect("canonical git dir"),
                 "ordinary repo shares its git dir"
             );
+            assert_eq!(
+                fs::canonicalize(&dirs.root).expect("canonical root"),
+                fs::canonicalize(&path).expect("canonical repo path"),
+                "canonical work-tree root is cached alongside the git dirs"
+            );
         }
 
         // A brand-new watcher (exactly what a steady-state poll constructs)
@@ -499,6 +570,14 @@ mod tests {
                 .expect("cached fingerprint"),
             first
         );
+        // The helper both hosts use on every poll returns the same cached
+        // root/fingerprint without opening the repo again.
+        let (root, fingerprint) = root_and_fingerprint(&path).expect("root and fingerprint");
+        assert_eq!(
+            fs::canonicalize(&root).expect("canonical returned root"),
+            fs::canonicalize(&path).expect("canonical repo path")
+        );
+        assert_eq!(fingerprint, first);
 
         // Thousands of loose refs must not turn the fingerprint into a full
         // recursive read of `refs/`: hashing stays fast and bounded.
@@ -640,6 +719,113 @@ mod tests {
         );
         fs::remove_dir_all(&main).ok();
         fs::remove_dir_all(&worktree).ok();
+    }
+
+    #[test]
+    fn fingerprint_detects_fetch_with_many_loose_local_branches() {
+        let path = temp_dir("remote-budget");
+        git(&path, &["init", "-q", "-b", "main"]);
+        commit(&path, "a.txt", "a\n");
+
+        // Exhaust the shared DFS budget entirely inside refs/heads.
+        let heads = path.join(".git").join("refs").join("heads");
+        for i in 0..(REF_SCAN_BUDGET + 10) {
+            fs::write(
+                heads.join(format!("local-{i:04}")),
+                format!("000000000000000000000000000000000000{i:04}\n"),
+            )
+            .expect("write loose local ref");
+        }
+
+        let mut watcher = RepoWatcher::new(&path);
+        watcher.mark_clean().expect("mark clean");
+        assert!(!watcher.changed().expect("unchanged"));
+
+        // Simulate `git fetch` writing refs/remotes/origin/main: only the
+        // `origin` subdirectory mtime changes, and the general DFS never
+        // reaches it because refs/heads consumed the whole budget.
+        let origin = path
+            .join(".git")
+            .join("refs")
+            .join("remotes")
+            .join("origin");
+        fs::create_dir_all(&origin).expect("create remote ref dir");
+        fs::write(
+            origin.join("main"),
+            "1111111111111111111111111111111111111111\n",
+        )
+        .expect("write remote ref");
+        assert!(
+            watcher.changed().expect("fetch detected"),
+            "fetch must be visible even with >=256 loose local branches"
+        );
+
+        fs::remove_dir_all(&path).ok();
+    }
+
+    #[test]
+    fn symbolic_ref_rejects_escaping_paths() {
+        let dir = temp_dir("symbolic-ref");
+        let head = dir.join("HEAD");
+        for value in [
+            "ref: ../../etc/passwd\n",
+            "ref: ..\\..\\outside\n",
+            "ref: C:foo\n",
+            "ref: \\foo\n",
+            "ref: /etc/passwd\n",
+            "ref: heads/main\n",
+            "ref: refs/../heads/main\n",
+            "ref: refs\\heads\\main\n",
+        ] {
+            fs::write(&head, value).expect("write HEAD");
+            assert_eq!(symbolic_ref(&head), None, "rejected value: {value:?}");
+        }
+        fs::write(&head, "ref: refs/heads/main\n").expect("write valid HEAD");
+        assert_eq!(
+            symbolic_ref(&head),
+            Some(PathBuf::from("refs/heads/main"))
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hash_file_never_follows_symlinks_or_reads_huge_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir("hash-file");
+        let target = dir.join("target");
+        fs::write(&target, "secret").expect("write target");
+        let link = dir.join("link");
+        symlink(&target, &link).expect("symlink");
+
+        let mut linked = DefaultHasher::new();
+        let mut regular = DefaultHasher::new();
+        hash_file(&mut linked, &link, true);
+        hash_file(&mut regular, &target, true);
+        assert_ne!(
+            format!("{:016x}", linked.finish()),
+            format!("{:016x}", regular.finish()),
+            "a symlink must never be read as if it were the target ref"
+        );
+
+        let big = dir.join("big");
+        fs::write(&big, vec![b'x'; (MAX_HASHED_FILE_BYTES + 1) as usize]).expect("write big file");
+        let mut big_hasher = DefaultHasher::new();
+        hash_file(&mut big_hasher, &big, true);
+        // Only metadata plus the "no contents" sentinel is hashed for an
+        // oversized file; its bytes are never read.
+        let mut expected = DefaultHasher::new();
+        true.hash(&mut expected);
+        hash_metadata(&mut expected, &fs::symlink_metadata(&big).expect("metadata"));
+        (-1i64).hash(&mut expected);
+        assert_eq!(
+            format!("{:016x}", big_hasher.finish()),
+            format!("{:016x}", expected.finish()),
+            "oversized files must not have their contents read"
+        );
+
+        fs::remove_dir_all(&dir).ok();
     }
 
     /// Lifecycle tests for the shared `WatcherState` (GIT-53). They use fake

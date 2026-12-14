@@ -309,9 +309,9 @@ actionable messages; pull merge/rebase conflicts map to
 ### Tauri commands (`src-tauri/src/commands.rs`, registered in `src-tauri/src/lib.rs`)
 
 ```rust
-async fn fetch_remote(path: String, state: State<_, WatcherState>) -> Result<RepoSnapshot>;
-async fn pull_remote(path: String, state: State<_, WatcherState>) -> Result<RepoSnapshot>;
-async fn push_remote(path: String, state: State<_, WatcherState>) -> Result<RepoSnapshot>;
+async fn fetch_remote(path: String, state: State<_, WatcherState>) -> Result<()>;
+async fn pull_remote(path: String, state: State<_, WatcherState>) -> Result<()>;
+async fn push_remote(path: String, state: State<_, WatcherState>) -> Result<()>;
 ```
 
 Each uses `blocking_with_clean`: the network I/O runs on the blocking pool and
@@ -322,9 +322,9 @@ refresh (GIT-63).
 ### Frontend (`ui/src/api.ts`)
 
 ```ts
-fetchRemote(path: string): Promise<RepoSnapshot>  // invoke('fetch_remote', { path })
-pullRemote(path: string): Promise<RepoSnapshot>   // invoke('pull_remote', { path })
-pushRemote(path: string): Promise<RepoSnapshot>   // invoke('push_remote', { path })
+fetchRemote(path: string): Promise<void>  // invoke('fetch_remote', { path })
+pullRemote(path: string): Promise<void>   // invoke('pull_remote', { path })
+pushRemote(path: string): Promise<void>   // invoke('push_remote', { path })
 ```
 
 ## Dual-host architecture and JSON-RPC wire contract (GIT-53 / GIT-52)
@@ -525,9 +525,12 @@ same preferences through `HostBridge.setStoredValue`, read back on startup.
 Polling touches only the active tab, is suppressed while `document.hidden` or
 the VS Code webview is hidden, and switching tabs runs a single
 `check_external_changes` that reloads only when it reports a real change.
-`RepoWatcher` caches its resolved git/common dirs after the first fingerprint
-and uses a bounded fingerprint (no recursive loose-ref reads), so steady-state
-polls spawn no `git rev-parse` subprocesses.
+`RepoWatcher` caches its canonical root alongside the resolved git/common dirs
+after the first fingerprint and uses a bounded fingerprint (no recursive
+loose-ref reads), so steady-state polls spawn no `git rev-parse` subprocesses.
+On `{ type: 'ready' }` the extension pushes `config` and `visibility` before
+`workspaceFolders` (late subscribers get the same replay order), so auto-opened
+workspace tabs use the configured page size/scope and never poll while hidden.
 
 Webview persistence uses `vscode.getState()`/`setState()` (all UI keys live in
 one state object) because `localStorage` is blocked in VS Code webviews. The

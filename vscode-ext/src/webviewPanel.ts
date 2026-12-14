@@ -269,9 +269,12 @@ export class GitClientPanel {
         return;
       }
       case 'ready': {
-        this.sendWorkspaceFolders();
+        // Settings and visibility must land before workspace folders so
+        // auto-opened tabs use the configured page size/scope and do not poll
+        // while the panel is hidden.
         this.sendConfig();
         this.sendVisibility(this.panel.visible);
+        this.sendWorkspaceFolders();
         return;
       }
       case 'openFileInEditor': {
