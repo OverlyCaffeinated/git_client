@@ -1,7 +1,7 @@
 /** Pure-Node tests for the openFileInEditor containment rule (GIT-57). */
 import assert from 'node:assert/strict';
 import { join, resolve } from 'node:path';
-import { resolveRepoFile } from '../src/pathSafety';
+import { isInsideRealRoot, resolveRepoFile } from '../src/pathSafety';
 
 function main(): void {
   const repo = resolve('/repo');
@@ -53,6 +53,16 @@ function main(): void {
   // A sibling directory that shares the repo name must not pass with a
   // backslash separator either.
   assert.equal(resolveRepoFile('/repo', '..\\repo-secrets\\key'), null);
+
+  // Real-path containment (after realpathSync) rejects symlink escapes even
+  // when the lexical path was fine. The root itself is not a file.
+  assert.equal(isInsideRealRoot(repo, join(repo, 'src/main.ts')), true);
+  assert.equal(isInsideRealRoot(repo, join(repo, 'nested/deep/file.ts')), true);
+  assert.equal(isInsideRealRoot(repo, repo), false);
+  assert.equal(isInsideRealRoot(repo, '/etc/passwd'), false);
+  assert.equal(isInsideRealRoot('/repo', '/repo-secrets/key'), false);
+  assert.equal(isInsideRealRoot('', join(repo, 'file.ts')), false);
+  assert.equal(isInsideRealRoot(repo, ''), false);
 
   console.log('path safety tests passed');
 }

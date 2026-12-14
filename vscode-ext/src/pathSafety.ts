@@ -32,14 +32,33 @@ export function resolveRepoFile(repoPath: string, relativePath: string): string 
   try {
     const root = resolve(rootPath);
     const candidate = resolve(root, filePath);
-    const inside = relative(root, candidate);
-    // `''` is the root itself (not a file); `..` / `..\...` and absolute
-    // results mean the candidate escaped via a symlink-like or odd separator.
-    if (!inside || inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside)) {
-      return null;
-    }
+    if (!isInsideRoot(root, candidate)) return null;
     return candidate;
   } catch {
     return null;
+  }
+}
+
+/** Lexical containment shared by `resolveRepoFile` and the real-path check. */
+function isInsideRoot(root: string, target: string): boolean {
+  const inside = relative(root, target);
+  // `''` is the root itself (not a file); `..` / `..\...` and absolute
+  // results mean the candidate escaped via a symlink-like or odd separator.
+  return !!inside && inside !== '..' && !inside.startsWith(`..${sep}`) && !isAbsolute(inside);
+}
+
+/**
+ * Containment check for paths already resolved through symlinks with
+ * `fs.realpathSync`. This helper is still pure (no filesystem access): the
+ * caller resolves both paths and passes them here. A symlink inside the repo
+ * that points outside it must be rejected even though `resolveRepoFile` would
+ * accept the lexical path.
+ */
+export function isInsideRealRoot(realRoot: string, realTarget: string): boolean {
+  if (typeof realRoot !== 'string' || typeof realTarget !== 'string') return false;
+  try {
+    return isInsideRoot(resolve(realRoot), resolve(realTarget));
+  } catch {
+    return false;
   }
 }

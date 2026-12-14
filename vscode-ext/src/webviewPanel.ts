@@ -12,9 +12,9 @@
  */
 import * as vscode from 'vscode';
 import { randomBytes } from 'node:crypto';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { resolveRepoFile } from './pathSafety';
+import { isInsideRealRoot, resolveRepoFile } from './pathSafety';
 import { RpcClient } from './rpcClient';
 
 const VIEW_TYPE = 'overlyCaffeinatedGit.client';
@@ -259,24 +259,44 @@ export class GitClientPanel {
 
   private async openFile(message: Record<string, unknown>): Promise<void> {
     const { repoPath, relativePath } = message;
+    const refused = `${VIEW_TITLE}: refused to open a file outside the repository.`;
     // Reject traversal (../), absolute paths and malformed messages before any
     // VS Code API call — the webview must only open files inside the repo root.
+    const rootPath = typeof repoPath === 'string' ? repoPath : null;
     const filePath =
-      typeof repoPath === 'string' && typeof relativePath === 'string'
-        ? resolveRepoFile(repoPath, relativePath)
+      rootPath && typeof relativePath === 'string'
+        ? resolveRepoFile(rootPath, relativePath)
         : null;
-    if (!filePath) {
-      void vscode.window.showWarningMessage(
-        `${VIEW_TITLE}: refused to open a file outside the repository.`,
-      );
+    if (!filePath || !rootPath) {
+      void vscode.window.showWarningMessage(refused);
       return;
     }
+
+    // `resolveRepoFile` only checks the lexical path. A symlink inside the repo
+    // can point anywhere on disk, so resolve both sides and compare the real
+    // paths before opening a document. Open the resolved target so the file we
+    // checked is the file VS Code receives.
+    let realTarget: string;
     try {
-      const uri = vscode.Uri.file(filePath);
+      realTarget = realpathSync(filePath);
+      if (!isInsideRealRoot(realpathSync(rootPath), realTarget)) {
+        void vscode.window.showWarningMessage(refused);
+        return;
+      }
+    } catch {
+      void vscode.window.showWarningMessage(refused);
+      return;
+    }
+
+    try {
+      const uri = vscode.Uri.file(realTarget);
       const document = await vscode.workspace.openTextDocument(uri);
       const editor = await vscode.window.showTextDocument(document);
-      if (typeof message.line === 'number' && message.line > 0) {
-        const position = new vscode.Position(message.line - 1, 0);
+      const line = message.line;
+      // A fractional/NaN line would make `Position` throw (e.g. 0.5 -> -0.5).
+      // Only finite, 1-based integers are accepted; floor before converting.
+      if (typeof line === 'number' && Number.isFinite(line) && line >= 1) {
+        const position = new vscode.Position(Math.floor(line) - 1, 0);
         editor.selection = new vscode.Selection(position, position);
         editor.revealRange(new vscode.Range(position, position));
       }

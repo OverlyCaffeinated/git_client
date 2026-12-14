@@ -6,6 +6,10 @@
   "publisher": "overlycaffeinated",
   "private": true,
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/OverlyCaffeinated/git_client.git"
+  },
   "engines": {
     "vscode": "^1.90.0"
   },
