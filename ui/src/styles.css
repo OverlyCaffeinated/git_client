@@ -762,6 +762,9 @@ body.is-resizing * {
 .ref-row--selected { box-shadow: inset 2px 0 0 var(--accent); }
 .ref-row--active .ref-name { font-weight: 650; }
 .ref-row--empty { opacity: 0.55; }
+/* Bare/prunable worktrees are informational only: never suggest they open. */
+.ref-row--disabled { cursor: default; }
+.ref-row--disabled:hover { background: transparent; color: var(--text-muted); }
 .ref-icon { width: 14px; text-align: center; color: var(--accent); font-size: 13px; }
 .ref-name {
   flex: 1;
@@ -783,6 +786,12 @@ body.is-resizing * {
 }
 .ref-badge.ahead { color: var(--green); background: var(--green-soft); }
 .ref-badge.behind { color: var(--amber); background: var(--amber-soft); }
+/* Worktree badges reuse the same semantic tokens so Tauri dark mode and the
+   VS Code light/dark themes stay legible without host-specific rules. */
+.ref-badge--branch { color: var(--accent); background: var(--accent-soft); }
+.ref-badge--open { color: var(--green); background: var(--green-soft); }
+.ref-badge--locked { color: var(--amber); background: var(--amber-soft); }
+.ref-badge--missing { color: var(--red); background: var(--red-soft); }
 
 .row-actions { display: flex; gap: 2px; opacity: 0; transition: opacity .1s ease; }
 .ref-row:hover .row-actions, .ref-row:focus-within .row-actions { opacity: 1; }

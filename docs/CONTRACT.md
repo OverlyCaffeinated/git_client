@@ -223,6 +223,37 @@ interface BranchDeleteInfo {
 `unmergedCount` but no longer spawn a `rev-list` per branch: `unmergedCount`
 is `0` there, and the exact count is served by `get_branch_delete_info`.
 
+### Worktrees on `RepoSnapshot` (GIT-68)
+
+`git-core/src/worktrees.rs` parses `git worktree list --porcelain` (a
+metadata-only read) into `Vec<WorktreeInfo>`. Every snapshot — including
+`includeStatus: false` — carries it, so the list is available to both hosts on
+open and refresh with **no new RPC command and no extra round trip**. The main
+worktree is first; linked worktrees keep Git's deterministic order. Bare and
+prunable entries are reported but the UI never offers to open them.
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeInfo {
+    pub path: String,
+    pub name: String,
+    pub branch: Option<String>,
+    pub head_hash: Option<String>,
+    pub is_current: bool,
+    pub is_main: bool,
+    pub is_detached: bool,
+    pub is_bare: bool,
+    pub is_locked: bool,
+    pub is_prunable: bool,
+}
+```
+
+`ui/src/types.ts` mirrors it as `WorktreeInfo` with camelCase fields
+(`headHash`, `isCurrent`, `isMain`, `isDetached`, `isBare`, `isLocked`,
+`isPrunable`) and `RepoSnapshot.worktrees: WorktreeInfo[]`.
+`scripts/check-contract.mjs` checks this parity in both languages.
+
 ## UI contract (`ui/src/types.ts` + `ui/src/api.ts`, owner: Worker D)
 
 `types.ts` re-declares the camelCase models as TypeScript interfaces with the

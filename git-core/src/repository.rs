@@ -169,6 +169,7 @@ impl GitRepo {
             branches: refs.branches,
             remote_branches: refs.remote_branches,
             tags: refs.tags,
+            worktrees: self.list_worktrees()?,
             status,
             ahead,
             behind,
@@ -361,6 +362,8 @@ mod tests {
             full.status.is_some(),
             "the default snapshot still includes working-tree status"
         );
+        assert_eq!(full.worktrees.len(), 1, "the main worktree travels on snapshots");
+        assert!(full.worktrees[0].is_current && full.worktrees[0].is_main);
 
         let paged = t
             .repo
@@ -379,6 +382,11 @@ mod tests {
         assert!(
             paged.status.is_none(),
             "include_status=false must skip the working-tree scan entirely"
+        );
+        assert_eq!(
+            paged.worktrees.len(),
+            1,
+            "worktrees are metadata and stay on status-free snapshots"
         );
         assert!(
             !paged.decorations.contains_key(&first),

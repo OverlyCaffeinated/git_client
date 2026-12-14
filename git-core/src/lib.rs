@@ -18,6 +18,7 @@ pub mod staging;
 pub mod status;
 pub mod util;
 pub mod watcher;
+pub mod worktrees;
 
 pub use error::{GitError, GitErrorKind, Result};
 pub use model::*;

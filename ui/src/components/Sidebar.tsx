@@ -1,11 +1,17 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { RepoSnapshot } from '../types';
+import type { RepoSnapshot, WorktreeInfo } from '../types';
 import {
   buildLocalBranchTree,
   buildRemoteBranchTree,
   collectActiveAncestors,
   flattenTree,
 } from './branchTree';
+import {
+  defaultWorktreesExpanded,
+  filterWorktrees,
+  isWorktreeOpen,
+  worktreeTooltip,
+} from './worktrees';
 
 export interface SidebarProps {
   snapshot: RepoSnapshot;
@@ -15,15 +21,22 @@ export interface SidebarProps {
   /** `startPoint` is the clicked ref's hash/name; omitted for the Cmd/Ctrl+B shortcut. */
   onNewBranch(startPoint?: string | null): void;
   onDelete(name: string): void;
+  /** Canonical paths of other open tabs (this tab is excluded). */
+  openWorktreePaths: string[];
+  onOpenWorktree(path: string): void;
 }
 
 interface MenuState {
   x: number;
   y: number;
   label: string;
+  kind: 'ref' | 'worktree';
   checkoutName: string | null;
   deleteName: string | null;
   startPoint: string;
+  openPath: string | null;
+  openLabel: string;
+  inspectHash: string | null;
 }
 
 // The menu is position:fixed and sized by its content (title + up to three
@@ -50,14 +63,30 @@ function matches(filter: string, ...values: (string | null | undefined)[]): bool
 const REF_WINDOW = 100;
 const AUTO_COLLAPSE_ABOVE = 100;
 
-type SectionKey = 'local' | 'remote' | 'tags';
+type SectionKey = 'local' | 'remote' | 'tags' | 'worktrees';
+type SectionState = Record<SectionKey, boolean>;
 type SectionLimits = Record<SectionKey, number>;
 
 const initialLimits = (): SectionLimits => ({
   local: REF_WINDOW,
   remote: REF_WINDOW,
   tags: REF_WINDOW,
+  worktrees: REF_WINDOW,
 });
+
+function initialSections(snapshot: RepoSnapshot): SectionState {
+  return {
+    local: true,
+    remote: (snapshot.remoteBranches?.length ?? 0) <= AUTO_COLLAPSE_ABOVE,
+    tags: (snapshot.tags?.length ?? 0) <= AUTO_COLLAPSE_ABOVE,
+    // Linked worktrees are the point of the section: show them immediately,
+    // but keep single-worktree (and very large) lists uncluttered.
+    worktrees: defaultWorktreesExpanded(
+      snapshot.worktrees?.length ?? 0,
+      AUTO_COLLAPSE_ABOVE,
+    ),
+  };
+}
 
 interface SectionProps {
   title: string;
@@ -234,6 +263,81 @@ function RefRow({
   );
 }
 
+interface WorktreeRowProps {
+  worktree: WorktreeInfo;
+  /** Already open in another tab: the row action becomes "Switch to tab". */
+  isOpen: boolean;
+  selected: boolean;
+  onSelect(hash: string): void;
+  onOpen(path: string): void;
+  onMenu(x: number, y: number): void;
+}
+
+function WorktreeRow({ worktree, isOpen, selected, onSelect, onOpen, onMenu }: WorktreeRowProps) {
+  const disabled = worktree.isBare || worktree.isPrunable;
+  const canOpen = !disabled && !worktree.isCurrent;
+
+  return (
+    <div
+      className={`ref-row${worktree.isCurrent ? ' ref-row--active' : ''}${selected ? ' ref-row--selected' : ''}${disabled ? ' ref-row--empty ref-row--disabled' : ''}`}
+      title={worktreeTooltip(worktree)}
+      onClick={() => {
+        if (disabled) return;
+        if (worktree.isCurrent) {
+          if (worktree.headHash) onSelect(worktree.headHash);
+        } else {
+          onOpen(worktree.path);
+        }
+      }}
+      onContextMenu={(event) => {
+        if (disabled || worktree.isCurrent) return;
+        event.preventDefault();
+        event.stopPropagation();
+        onMenu(event.clientX, event.clientY);
+      }}
+    >
+      <span className="ref-icon" aria-hidden="true">⌂</span>
+      <span className="ref-name">{worktree.name}</span>
+      {worktree.branch && (
+        <span className="ref-badge ref-badge--branch" title="Checked-out branch">
+          {worktree.branch}
+        </span>
+      )}
+      {worktree.isDetached && !worktree.isBare && (
+        <span className="ref-badge" title="Detached HEAD">detached</span>
+      )}
+      {worktree.isCurrent && <span className="ref-check" title="Current worktree">✓</span>}
+      {isOpen && !worktree.isCurrent && (
+        <span className="ref-badge ref-badge--open" title="Open in another tab">open</span>
+      )}
+      {worktree.isLocked && (
+        <span className="ref-badge ref-badge--locked" title="Locked worktree">locked</span>
+      )}
+      {worktree.isPrunable && (
+        <span className="ref-badge ref-badge--missing" title="Worktree directory is missing">missing</span>
+      )}
+      {worktree.isBare && (
+        <span className="ref-badge" title="Bare repository">bare</span>
+      )}
+      <span className="row-actions">
+        {canOpen && (
+          <button
+            className="row-action"
+            type="button"
+            title={isOpen ? 'Switch to open tab' : 'Open in new tab'}
+            onClick={(event) => {
+              event.stopPropagation();
+              onOpen(worktree.path);
+            }}
+          >
+            ↗
+          </button>
+        )}
+      </span>
+    </div>
+  );
+}
+
 /** Folder keys whose active branch should be revealed on open / repo switch. */
 function initialExpandedFolders(snapshot: RepoSnapshot): Set<string> {
   return new Set([
@@ -249,6 +353,8 @@ export function Sidebar({
   onCheckout,
   onNewBranch,
   onDelete,
+  openWorktreePaths,
+  onOpenWorktree,
 }: SidebarProps) {
   const [filter, setFilter] = useState('');
   // Typing in the filter stays responsive even with thousands of refs: the
@@ -259,11 +365,7 @@ export function Sidebar({
   const repoKey = snapshot.path || snapshot.root || '';
   const prevRepoRef = useRef(repoKey);
 
-  const [sections, setSections] = useState(() => ({
-    local: true,
-    remote: (snapshot.remoteBranches?.length ?? 0) <= AUTO_COLLAPSE_ABOVE,
-    tags: (snapshot.tags?.length ?? 0) <= AUTO_COLLAPSE_ABOVE,
-  }));
+  const [sections, setSections] = useState<SectionState>(() => initialSections(snapshot));
 
   // Only the ancestors of the checked-out branch start open; everything else
   // is collapsed so large prefixed lists don't mount thousands of rows.
@@ -276,14 +378,16 @@ export function Sidebar({
   useEffect(() => {
     if (prevRepoRef.current === repoKey) return;
     prevRepoRef.current = repoKey;
-    setSections({
-      local: true,
-      remote: (snapshot.remoteBranches?.length ?? 0) <= AUTO_COLLAPSE_ABOVE,
-      tags: (snapshot.tags?.length ?? 0) <= AUTO_COLLAPSE_ABOVE,
-    });
+    setSections(initialSections(snapshot));
     setLimits(initialLimits());
     setExpandedFolders(initialExpandedFolders(snapshot));
-  }, [repoKey, snapshot.branches, snapshot.remoteBranches, snapshot.tags]);
+  }, [
+    repoKey,
+    snapshot.branches,
+    snapshot.remoteBranches,
+    snapshot.tags,
+    snapshot.worktrees,
+  ]);
 
   useEffect(() => {
     if (!menu) return;
@@ -315,6 +419,10 @@ export function Sidebar({
     () => (snapshot.tags ?? []).filter((tag) => matches(deferredFilter, tag.name)),
     [snapshot.tags, deferredFilter],
   );
+  const worktrees = useMemo(
+    () => filterWorktrees(snapshot.worktrees ?? [], deferredFilter),
+    [snapshot.worktrees, deferredFilter],
+  );
 
   // Memoize tree construction on the (filtered) ref arrays.
   const localTree = useMemo(() => buildLocalBranchTree(localBranches), [localBranches]);
@@ -323,9 +431,11 @@ export function Sidebar({
   const hasAnyRefs =
     (snapshot.branches?.length ?? 0) +
       (snapshot.remoteBranches?.length ?? 0) +
-      (snapshot.tags?.length ?? 0) >
+      (snapshot.tags?.length ?? 0) +
+      (snapshot.worktrees?.length ?? 0) >
     0;
-  const hasMatches = localBranches.length + remoteBranches.length + tags.length > 0;
+  const hasMatches =
+    localBranches.length + remoteBranches.length + tags.length + worktrees.length > 0;
   // A filter should reveal matching refs even in sections that start collapsed
   // (big remote/tag lists). Derive the open state so the user's saved section
   // preferences are untouched and return when the filter is cleared.
@@ -363,7 +473,36 @@ export function Sidebar({
     deleteName: string | null,
     startPoint: string,
   ) =>
-    setMenu({ x: event.clientX, y: event.clientY, label, checkoutName, deleteName, startPoint });
+    setMenu({
+      x: event.clientX,
+      y: event.clientY,
+      label,
+      kind: 'ref',
+      checkoutName,
+      deleteName,
+      startPoint,
+      openPath: null,
+      openLabel: '',
+      inspectHash: null,
+    });
+
+  const openWorktreeMenu = (
+    event: { clientX: number; clientY: number },
+    worktree: WorktreeInfo,
+    isOpen: boolean,
+  ) =>
+    setMenu({
+      x: event.clientX,
+      y: event.clientY,
+      label: worktree.path,
+      kind: 'worktree',
+      checkoutName: null,
+      deleteName: null,
+      startPoint: '',
+      openPath: worktree.path,
+      openLabel: isOpen ? 'Switch to tab' : 'Open in new tab',
+      inspectHash: worktree.headHash,
+    });
 
   const menuPosition = menu ? clampMenuPosition(menu.x, menu.y) : null;
 
@@ -539,6 +678,43 @@ export function Sidebar({
                 />
               )}
             </Section>
+
+            {(snapshot.worktrees?.length ?? 0) > 0 && (
+              <Section
+                title="Worktrees"
+                count={worktrees.length}
+                total={snapshot.worktrees?.length ?? 0}
+                open={sections.worktrees || (hasFilter && worktrees.length > 0)}
+                onToggle={() => toggle('worktrees')}
+              >
+                {worktrees.slice(0, limits.worktrees).map((worktree) => {
+                  const isOpen = isWorktreeOpen(worktree, openWorktreePaths);
+                  return (
+                    <WorktreeRow
+                      key={worktree.path}
+                      worktree={worktree}
+                      isOpen={isOpen}
+                      selected={
+                        worktree.headHash !== null && worktree.headHash === selectedHash
+                      }
+                      onSelect={onSelect}
+                      onOpen={onOpenWorktree}
+                      onMenu={(x, y) =>
+                        openWorktreeMenu({ clientX: x, clientY: y }, worktree, isOpen)
+                      }
+                    />
+                  );
+                })}
+                {worktrees.length > limits.worktrees && (
+                  <ShowMore
+                    remaining={worktrees.length - limits.worktrees}
+                    onClick={() =>
+                      setLimits((prev) => ({ ...prev, worktrees: prev.worktrees + REF_WINDOW }))
+                    }
+                  />
+                )}
+              </Section>
+            )}
           </>
         )}
       </div>
@@ -550,39 +726,70 @@ export function Sidebar({
           onClick={(event) => event.stopPropagation()}
         >
           <div className="context-menu-title">{menu.label}</div>
-          {menu.checkoutName && (
-            <button
-              className="context-item"
-              type="button"
-              onClick={() => {
-                onCheckout(menu.checkoutName as string);
-                setMenu(null);
-              }}
-            >
-              Checkout…
-            </button>
-          )}
-          <button
-            className="context-item"
-            type="button"
-            onClick={() => {
-              onNewBranch(menu.startPoint);
-              setMenu(null);
-            }}
-          >
-            New branch from here…
-          </button>
-          {menu.deleteName && (
-            <button
-              className="context-item context-item--danger"
-              type="button"
-              onClick={() => {
-                onDelete(menu.deleteName as string);
-                setMenu(null);
-              }}
-            >
-              Delete…
-            </button>
+          {menu.kind === 'worktree' ? (
+            <>
+              {menu.openPath && (
+                <button
+                  className="context-item"
+                  type="button"
+                  onClick={() => {
+                    onOpenWorktree(menu.openPath as string);
+                    setMenu(null);
+                  }}
+                >
+                  {menu.openLabel}
+                </button>
+              )}
+              {menu.inspectHash && (
+                <button
+                  className="context-item"
+                  type="button"
+                  onClick={() => {
+                    onSelect(menu.inspectHash as string);
+                    setMenu(null);
+                  }}
+                >
+                  Inspect HEAD commit
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              {menu.checkoutName && (
+                <button
+                  className="context-item"
+                  type="button"
+                  onClick={() => {
+                    onCheckout(menu.checkoutName as string);
+                    setMenu(null);
+                  }}
+                >
+                  Checkout…
+                </button>
+              )}
+              <button
+                className="context-item"
+                type="button"
+                onClick={() => {
+                  onNewBranch(menu.startPoint);
+                  setMenu(null);
+                }}
+              >
+                New branch from here…
+              </button>
+              {menu.deleteName && (
+                <button
+                  className="context-item context-item--danger"
+                  type="button"
+                  onClick={() => {
+                    onDelete(menu.deleteName as string);
+                    setMenu(null);
+                  }}
+                >
+                  Delete…
+                </button>
+              )}
+            </>
           )}
         </div>
       )}

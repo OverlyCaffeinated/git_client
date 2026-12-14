@@ -19,6 +19,7 @@ ui/tests/.graphWindow.test.cjs
 ui/tests/.hostVscode.test.cjs
 ui/tests/.shortcuts.test.cjs
 ui/tests/.branchTree.test.cjs
+ui/tests/.worktrees.test.cjs
 
 # VS Code extension build output (generated from ui/dist-vscode)
 vscode-ext/dist/

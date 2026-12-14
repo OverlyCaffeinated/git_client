@@ -259,6 +259,7 @@ export default function App() {
     applySnapshot,
     ensureStatus,
     openRepo,
+    openRepoInNewTab,
     newTab,
     closeTab,
     selectTab,
@@ -596,6 +597,24 @@ export default function App() {
       pushToast('error', errorMessage(error), errorDetails(error));
     }
   }, [openRepo, pushToast]);
+
+  // Worktree rows need to know which linked directories already have a tab so
+  // they can offer "Switch to tab" instead of duplicating it.
+  const openWorktreePaths = useMemo(
+    () =>
+      tabs
+        .filter((tab) => tab.id !== activeTabId)
+        .map((tab) => tab.repoPath ?? tab.snapshot?.path ?? '')
+        .filter(Boolean),
+    [tabs, activeTabId],
+  );
+
+  const handleOpenWorktree = useCallback(
+    (path: string) => {
+      void openRepoInNewTab(path);
+    },
+    [openRepoInNewTab],
+  );
 
   const handleSelect = useCallback(
     (hash: string) => {
@@ -1003,6 +1022,8 @@ export default function App() {
               onCheckout={handleCheckout}
               onNewBranch={handleNewBranch}
               onDelete={handleDelete}
+              openWorktreePaths={openWorktreePaths}
+              onOpenWorktree={handleOpenWorktree}
             />
           </aside>
 
