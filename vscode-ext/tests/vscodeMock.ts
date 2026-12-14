@@ -104,8 +104,16 @@ export class FakePanel {
   }
 }
 
+export interface FakeEditor {
+  selection: unknown;
+  readonly revealed: unknown[];
+  revealRange(range: unknown): void;
+}
+
 export const window = {
   panels: [] as FakePanel[],
+  warnings: [] as string[],
+  editors: [] as FakeEditor[],
   createWebviewPanel(): FakePanel {
     const panel = new FakePanel();
     window.panels.push(panel);
@@ -114,17 +122,28 @@ export const window = {
   showOpenDialog(): Promise<undefined> {
     return Promise.resolve(undefined);
   },
-  showWarningMessage(): Promise<undefined> {
+  showWarningMessage(message?: string): Promise<undefined> {
+    if (message) window.warnings.push(message);
     return Promise.resolve(undefined);
   },
-  showTextDocument(): Promise<{ selection: unknown; revealRange(): void }> {
-    return Promise.resolve({ selection: undefined, revealRange: () => undefined });
+  showTextDocument(): Promise<FakeEditor> {
+    const editor: FakeEditor = {
+      selection: undefined,
+      revealed: [],
+      revealRange(range: unknown) {
+        this.revealed.push(range);
+      },
+    };
+    window.editors.push(editor);
+    return Promise.resolve(editor);
   },
 };
 
 export const workspace = {
   workspaceFolders: undefined as unknown,
-  openTextDocument(): Promise<unknown> {
+  opened: [] as string[],
+  openTextDocument(uri: { fsPath: string }): Promise<unknown> {
+    workspace.opened.push(uri.fsPath);
     return Promise.resolve({});
   },
 };

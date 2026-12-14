@@ -11,15 +11,18 @@ export interface InspectorProps {
   onExpandDiff?: (hash: string, selectedPath: string | null, files: FileDiff[]) => void;
 }
 
+/* Semantic tokens with the dark desktop palette as fallbacks: in a VS Code
+   webview `var(--green)`/`var(--red)`/… follow the active theme, so these
+   small badges and counts stay readable in Light+ and High Contrast Light. */
 const BADGE_COLORS: Record<string, { background: string; text: string }> = {
-  A: { background: 'rgba(46, 160, 67, 0.22)', text: '#7ee787' },
-  M: { background: 'rgba(210, 153, 34, 0.22)', text: '#e3b341' },
-  D: { background: 'rgba(248, 81, 73, 0.22)', text: '#ff7b72' },
-  R: { background: 'rgba(88, 166, 255, 0.22)', text: '#79c0ff' },
-  C: { background: 'rgba(88, 166, 255, 0.18)', text: '#a5d6ff' },
-  U: { background: 'rgba(163, 113, 247, 0.22)', text: '#d2a8ff' },
-  T: { background: 'rgba(210, 153, 34, 0.22)', text: '#e3b341' },
-  X: { background: 'rgba(248, 81, 73, 0.3)', text: '#ffa198' },
+  A: { background: 'var(--green-soft, rgba(46, 160, 67, 0.22))', text: 'var(--green, #7ee787)' },
+  M: { background: 'var(--amber-soft, rgba(210, 153, 34, 0.22))', text: 'var(--amber, #e3b341)' },
+  D: { background: 'var(--red-soft, rgba(248, 81, 73, 0.22))', text: 'var(--red, #ff7b72)' },
+  R: { background: 'var(--accent-soft, rgba(88, 166, 255, 0.22))', text: 'var(--accent, #79c0ff)' },
+  C: { background: 'var(--accent-soft, rgba(88, 166, 255, 0.18))', text: 'var(--accent, #a5d6ff)' },
+  U: { background: 'var(--purple-soft, rgba(163, 113, 247, 0.22))', text: 'var(--purple, #d2a8ff)' },
+  T: { background: 'var(--amber-soft, rgba(210, 153, 34, 0.22))', text: 'var(--amber, #e3b341)' },
+  X: { background: 'var(--red-soft, rgba(248, 81, 73, 0.3))', text: 'var(--red, #ffa198)' },
 };
 
 function formatTime(value: unknown): string {
@@ -334,7 +337,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
             role="alert"
             style={{
               fontSize: 12,
-              color: '#ff7b72',
+              color: 'var(--red, #ff7b72)',
               background: 'rgba(248, 81, 73, 0.1)',
               border: '1px solid rgba(248, 81, 73, 0.3)',
               borderRadius: 5,
@@ -355,7 +358,10 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
           <div style={{ display: 'flex', flexDirection: 'column', gap: 2, marginBottom: 10 }}>
             {files.map((file, index) => {
               const badge = statusBadge(file.status);
-              const color = BADGE_COLORS[badge] ?? { background: '#30363d', text: '#c9d1d9' };
+              const color = BADGE_COLORS[badge] ?? {
+                background: 'var(--bg-row, #30363d)',
+                text: 'var(--text, #c9d1d9)',
+              };
               const { additions, deletions } = countFileChanges(file);
               const pathLabel =
                 file.oldPath && file.oldPath !== file.path
@@ -414,8 +420,8 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
                     {pathLabel}
                   </span>
                   <span style={{ fontFamily: 'var(--font-mono, monospace)', fontSize: 11, whiteSpace: 'nowrap' }}>
-                    <span style={{ color: '#7ee787' }}>+{additions}</span>{' '}
-                    <span style={{ color: '#ff7b72' }}>−{deletions}</span>
+                    <span style={{ color: 'var(--green, #7ee787)' }}>+{additions}</span>{' '}
+                    <span style={{ color: 'var(--red, #ff7b72)' }}>−{deletions}</span>
                   </span>
                 </button>
               );
