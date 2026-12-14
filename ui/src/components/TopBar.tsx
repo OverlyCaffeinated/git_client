@@ -32,7 +32,7 @@ export function TopBar({
   onPush,
   syncing = null,
 }: TopBarProps) {
-  const { repoPath, openRepo, loading } = useApp();
+  const { repoPath, openRepo, loading, historyScope, setHistoryScope } = useApp();
   const [pathInput, setPathInput] = useState(repoPath ?? snapshot?.path ?? '');
   const pathInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -98,6 +98,26 @@ export function TopBar({
 
       {snapshot ? (
         <div className="topbar-git-actions">
+          <div className="scope-toggle" role="group" aria-label="History scope">
+            <button
+              type="button"
+              aria-pressed={historyScope === 'currentBranch'}
+              disabled={syncBusy}
+              title="Show commits reachable from the checked-out branch (HEAD)"
+              onClick={() => void setHistoryScope('currentBranch')}
+            >
+              Current branch
+            </button>
+            <button
+              type="button"
+              aria-pressed={historyScope === 'allRefs'}
+              disabled={syncBusy}
+              title="Show commits reachable from any branch or tag"
+              onClick={() => void setHistoryScope('allRefs')}
+            >
+              All branches
+            </button>
+          </div>
           <button
             className="btn btn--ghost"
             type="button"

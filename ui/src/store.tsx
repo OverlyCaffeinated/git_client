@@ -10,11 +10,15 @@ import {
 } from 'react';
 import * as api from './api';
 import { host } from './host';
-import type { RepoSnapshot, Toast } from './types';
+import type { Decoration, HistoryScope, RepoSnapshot, Toast } from './types';
 
 export type { Toast } from './types';
 
 export type DetailTab = 'inspector' | 'changes';
+
+/** Page size for a freshly opened repository (the backend clamps to 5000). */
+export const DEFAULT_HISTORY_LIMIT = 1000;
+export const MAX_HISTORY_LIMIT = 5000;
 
 /** All state that belongs to one open repository tab (GIT-45). */
 export interface RepoTab {
@@ -24,6 +28,16 @@ export interface RepoTab {
   selectedHash: string | null;
   loading: boolean;
   detailTab: DetailTab;
+  /** Which refs the loaded history window was walked from (GIT-62). */
+  historyScope: HistoryScope;
+  /** Number of commits requested per page/refresh. */
+  historyLimit: number;
+  /** More commits exist beyond the loaded window. */
+  hasMoreCommits: boolean;
+  /** A "Load more" page is in flight for this tab. */
+  loadingMore: boolean;
+  /** Tip pinned when paging `currentBranch` so new commits cannot shift the window. */
+  historyAnchor: string | null;
 }
 
 export interface AppState {
@@ -37,9 +51,18 @@ export interface AppState {
   toasts: Toast[];
   selectedHash: string | null;
   detailTab: DetailTab;
+  historyScope: HistoryScope;
+  historyLimit: number;
+  hasMoreCommits: boolean;
+  loadingMore: boolean;
+  historyAnchor: string | null;
   refresh(): Promise<void>;
   /** Refresh a specific tab — mutations must reload the tab they started in. */
   refreshTab(id: string): Promise<void>;
+  /** Switch history scope for the active tab and reload page 1. */
+  setHistoryScope(scope: HistoryScope): Promise<void>;
+  /** Append the next history page to a tab's loaded window. */
+  loadMore(id: string): Promise<void>;
   /** `tabId` targets a specific tab (used by host-sent workspace folders). */
   openRepo(path: string, tabId?: string): Promise<void>;
   newTab(): string;
@@ -80,7 +103,39 @@ function makeTab(): RepoTab {
     selectedHash: null,
     loading: false,
     detailTab: 'inspector',
+    historyScope: 'currentBranch',
+    historyLimit: DEFAULT_HISTORY_LIMIT,
+    hasMoreCommits: false,
+    loadingMore: false,
+    historyAnchor: null,
   };
+}
+
+/**
+ * The backend is the source of truth for the loaded window: every snapshot
+ * carries the scope, limit, anchor and has-more flag used to build it.
+ */
+function paginationFromSnapshot(snapshot: RepoSnapshot) {
+  return {
+    historyScope: snapshot.historyScope ?? 'currentBranch',
+    historyLimit: snapshot.historyLimit ?? DEFAULT_HISTORY_LIMIT,
+    hasMoreCommits: snapshot.hasMoreCommits ?? false,
+    historyAnchor: snapshot.historyAnchor ?? null,
+  };
+}
+
+/** Stable identity for a decoration so appended pages never duplicate pills. */
+function decorationKey(decoration: Decoration): string {
+  switch (decoration.type) {
+    case 'head':
+      return 'head';
+    case 'localBranch':
+      return `local:${decoration.data.name}`;
+    case 'remoteBranch':
+      return `remote:${decoration.data.remote}/${decoration.data.name}`;
+    case 'tag':
+      return `tag:${decoration.data.name}`;
+  }
 }
 
 /** Tauri rejects with the serialized GitError object when a command fails. */
@@ -124,9 +179,11 @@ function snapshotFrom(value: unknown): RepoSnapshot | null {
 
 function defaultHash(snapshot: RepoSnapshot | null, previous: string | null): string | null {
   if (!snapshot) return previous;
-  const commits = snapshot.commits ?? [];
-  if (previous && commits.some((commit) => commit.hash === previous)) return previous;
-  return snapshot.head?.commitHash ?? commits[0]?.hash ?? null;
+  // A selection may legitimately point past the loaded page (a sidebar ref or
+  // parent link); the Inspector resolves those on demand. Only a *fresh* repo
+  // opening (previous === null) falls back to HEAD.
+  if (previous) return previous;
+  return snapshot.head?.commitHash ?? snapshot.commits?.[0]?.hash ?? null;
 }
 
 const AppContext = createContext<AppState | null>(null);
@@ -145,6 +202,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const requestIdRef = useRef<Record<string, number>>({});
   const inFlightRef = useRef<Record<string, number>>({});
   const pollInFlightRef = useRef<Record<string, boolean>>({});
+  const loadMoreRequestRef = useRef<Record<string, number>>({});
 
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0];
 
@@ -196,20 +254,44 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   /** Refresh one tab by id. Used by the active tab and the background poll. */
   const load = useCallback(
-    async (tabId: string, path: string) => {
+    async (
+      tabId: string,
+      path: string,
+      overrides?: { scope?: HistoryScope; limit?: number; anchorHash?: string | null },
+    ) => {
       const requestId = (requestIdRef.current[tabId] ?? 0) + 1;
       requestIdRef.current[tabId] = requestId;
+      // A refresh/reopen replaces the window, so any page append already in
+      // flight must be discarded instead of landing on the new snapshot.
+      loadMoreRequestRef.current[tabId] = (loadMoreRequestRef.current[tabId] ?? 0) + 1;
       beginRequest(tabId);
       try {
-        const snap = await api.getSnapshot(path);
+        const tab = tabsRef.current.find((item) => item.id === tabId);
+        const loadedCount = tab?.snapshot?.commits.length ?? 0;
+        // Refresh keeps the depth the user paged to, capped at the backend's
+        // maximum, and keeps the active scope. A refresh is a fresh read, so
+        // it walks from HEAD rather than the old paging anchor.
+        const limit =
+          overrides?.limit ??
+          Math.min(
+            MAX_HISTORY_LIMIT,
+            Math.max(tab?.historyLimit ?? DEFAULT_HISTORY_LIMIT, loadedCount),
+          );
+        const snap = await api.getSnapshot(path, {
+          scope: overrides?.scope ?? tab?.historyScope ?? 'currentBranch',
+          limit,
+          anchorHash: overrides?.anchorHash ?? null,
+        });
         if (requestId !== requestIdRef.current[tabId] || !tabExists(tabId)) return;
         updateTab(tabId, {
           snapshot: snap,
           repoPath: snap.path || path,
           selectedHash: defaultHash(
             snap,
-            tabsRef.current.find((tab) => tab.id === tabId)?.selectedHash ?? null,
+            tabsRef.current.find((item) => item.id === tabId)?.selectedHash ?? null,
           ),
+          ...paginationFromSnapshot(snap),
+          loadingMore: false,
         });
       } catch (error) {
         if (requestId !== requestIdRef.current[tabId]) return;
@@ -221,6 +303,84 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
     },
     [beginRequest, endRequest, reportError, tabExists, updateTab],
+  );
+
+  /** Switch the active tab between HEAD-only and all-refs history (GIT-62). */
+  const setHistoryScope = useCallback(
+    async (scope: HistoryScope) => {
+      const tab = tabsRef.current.find((item) => item.id === activeTabIdRef.current);
+      if (!tab?.repoPath || tab.historyScope === scope) return;
+      // Commit state and ref together, so `load` reads the new scope and the
+      // old paging anchor cannot leak into the first page of the new scope.
+      commitTabs(
+        tabsRef.current.map((item) =>
+          item.id === tab.id
+            ? {
+                ...item,
+                historyScope: scope,
+                historyAnchor: null,
+                hasMoreCommits: false,
+                loadingMore: false,
+              }
+            : item,
+        ),
+      );
+      await load(tab.id, tab.repoPath, { limit: tab.historyLimit, anchorHash: null });
+    },
+    [commitTabs, load],
+  );
+
+  /** Append one page of history to a tab, deduping by hash (GIT-62). */
+  const loadMore = useCallback(
+    async (tabId: string) => {
+      const tab = tabsRef.current.find((item) => item.id === tabId);
+      if (!tab?.repoPath || !tab.snapshot || !tab.hasMoreCommits || tab.loadingMore) return;
+      const requestId = (loadMoreRequestRef.current[tabId] ?? 0) + 1;
+      loadMoreRequestRef.current[tabId] = requestId;
+      updateTab(tabId, { loadingMore: true });
+      try {
+        const page = await api.getHistoryPage(tab.repoPath, {
+          limit: tab.historyLimit,
+          skip: tab.snapshot.commits.length,
+          scope: tab.historyScope,
+          anchorHash: tab.historyAnchor,
+        });
+        if (requestId !== loadMoreRequestRef.current[tabId] || !tabExists(tabId)) return;
+        setTabs((prev) =>
+          prev.map((item) => {
+            if (item.id !== tabId || !item.snapshot) return item;
+            const seen = new Set(item.snapshot.commits.map((commit) => commit.hash));
+            const fresh = (page.commits ?? []).filter((commit) => !seen.has(commit.hash));
+            const decorations = { ...item.snapshot.decorations };
+            for (const [hash, incoming] of Object.entries(page.decorations ?? {})) {
+              const existing = decorations[hash] ?? [];
+              const keys = new Set(existing.map(decorationKey));
+              const additions = (incoming ?? []).filter(
+                (decoration) => !keys.has(decorationKey(decoration)),
+              );
+              if (additions.length > 0) decorations[hash] = [...existing, ...additions];
+            }
+            return {
+              ...item,
+              snapshot: {
+                ...item.snapshot,
+                commits: [...item.snapshot.commits, ...fresh],
+                decorations,
+                hasMoreCommits: page.hasMore,
+              },
+              hasMoreCommits: page.hasMore,
+              historyAnchor: page.anchor ?? item.historyAnchor,
+              loadingMore: false,
+            };
+          }),
+        );
+      } catch (error) {
+        if (requestId !== loadMoreRequestRef.current[tabId]) return;
+        reportError(error);
+        updateTab(tabId, { loadingMore: false });
+      }
+    },
+    [reportError, tabExists, updateTab],
   );
 
   const refresh = useCallback(async () => {
@@ -258,6 +418,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       delete requestIdRef.current[id];
       delete inFlightRef.current[id];
       delete pollInFlightRef.current[id];
+      delete loadMoreRequestRef.current[id];
 
       if (current.length === 1) {
         const fresh = makeTab();
@@ -295,6 +456,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const wasEmpty = !tabsRef.current.find((tab) => tab.id === tabId)?.repoPath;
       const requestId = (requestIdRef.current[tabId] ?? 0) + 1;
       requestIdRef.current[tabId] = requestId;
+      loadMoreRequestRef.current[tabId] = (loadMoreRequestRef.current[tabId] ?? 0) + 1;
       beginRequest(tabId);
       try {
         const result = await api.openRepository(target);
@@ -321,6 +483,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
             repoPath: canonical,
             selectedHash: defaultHash(snap, null),
             detailTab: 'inspector',
+            ...paginationFromSnapshot(snap),
+            loadingMore: false,
           });
         } else {
           updateTab(tabId, { repoPath: target });
@@ -461,6 +625,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
                     selectedHash: defaultHash(snapshot, null),
                     detailTab: 'inspector' as DetailTab,
                     loading: false,
+                    ...paginationFromSnapshot(snapshot),
+                    loadingMore: false,
                   }
                 : tab,
             ),
@@ -492,8 +658,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
       toasts,
       selectedHash: activeTab.selectedHash,
       detailTab: activeTab.detailTab,
+      historyScope: activeTab.historyScope,
+      historyLimit: activeTab.historyLimit,
+      hasMoreCommits: activeTab.hasMoreCommits,
+      loadingMore: activeTab.loadingMore,
+      historyAnchor: activeTab.historyAnchor,
       refresh,
       refreshTab,
+      setHistoryScope,
+      loadMore,
       openRepo,
       newTab,
       closeTab,
@@ -510,6 +683,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       toasts,
       refresh,
       refreshTab,
+      setHistoryScope,
+      loadMore,
       openRepo,
       newTab,
       closeTab,

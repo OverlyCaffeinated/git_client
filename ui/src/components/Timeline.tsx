@@ -1,5 +1,5 @@
 import * as React from 'react';
-import type { CommitSummary, GraphLayout, RepoSnapshot } from '../types';
+import type { CommitSummary, GraphLayout, HistoryScope, RepoSnapshot } from '../types';
 import { GraphCanvas, GRAPH_ROW_HEIGHT, graphContentWidth } from './GraphCanvas';
 import { computeWindowBounds } from './graphWindow';
 
@@ -8,6 +8,12 @@ export interface TimelineProps {
   layout: GraphLayout;
   selectedHash: string | null;
   onSelect(hash: string): void;
+  /** History pagination state owned by the active tab (GIT-62). */
+  historyScope?: HistoryScope;
+  historyLimit?: number;
+  hasMoreCommits?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?(): void;
 }
 
 const OVERSCAN = 8;
@@ -37,7 +43,17 @@ function relativeTime(value: unknown): string {
  * mounted, so repositories with 10,000+ commits stay responsive.
  */
 export const Timeline = (props: TimelineProps): React.ReactElement => {
-  const { snapshot, layout, selectedHash, onSelect } = props;
+  const {
+    snapshot,
+    layout,
+    selectedHash,
+    onSelect,
+    historyScope = 'currentBranch',
+    historyLimit = 1000,
+    hasMoreCommits = false,
+    loadingMore = false,
+    onLoadMore,
+  } = props;
 
   const scrollRef = React.useRef<HTMLDivElement | null>(null);
   const [scrollTop, setScrollTop] = React.useState(0);
@@ -100,9 +116,15 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
   }, [repoKey]);
 
   // Keep the selected row visible without relying on browser-level
-  // scrollIntoView, which would also scroll ancestors of this pane.
+  // scrollIntoView, which would also scroll ancestors of this pane. Only an
+  // actual selection change may move the viewport: `indexByHash` also grows
+  // when a page is appended, and snapping then would yank the user away from
+  // the "Load more" control at the bottom (GIT-62).
+  const previousSelectedHash = React.useRef(selectedHash);
   React.useEffect(() => {
-    if (!selectedHash) return;
+    const selectionChanged = previousSelectedHash.current !== selectedHash;
+    previousSelectedHash.current = selectedHash;
+    if (!selectionChanged || !selectedHash) return;
     const index = indexByHash.get(selectedHash);
     const element = scrollRef.current;
     if (index === undefined || !element) return;
@@ -138,20 +160,27 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
   const graphWidth = graphContentWidth(graphMaxLane);
   const windowHeight = (end - start) * ROW_HEIGHT;
 
+  const loadedCount = snapshot.commits.length;
+  const scopeLabel = historyScope === 'allRefs' ? 'all branches' : 'current branch';
+
   return (
     <div
-      className="timeline"
-      ref={scrollRef}
-      onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
-      style={{
-        height: '100%',
-        overflowY: 'auto',
-        overflowX: 'auto',
-        position: 'relative',
-        flex: '1 1 auto',
-      }}
+      className="timeline-shell"
+      style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}
     >
-      <style>{`.timeline-row:hover { background: var(--bg-row-hover, rgba(139, 148, 158, 0.08)); }`}</style>
+      <div
+        className="timeline"
+        ref={scrollRef}
+        onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
+        style={{
+          overflowY: 'auto',
+          overflowX: 'auto',
+          position: 'relative',
+          flex: '1 1 auto',
+          minHeight: 0,
+        }}
+      >
+        <style>{`.timeline-row:hover { background: var(--bg-row-hover, rgba(139, 148, 158, 0.08)); }`}</style>
       <div
         className="timeline-spacer"
         style={{
@@ -284,6 +313,26 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
             />
           </div>
         </div>
+      </div>
+
+      {hasMoreCommits && onLoadMore && (
+        <div className="timeline-footer">
+          <span>
+            Showing {loadedCount.toLocaleString()} commits · Load{' '}
+            {historyLimit.toLocaleString()} more ({scopeLabel})
+          </span>
+          <button
+            className="btn btn--ghost btn--small"
+            type="button"
+            disabled={loadingMore}
+            aria-busy={loadingMore}
+            onClick={onLoadMore}
+            title="Append the next page of commit history"
+          >
+            {loadingMore ? 'Loading…' : 'Load more commits'}
+          </button>
+        </div>
+      )}
       </div>
     </div>
   );

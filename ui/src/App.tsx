@@ -211,6 +211,11 @@ export default function App() {
     toasts,
     selectedHash,
     detailTab: rightTab,
+    historyScope,
+    historyLimit,
+    hasMoreCommits,
+    loadingMore,
+    loadMore,
     refresh,
     refreshTab,
     openRepo,
@@ -267,6 +272,14 @@ export default function App() {
   const [syncingTabs, setSyncingTabs] = useState<Record<string, SyncOperation | null>>({});
   const syncInFlight = useRef<Record<string, boolean>>({});
   const syncing = syncingTabs[activeTabId] ?? null;
+
+  // On-demand delete info must never land in a different tab/repo, and a
+  // second click must not leave two confirmation steps stacked (GIT-62).
+  const activeTabIdRef = useRef(activeTabId);
+  activeTabIdRef.current = activeTabId;
+  const repoPathRef = useRef(repoPath);
+  repoPathRef.current = repoPath;
+  const deleteRequestRef = useRef(0);
 
   // Track the window so the panes can shrink (and later grow back) without
   // ever pushing the detail pane outside a narrow window.
@@ -366,6 +379,7 @@ export default function App() {
     setBranchStartPoint(undefined);
     setDeleteDialog(null);
     setFocusCommitSummary(false);
+    deleteRequestRef.current += 1;
     fullDiffRequestRef.current += 1;
     setFullDiff(null);
     setFullDiffFiles([]);
@@ -442,6 +456,10 @@ export default function App() {
   const handleRefresh = useCallback(() => {
     void refresh();
   }, [refresh]);
+
+  const handleLoadMore = useCallback(() => {
+    void loadMore(activeTabId);
+  }, [loadMore, activeTabId]);
 
   const handleNewTab = useCallback(() => {
     newTab();
@@ -602,22 +620,41 @@ export default function App() {
   const handleDelete = useCallback(
     (name: string) => {
       if (!repoPath) return;
+      const originTabId = activeTabId;
+      const originPath = repoPath;
       const local = snapshot?.branches.find((branch) => branch.name === name);
-      const remote = snapshot?.remoteBranches.find(
-        (branch) => branch.fullName === name || branch.name === name,
-      );
       // The backend deletes refs/heads/<name>: a remote-qualified name such as
       // "origin/feature" would target a non-existent local branch.
       const target = local?.name ?? name;
-      setDeleteDialog({
-        target,
-        unmerged: local?.unmergedCount ?? 0,
-        hasRemote: !!remote,
-        force: false,
-        step: 'confirm',
-      });
+      const requestId = deleteRequestRef.current + 1;
+      deleteRequestRef.current = requestId;
+
+      // Listings deliberately report zero unmerged commits (no N+1 scans), so
+      // fetch the exact count and remote match only when a delete is requested.
+      void (async () => {
+        try {
+          const info = await api.getBranchDeleteInfo(originPath, target);
+          if (
+            requestId !== deleteRequestRef.current ||
+            activeTabIdRef.current !== originTabId ||
+            repoPathRef.current !== originPath
+          ) {
+            return;
+          }
+          setDeleteDialog({
+            target: info?.name || target,
+            unmerged: info?.unmergedCount ?? 0,
+            hasRemote: !!info?.hasRemote,
+            force: false,
+            step: 'confirm',
+          });
+        } catch (error) {
+          if (requestId !== deleteRequestRef.current) return;
+          pushToast('error', errorMessage(error), errorDetails(error));
+        }
+      })();
     },
-    [repoPath, snapshot],
+    [activeTabId, repoPath, snapshot, pushToast],
   );
 
   const finishDelete = useCallback(
@@ -827,6 +864,11 @@ export default function App() {
               layout={layout}
               selectedHash={selectedHash}
               onSelect={handleSelect}
+              historyScope={historyScope}
+              historyLimit={historyLimit}
+              hasMoreCommits={hasMoreCommits}
+              loadingMore={loadingMore}
+              onLoadMore={handleLoadMore}
             />
           </main>
 

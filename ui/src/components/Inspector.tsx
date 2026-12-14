@@ -1,6 +1,6 @@
 import * as React from 'react';
-import { getCommitDiff } from '../api';
-import type { FileDiff, RepoSnapshot } from '../types';
+import { getCommitDetail, getCommitDiff } from '../api';
+import type { CommitSummary, FileDiff, RepoSnapshot } from '../types';
 import { countFileChanges, DiffView, statusBadge } from './DiffView';
 
 export interface InspectorProps {
@@ -71,8 +71,8 @@ const SECTION_TITLE_STYLE: React.CSSProperties = {
 
 /**
  * Full commit detail panel. Commit metadata comes from the snapshot's history
- * index; the changed-file list and inline patch are loaded on demand with the
- * existing getCommitDiff command.
+ * index, or from get_commit_detail when the selection is off-page (GIT-62);
+ * the changed-file list and inline patch load on demand with getCommitDiff.
  */
 export const Inspector = (props: InspectorProps): React.ReactElement => {
   const { snapshot, hash, onSelect, onExpandDiff } = props;
@@ -82,16 +82,50 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
     [hash, snapshot],
   );
 
+  // A sidebar ref or parent link can point outside the loaded page. Those
+  // commits are fetched on demand instead of showing a dead-end message.
+  const [detail, setDetail] = React.useState<CommitSummary | null>(null);
+  const [detailLoading, setDetailLoading] = React.useState(false);
+  const [detailError, setDetailError] = React.useState<string | null>(null);
   const [files, setFiles] = React.useState<FileDiff[]>([]);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [selectedFile, setSelectedFile] = React.useState<string | null>(null);
   const [copied, setCopied] = React.useState(false);
+  const inIndex = commit !== null;
 
   React.useEffect(() => {
     setSelectedFile(null);
     setCopied(false);
   }, [hash]);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    const path = snapshot?.path;
+    if (!hash || !path || inIndex) {
+      setDetail(null);
+      setDetailLoading(false);
+      setDetailError(null);
+      return;
+    }
+    setDetailLoading(true);
+    setDetailError(null);
+    getCommitDetail(path, hash)
+      .then((result) => {
+        if (cancelled) return;
+        setDetail(result);
+        setDetailLoading(false);
+      })
+      .catch((reason: unknown) => {
+        if (cancelled) return;
+        setDetail(null);
+        setDetailLoading(false);
+        setDetailError(formatError(reason));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hash, snapshot?.path, inIndex]);
 
   React.useEffect(() => {
     let cancelled = false;
@@ -144,12 +178,15 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
     );
   }
 
-  const message = commit
+  // Prefer the in-page commit (always freshest); fall back to the on-demand
+  // detail for hashes outside the loaded window.
+  const displayCommit = commit ?? detail;
+  const message = displayCommit
     ? (() => {
-        const body = (commit.body ?? '').trim();
-        if (!body) return commit.subject;
-        if (body.startsWith(commit.subject)) return body;
-        return `${commit.subject}\n\n${body}`;
+        const body = (displayCommit.body ?? '').trim();
+        if (!body) return displayCommit.subject;
+        if (body.startsWith(displayCommit.subject)) return body;
+        return `${displayCommit.subject}\n\n${body}`;
       })()
     : '';
 
@@ -158,11 +195,15 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
 
   return (
     <div className="inspector" style={{ overflowY: 'auto', height: '100%', padding: '14px 16px' }}>
-      {!commit && (
+      {!displayCommit && (
         <div style={{ marginBottom: 16 }}>
           <h3 style={SECTION_TITLE_STYLE}>Commit</h3>
           <p style={{ color: 'var(--text-muted, #8b949e)', fontSize: 12, margin: 0 }}>
-            This commit is not present in the current history index.
+            {detailLoading
+              ? 'Loading commit details…'
+              : detailError
+                ? `Could not load commit details: ${detailError}`
+                : 'Commit details are unavailable in this repository.'}
           </p>
         </div>
       )}
@@ -200,7 +241,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
         </div>
       </section>
 
-      {commit && (
+      {displayCommit && (
         <>
           <section style={{ marginBottom: 18 }}>
             <h3 style={SECTION_TITLE_STYLE}>Message</h3>
@@ -233,17 +274,17 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
             >
               <dt style={{ color: 'var(--text-muted, #8b949e)' }}>Author</dt>
               <dd style={{ margin: 0, color: 'var(--text, #c9d1d9)' }}>
-                {commit.authorName || '—'} <span style={{ color: 'var(--text-faint, #6e7681)' }}>&lt;{commit.authorEmail || '—'}&gt;</span>
+                {displayCommit.authorName || '—'} <span style={{ color: 'var(--text-faint, #6e7681)' }}>&lt;{displayCommit.authorEmail || '—'}&gt;</span>
                 <div style={{ color: 'var(--text-faint, #6e7681)', fontSize: 11 }}>
-                  {formatTime(commit.authorTime)}
+                  {formatTime(displayCommit.authorTime)}
                 </div>
               </dd>
 
               <dt style={{ color: 'var(--text-muted, #8b949e)' }}>Committer</dt>
               <dd style={{ margin: 0, color: 'var(--text, #c9d1d9)' }}>
-                {commit.committerName || '—'} <span style={{ color: 'var(--text-faint, #6e7681)' }}>&lt;{commit.committerEmail || '—'}&gt;</span>
+                {displayCommit.committerName || '—'} <span style={{ color: 'var(--text-faint, #6e7681)' }}>&lt;{displayCommit.committerEmail || '—'}&gt;</span>
                 <div style={{ color: 'var(--text-faint, #6e7681)', fontSize: 11 }}>
-                  {formatTime(commit.committerTime)}
+                  {formatTime(displayCommit.committerTime)}
                 </div>
               </dd>
             </dl>
@@ -251,13 +292,13 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
 
           <section style={{ marginBottom: 18 }}>
             <h3 style={SECTION_TITLE_STYLE}>Parents</h3>
-            {commit.parents.length === 0 ? (
+            {displayCommit.parents.length === 0 ? (
               <div style={{ fontSize: 12, color: 'var(--text-muted, #8b949e)' }}>
                 Root commit — no parents.
               </div>
             ) : (
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                {commit.parents.map((parent, index) => (
+                {displayCommit.parents.map((parent, index) => (
                   <button
                     key={parent}
                     type="button"
