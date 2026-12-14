@@ -254,9 +254,11 @@ export function createVsCodeHost(options: VsCodeHostOptions = {}): HostBridge {
       listeners.add(listener);
       // The extension may push folders/config/visibility before React has
       // mounted: replay every known event so a late subscriber sees them.
-      if (lastWorkspaceFolders) listener(lastWorkspaceFolders);
+      // Config and visibility go first so workspace tabs auto-open with the
+      // configured page size/scope and never poll while the panel is hidden.
       if (lastConfig) listener(lastConfig);
       if (lastVisibility) listener(lastVisibility);
+      if (lastWorkspaceFolders) listener(lastWorkspaceFolders);
       return () => {
         listeners.delete(listener);
       };

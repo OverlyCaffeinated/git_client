@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { useApp } from '../store';
+import {
+  MAX_HISTORY_LIMIT,
+  MIN_HISTORY_LIMIT,
+  useApp,
+} from '../store';
 import type { RepoSnapshot } from '../types';
 
 /** The remote operation currently in flight for the active tab. */
@@ -44,6 +48,9 @@ export function TopBar({
   } = useApp();
   const [pathInput, setPathInput] = useState(repoPath ?? snapshot?.path ?? '');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // Keep the page size as a draft string while typing: clamping on every
+  // keystroke would turn "2" into "100" before "250" can be entered.
+  const [pageSizeDraft, setPageSizeDraft] = useState(String(config.pageSize));
   const pathInputRef = useRef<HTMLInputElement | null>(null);
   const settingsRef = useRef<HTMLDivElement | null>(null);
 
@@ -51,14 +58,37 @@ export function TopBar({
     setPathInput(repoPath ?? snapshot?.path ?? '');
   }, [repoPath, snapshot?.path]);
 
-  // Dismiss the settings popover when clicking anywhere outside it.
+  useEffect(() => {
+    setPageSizeDraft(String(config.pageSize));
+  }, [config.pageSize]);
+
+  /** Clamp and commit the draft on blur / Enter / Done, not on each keystroke. */
+  const commitPageSize = () => {
+    const parsed = Number(pageSizeDraft);
+    const clamped = Number.isFinite(parsed)
+      ? Math.min(MAX_HISTORY_LIMIT, Math.max(MIN_HISTORY_LIMIT, Math.round(parsed)))
+      : config.pageSize;
+    setPageSizeDraft(String(clamped));
+    if (clamped !== config.pageSize) setConfig({ pageSize: clamped });
+  };
+
+  // Dismiss the settings popover when clicking outside it or pressing Escape.
+  // The listener is on `document` because focus usually stays on the gear
+  // button (a sibling of the popover), so a popover-local key handler misses it.
   useEffect(() => {
     if (!settingsOpen) return;
     const onPointerDown = (event: PointerEvent) => {
       if (!settingsRef.current?.contains(event.target as Node)) setSettingsOpen(false);
     };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSettingsOpen(false);
+    };
     document.addEventListener('pointerdown', onPointerDown);
-    return () => document.removeEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
   }, [settingsOpen]);
 
   const head = snapshot?.head;
@@ -254,14 +284,7 @@ export function TopBar({
             ⚙
           </button>
           {settingsOpen && (
-            <div
-              className="settings-popover"
-              role="dialog"
-              aria-label="Settings"
-              onKeyDown={(event) => {
-                if (event.key === 'Escape') setSettingsOpen(false);
-              }}
-            >
+            <div className="settings-popover" role="dialog" aria-label="Settings">
               <div className="settings-title">Settings</div>
               <label className="settings-row">
                 <span>Auto-refresh</span>
@@ -288,11 +311,15 @@ export function TopBar({
                 <span>Page size</span>
                 <input
                   type="number"
-                  min={100}
-                  max={5000}
+                  min={MIN_HISTORY_LIMIT}
+                  max={MAX_HISTORY_LIMIT}
                   step={100}
-                  value={config.pageSize}
-                  onChange={(event) => setConfig({ pageSize: Number(event.target.value) })}
+                  value={pageSizeDraft}
+                  onChange={(event) => setPageSizeDraft(event.target.value)}
+                  onBlur={commitPageSize}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') commitPageSize();
+                  }}
                 />
               </label>
               <label className="settings-row">
@@ -322,7 +349,10 @@ export function TopBar({
               <button
                 className="btn btn--small"
                 type="button"
-                onClick={() => setSettingsOpen(false)}
+                onClick={() => {
+                  commitPageSize();
+                  setSettingsOpen(false);
+                }}
               >
                 Done
               </button>

@@ -131,8 +131,8 @@ export interface AppState {
   config: AppConfig;
   /** Update preferences from the in-app settings popover (persists in-app). */
   setConfig(patch: Partial<AppConfig>): void;
-  /** Open the host's own settings surface when available (VS Code). */
-  openHostSettings(): void;
+  /** Open the host's own settings surface when available (VS Code only). */
+  openHostSettings?: () => void;
   refresh(): Promise<void>;
   /** Refresh a specific tab — mutations must reload the tab they started in. */
   refreshTab(id: string): Promise<void>;
@@ -358,6 +358,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
     (incoming: Partial<AppConfig>, persist = true) => {
       const previous = configRef.current;
       const next = parseConfig({ ...previous, ...incoming }, previous);
+      // Re-enabling auto-refresh from a zero interval would immediately turn
+      // polling off again; restore the default so the checkbox actually works.
+      if (!previous.autoRefresh && next.autoRefresh && next.pollIntervalSeconds <= 0) {
+        next.pollIntervalSeconds = DEFAULT_POLL_INTERVAL_SECONDS;
+      }
       configRef.current = next;
       setConfigState(next);
       if (persist) {
@@ -367,10 +372,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
           // Storage may be unavailable; the in-memory config still applies.
         }
       }
-      // Keep open tabs on the new defaults when they were still using the old
-      // ones (a page depth the user paged to is never overwritten).
+      // Only tabs that have not loaded a repository take the new defaults.
+      // Mutating a loaded tab's scope/limit without reloading it would leave
+      // the TopBar toggle out of sync with the Timeline and mix page scopes
+      // on "Load more". The setting applies to newly opened repositories.
       updateTabs((current) =>
         current.map((tab) => {
+          if (tab.repoPath || tab.snapshot) return tab;
           const historyLimit =
             tab.historyLimit === previous.pageSize ? next.pageSize : tab.historyLimit;
           const historyScope =
@@ -384,9 +392,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [updateTabs],
   );
 
-  const openHostSettings = useCallback(() => {
-    if (typeof host.openSettings === 'function') host.openSettings();
+  const hostOpenSettings = useCallback(() => {
+    host.openSettings?.();
   }, []);
+  // Only expose the action when the host actually provides it; otherwise the
+  // settings popover would render a no-op "Open VS Code Settings" button in
+  // the Tauri desktop app.
+  const openHostSettings =
+    typeof host.openSettings === 'function' ? hostOpenSettings : undefined;
 
   const pushToast = useCallback((kind: string, message: string, details?: string) => {
     setToasts((prev) => [...prev, makeToast(kind, message, details)].slice(-8));
@@ -563,13 +576,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
       pollInFlightRef.current[id] = true;
       const requestIdAtStart = requestIdRef.current[id] ?? 0;
       const path = tab.repoPath;
+      // A tab auto-opened from workspace folders never went through `load`, so
+      // it has no snapshot or request id and must load unconditionally.
+      const hasSnapshot = Boolean(tab.snapshot);
       try {
-        const changed = await api.checkExternalChanges(path);
+        const changed = hasSnapshot ? await api.checkExternalChanges(path) : true;
         if (
           changed &&
           tabExists(id) &&
           (inFlightRef.current[id] ?? 0) === 0 &&
-          requestIdRef.current[id] === requestIdAtStart
+          (requestIdRef.current[id] ?? 0) === requestIdAtStart
         ) {
           void load(id, path);
         }
@@ -792,7 +808,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const appendToken = loadMoreRequestRef.current[tabId];
       beginRequest(tabId);
       try {
-        const result = await api.openRepository(target, { includeStatus: false });
+        const result = await api.openRepository(target, {
+          limit: configRef.current.pageSize,
+          scope: configRef.current.defaultScope,
+          includeStatus: false,
+        });
         if (requestId !== requestIdRef.current[tabId] || !tabExists(tabId)) return;
         const snap = snapshotFrom(result);
         // Compare only AFTER the backend resolves the canonical root: a
@@ -877,7 +897,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (typeof document === 'undefined') return;
     const onVisibility = () => {
-      if (!document.hidden) void checkActiveTab();
+      if (!document.hidden && webviewVisibleRef.current) void checkActiveTab();
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => document.removeEventListener('visibilitychange', onVisibility);
@@ -909,6 +929,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (typeof event.config.pageSize === 'number') incoming.pageSize = event.config.pageSize;
         if (typeof event.config.pollIntervalSeconds === 'number') {
           incoming.pollIntervalSeconds = event.config.pollIntervalSeconds;
+          // VS Code's interval is authoritative: a positive value enables
+          // polling, zero disables it, regardless of the in-app checkbox.
+          incoming.autoRefresh = event.config.pollIntervalSeconds > 0;
         }
         const scope = scopeFromHost(event.config.defaultHistoryScope);
         if (scope) incoming.defaultScope = scope;
@@ -937,7 +960,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
           // repository is skipped silently — no toast, no dangling empty tab.
           let fetched: RepoSnapshot | null = null;
           try {
-            fetched = snapshotFrom(await api.openRepository(path, { includeStatus: false }));
+            fetched = snapshotFrom(
+              await api.openRepository(path, {
+                limit: configRef.current.pageSize,
+                scope: configRef.current.defaultScope,
+                includeStatus: false,
+              }),
+            );
           } catch {
             continue;
           }
