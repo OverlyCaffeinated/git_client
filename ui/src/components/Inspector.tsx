@@ -175,7 +175,11 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
       const key = `${commitHash}:${summary.path}`;
       const cached = patchCache.current.get(key);
       if (cached) {
+        // Invalidate any older request and clear its spinner: this click wins,
+        // even if a slower uncached file was requested just before it.
+        patchRequestRef.current += 1;
         setPatch(cached);
+        setPatchLoading(false);
         setPatchError(null);
         return;
       }
@@ -211,16 +215,27 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
     setSelectedFile(null);
     setPatch(null);
     setPatchError(null);
+    // Switching to a commit whose first file is cached must not keep the
+    // spinner from the previous commit alive.
+    setPatchLoading(false);
     setAllFiles(null);
     setAllError(null);
     setAllLoading(false);
+
+    // Every exit path (hash/path switch, repository switch, unmount)
+    // invalidates in-flight summary, patch and all-files requests.
+    const invalidate = () => {
+      summaryRequestRef.current += 1;
+      patchRequestRef.current += 1;
+      allRequestRef.current += 1;
+    };
 
     const path = snapshot?.path;
     if (!hash || !path) {
       setSummaries([]);
       setLoading(false);
       setError(null);
-      return;
+      return invalidate;
     }
     setLoading(true);
     setError(null);
@@ -241,6 +256,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
         setLoading(false);
         setError(formatError(reason));
       });
+    return invalidate;
   }, [hash, snapshot?.path]);
 
   const handleFileClick = (summary: FileDiffSummary): void => {
