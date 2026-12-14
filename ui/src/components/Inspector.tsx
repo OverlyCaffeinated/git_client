@@ -1,14 +1,18 @@
 import * as React from 'react';
-import { getCommitDetail, getCommitDiff } from '../api';
-import type { CommitSummary, FileDiff, RepoSnapshot } from '../types';
-import { countFileChanges, DiffView, statusBadge } from './DiffView';
+import { getCommitDetail, getCommitDiff, getCommitFileDiff, getCommitFiles } from '../api';
+import type { CommitSummary, FileDiff, FileDiffSummary, RepoSnapshot } from '../types';
+import { DiffView, statusBadge } from './DiffView';
 
 export interface InspectorProps {
   snapshot: RepoSnapshot;
   hash: string | null;
   onSelect(hash: string): void;
   /** Opens the spacious full-diff modal for this commit (GIT-47). */
-  onExpandDiff?: (hash: string, selectedPath: string | null, files: FileDiff[]) => void;
+  onExpandDiff?: (
+    hash: string,
+    selectedPath: string | null,
+    files: FileDiffSummary[],
+  ) => void;
 }
 
 /* Semantic tokens with the dark desktop palette as fallbacks: in a VS Code
@@ -49,7 +53,6 @@ function formatError(reason: unknown): string {
   if (typeof reason === 'string') return text(reason) ?? 'Unknown error';
   if (reason && typeof reason === 'object') {
     const err = reason as GitErrorLike;
-    // `friendly` already combines message and hint in the Rust GitError.
     const friendly = text(err.friendly);
     if (friendly) return friendly;
     const message = text(err.message);
@@ -69,10 +72,27 @@ const SECTION_TITLE_STYLE: React.CSSProperties = {
   color: 'var(--text-muted, #8b949e)',
 };
 
+/** A summary without a patch still gets a header and a status badge. */
+function placeholderFile(summary: FileDiffSummary): FileDiff {
+  return {
+    path: summary.path,
+    oldPath: summary.oldPath,
+    status: summary.status,
+    isBinary: summary.isBinary,
+    oldSize: null,
+    newSize: null,
+    hunks: [],
+    truncated: false,
+    totalLines: 0,
+    notice: summary.isBinary ? 'Binary file changed.' : null,
+  };
+}
+
 /**
  * Full commit detail panel. Commit metadata comes from the snapshot's history
- * index, or from get_commit_detail when the selection is off-page (GIT-62);
- * the changed-file list and inline patch load on demand with getCommitDiff.
+ * index, or from get_commit_detail when the selection is off-page (GIT-62).
+ * The changed-file list is loaded first as lightweight summaries (GIT-64);
+ * only the selected file's patch is fetched, and cached by `${hash}:${path}`.
  */
 export const Inspector = (props: InspectorProps): React.ReactElement => {
   const { snapshot, hash, onSelect, onExpandDiff } = props;
@@ -87,17 +107,37 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
   const [detail, setDetail] = React.useState<CommitSummary | null>(null);
   const [detailLoading, setDetailLoading] = React.useState(false);
   const [detailError, setDetailError] = React.useState<string | null>(null);
-  const [files, setFiles] = React.useState<FileDiff[]>([]);
+
+  const [summaries, setSummaries] = React.useState<FileDiffSummary[]>([]);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [selectedFile, setSelectedFile] = React.useState<string | null>(null);
+  const [patch, setPatch] = React.useState<FileDiff | null>(null);
+  const [patchLoading, setPatchLoading] = React.useState(false);
+  const [patchError, setPatchError] = React.useState<string | null>(null);
+  const [allFiles, setAllFiles] = React.useState<FileDiff[] | null>(null);
+  const [allLoading, setAllLoading] = React.useState(false);
+  const [allError, setAllError] = React.useState<string | null>(null);
   const [copied, setCopied] = React.useState(false);
+
+  // Patches survive hash switches within this mount: `${hash}:${path}` is the
+  // cache key, so returning to a previously viewed file needs no IPC call.
+  const patchCache = React.useRef<Map<string, FileDiff>>(new Map());
+  const summaryRequestRef = React.useRef(0);
+  const patchRequestRef = React.useRef(0);
+  const allRequestRef = React.useRef(0);
   const inIndex = commit !== null;
 
   React.useEffect(() => {
     setSelectedFile(null);
     setCopied(false);
   }, [hash]);
+
+  // A different repository can reuse commit hashes; its patches must not be
+  // served from the previous repository's cache.
+  React.useEffect(() => {
+    patchCache.current.clear();
+  }, [snapshot?.path]);
 
   React.useEffect(() => {
     let cancelled = false;
@@ -127,35 +167,106 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
     };
   }, [hash, snapshot?.path, inIndex]);
 
+  const loadPatch = React.useCallback(
+    async (commitHash: string, repoPath: string, summary: FileDiffSummary): Promise<void> => {
+      const key = `${commitHash}:${summary.path}`;
+      const cached = patchCache.current.get(key);
+      if (cached) {
+        setPatch(cached);
+        setPatchError(null);
+        return;
+      }
+      const requestId = ++patchRequestRef.current;
+      setPatch(null);
+      setPatchLoading(true);
+      setPatchError(null);
+      try {
+        const file = await getCommitFileDiff(repoPath, commitHash, summary.path, summary.oldPath);
+        if (requestId !== patchRequestRef.current) return;
+        const resolved = file ?? placeholderFile(summary);
+        patchCache.current.set(key, resolved);
+        setPatch(resolved);
+      } catch (reason) {
+        if (requestId !== patchRequestRef.current) return;
+        setPatch(null);
+        setPatchError(formatError(reason));
+      } finally {
+        if (requestId === patchRequestRef.current) setPatchLoading(false);
+      }
+    },
+    [],
+  );
+  const loadPatchRef = React.useRef(loadPatch);
+  loadPatchRef.current = loadPatch;
+
+  // Summaries first: no patch for any file is requested until this lightweight
+  // list has arrived. The first file is auto-selected and its patch loaded.
   React.useEffect(() => {
-    let cancelled = false;
-    // Only the path matters here: unrelated snapshot refreshes must not
-    // refetch an immutable commit diff.
+    const requestId = ++summaryRequestRef.current;
+    patchRequestRef.current += 1;
+    allRequestRef.current += 1;
+    setSelectedFile(null);
+    setPatch(null);
+    setPatchError(null);
+    setAllFiles(null);
+    setAllError(null);
+    setAllLoading(false);
+
     const path = snapshot?.path;
     if (!hash || !path) {
-      setFiles([]);
+      setSummaries([]);
       setLoading(false);
       setError(null);
       return;
     }
     setLoading(true);
     setError(null);
-    getCommitDiff(path, hash)
+    getCommitFiles(path, hash)
       .then((result) => {
-        if (cancelled) return;
-        setFiles(Array.isArray(result) ? result : []);
+        if (requestId !== summaryRequestRef.current) return;
+        const list = Array.isArray(result) ? result : [];
+        setSummaries(list);
         setLoading(false);
+        if (list.length > 0) {
+          setSelectedFile(list[0].path);
+          void loadPatchRef.current(hash, path, list[0]);
+        }
       })
       .catch((reason: unknown) => {
-        if (cancelled) return;
-        setFiles([]);
+        if (requestId !== summaryRequestRef.current) return;
+        setSummaries([]);
         setLoading(false);
         setError(formatError(reason));
       });
-    return () => {
-      cancelled = true;
-    };
   }, [hash, snapshot?.path]);
+
+  const handleFileClick = (summary: FileDiffSummary): void => {
+    setSelectedFile(summary.path);
+    if (hash && snapshot?.path) void loadPatch(hash, snapshot.path, summary);
+  };
+
+  // Explicit "load all" path: full endpoints stay available and are capped by
+  // the backend, but nothing calls them on initial open or on a file click.
+  const handleShowAll = (): void => {
+    setSelectedFile(null);
+    if (allFiles || allLoading) return;
+    if (!hash || !snapshot?.path) return;
+    const requestId = ++allRequestRef.current;
+    setAllLoading(true);
+    setAllError(null);
+    getCommitDiff(snapshot.path, hash)
+      .then((result) => {
+        if (requestId !== allRequestRef.current) return;
+        setAllFiles(Array.isArray(result) ? result : []);
+      })
+      .catch((reason: unknown) => {
+        if (requestId !== allRequestRef.current) return;
+        setAllError(formatError(reason));
+      })
+      .finally(() => {
+        if (requestId === allRequestRef.current) setAllLoading(false);
+      });
+  };
 
   const copyHash = async (): Promise<void> => {
     if (!hash) return;
@@ -178,8 +289,6 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
     );
   }
 
-  // Prefer the in-page commit (always freshest); fall back to the on-demand
-  // detail for hashes outside the loaded window.
   const displayCommit = commit ?? detail;
   const message = displayCommit
     ? (() => {
@@ -190,8 +299,9 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
       })()
     : '';
 
-  const visibleFiles =
-    selectedFile === null ? files : files.filter((file) => file.path === selectedFile);
+  const visibleFiles = selectedFile === null ? (allFiles ?? []) : patch ? [patch] : [];
+  const diffLoading =
+    loading || (selectedFile !== null && patchLoading) || (selectedFile === null && allLoading);
 
   return (
     <div className="inspector" style={{ overflowY: 'auto', height: '100%', padding: '14px 16px' }}>
@@ -327,11 +437,13 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
       <section style={{ marginBottom: 8 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
           <h3 style={{ ...SECTION_TITLE_STYLE, margin: 0, flex: '1 1 auto' }}>
-            Changed files {files.length > 0 && `(${files.length})`}
+            Changed files {summaries.length > 0 && `(${summaries.length})`}
           </h3>
           <button
             type="button"
-            onClick={() => setSelectedFile(null)}
+            onClick={handleShowAll}
+            disabled={summaries.length === 0}
+            title="Fetch the full diff for every changed file"
             style={{
               background: selectedFile === null ? 'var(--button-active-bg, #1f6feb)' : 'var(--button-bg, #21262d)',
               color: selectedFile === null ? '#ffffff' : 'var(--text, #c9d1d9)',
@@ -339,7 +451,9 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
               borderRadius: 5,
               padding: '2px 8px',
               fontSize: 11,
-              cursor: 'pointer',
+              cursor: summaries.length === 0 ? 'not-allowed' : 'pointer',
+              opacity: summaries.length === 0 ? 0.45 : 1,
+              whiteSpace: 'nowrap',
             }}
           >
             All files
@@ -347,8 +461,8 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
           {onExpandDiff && (
             <button
               type="button"
-              disabled={files.length === 0}
-              onClick={() => onExpandDiff(hash, selectedFile, files)}
+              disabled={summaries.length === 0}
+              onClick={() => onExpandDiff(hash, selectedFile, summaries)}
               title="Open the full-size changed files diff view"
               style={{
                 background: 'var(--button-bg, #21262d)',
@@ -357,8 +471,8 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
                 borderRadius: 5,
                 padding: '2px 8px',
                 fontSize: 11,
-                cursor: files.length === 0 ? 'not-allowed' : 'pointer',
-                opacity: files.length === 0 ? 0.45 : 1,
+                cursor: summaries.length === 0 ? 'not-allowed' : 'pointer',
+                opacity: summaries.length === 0 ? 0.45 : 1,
                 whiteSpace: 'nowrap',
               }}
             >
@@ -385,25 +499,24 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
               padding: '6px 8px',
             }}
           >
-            Could not load the diff: {error}
+            Could not load the changed files: {error}
           </div>
         )}
 
-        {!loading && !error && files.length === 0 && (
+        {!loading && !error && summaries.length === 0 && (
           <div style={{ fontSize: 12, color: 'var(--text-muted, #8b949e)' }}>
             No changed files were reported for this commit.
           </div>
         )}
 
-        {!loading && files.length > 0 && (
+        {!loading && summaries.length > 0 && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 2, marginBottom: 10 }}>
-            {files.map((file, index) => {
+            {summaries.map((file, index) => {
               const badge = statusBadge(file.status);
               const color = BADGE_COLORS[badge] ?? {
                 background: 'var(--bg-row, #30363d)',
                 text: 'var(--text, #c9d1d9)',
               };
-              const { additions, deletions } = countFileChanges(file);
               const pathLabel =
                 file.oldPath && file.oldPath !== file.path
                   ? `${file.oldPath} → ${file.path}`
@@ -413,7 +526,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
                 <button
                   key={`${file.path}:${index}`}
                   type="button"
-                  onClick={() => setSelectedFile(active ? null : file.path)}
+                  onClick={() => handleFileClick(file)}
                   title={pathLabel}
                   style={{
                     display: 'flex',
@@ -461,8 +574,8 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
                     {pathLabel}
                   </span>
                   <span style={{ fontFamily: 'var(--font-mono, monospace)', fontSize: 11, whiteSpace: 'nowrap' }}>
-                    <span style={{ color: 'var(--green, #7ee787)' }}>+{additions}</span>{' '}
-                    <span style={{ color: 'var(--red, #ff7b72)' }}>−{deletions}</span>
+                    <span style={{ color: 'var(--green, #7ee787)' }}>+{file.additions}</span>{' '}
+                    <span style={{ color: 'var(--red, #ff7b72)' }}>−{file.deletions}</span>
                   </span>
                 </button>
               );
@@ -470,9 +583,25 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
           </div>
         )}
 
-        {(files.length > 0 || loading) && (
+        {patchError && (
+          <div role="alert" style={{ fontSize: 12, color: 'var(--red, #ff7b72)', marginBottom: 8 }}>
+            Could not load this file's patch: {patchError}
+          </div>
+        )}
+        {allError && (
+          <div role="alert" style={{ fontSize: 12, color: 'var(--red, #ff7b72)', marginBottom: 8 }}>
+            Could not load all files: {allError}
+          </div>
+        )}
+        {!diffLoading && selectedFile !== null && !patch && !patchError && (
+          <div style={{ fontSize: 12, color: 'var(--text-muted, #8b949e)', marginBottom: 8 }}>
+            No patch is available for this file.
+          </div>
+        )}
+
+        {(summaries.length > 0 || loading) && (
           <div style={{ maxHeight: 360, overflow: 'auto', border: '1px solid var(--border, #30363d)', borderRadius: 6 }}>
-            <DiffView files={visibleFiles} loading={loading} repoPath={snapshot.path} />
+            <DiffView files={visibleFiles} loading={diffLoading} repoPath={snapshot.path} />
           </div>
         )}
       </section>

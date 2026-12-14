@@ -3,7 +3,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
-use crate::diff::{parse_unified_diff, MAX_DIFF_LINES};
+use crate::diff::{cap_total_lines, parse_unified_diff, MAX_COMMIT_DIFF_LINES, MAX_DIFF_LINES};
 use crate::error::Result;
 use crate::model::{DiffHunk, DiffLine, FileDiff, FileStatus, LineOrigin};
 use crate::util::run_git;
@@ -111,7 +111,74 @@ impl GitRepo {
             files.extend(self.untracked_previews()?);
         }
         files.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(files)
+        Ok(cap_total_lines(files, MAX_COMMIT_DIFF_LINES))
+    }
+
+    /// Working-tree diff for exactly one file. Renames pass both the old and
+    /// the new path as literal pathspecs so Git can still pair them; an
+    /// untracked file is previewed on its own, never by scanning the whole
+    /// repository for untracked files.
+    pub fn working_file_diff(
+        &self,
+        staged: bool,
+        file_path: &str,
+        old_path: Option<&str>,
+    ) -> Result<Option<FileDiff>> {
+        if file_path.is_empty() {
+            return Ok(None);
+        }
+        if !staged && self.is_untracked(file_path)? {
+            return Ok(self.preview_untracked(file_path));
+        }
+
+        let mut args: Vec<String> = vec![
+            "-c".into(),
+            "core.quotePath=false".into(),
+            // A global option, so it goes before the `diff` subcommand.
+            "--literal-pathspecs".into(),
+            "diff".into(),
+            "--no-color".into(),
+            "--no-ext-diff".into(),
+            "--find-renames".into(),
+            "--full-index".into(),
+            "--src-prefix=a/".into(),
+            "--dst-prefix=b/".into(),
+        ];
+        if staged {
+            args.push("--cached".into());
+        }
+        args.push("--".into());
+        if let Some(old) = old_path {
+            if old != file_path {
+                args.push(old.to_string());
+            }
+        }
+        args.push(file_path.to_string());
+
+        let output = run_git(self.root(), args)?;
+        let files = parse_unified_diff(self, &String::from_utf8_lossy(&output.stdout))?;
+        Ok(files.into_iter().next())
+    }
+
+    /// Ask Git about this one path only. A collapsed untracked `dir/` record is
+    /// reported as `?? dir/`, which `preview_untracked` turns into a notice
+    /// rather than trying to open a directory as a file.
+    fn is_untracked(&self, file_path: &str) -> Result<bool> {
+        let output = run_git(
+            self.root(),
+            [
+                "--literal-pathspecs",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=normal",
+                "--",
+                file_path,
+            ],
+        )?;
+        Ok(output.stdout.split(|&byte| byte == 0).any(|record| {
+            record.starts_with(b"?? ") && &record[3..] == file_path.as_bytes()
+        }))
     }
 
     fn head_is_unborn(&self) -> bool {
@@ -882,5 +949,151 @@ mod tests {
             .join("\n");
         assert!(text.contains("+working"), "{text}");
         assert!(text.contains("-base"), "{text}");
+    }
+
+    fn patch_text(file: &FileDiff) -> String {
+        file.hunks
+            .iter()
+            .flat_map(|hunk| hunk.lines.iter())
+            .map(|line| {
+                let marker = match line.origin {
+                    LineOrigin::Context => ' ',
+                    LineOrigin::Deletion => '-',
+                    LineOrigin::Addition => '+',
+                };
+                format!("{marker}{}", line.content)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn working_file_diff_distinguishes_staged_from_unstaged() {
+        let t = TestRepo::new();
+        t.write("file.txt", b"base\n");
+        t.write("other.txt", b"base\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "base"]);
+
+        t.write("file.txt", b"staged version\n");
+        t.write("other.txt", b"other changed\n");
+        t.repo.stage_files(&paths(&["file.txt"])).expect("stage");
+        t.write("file.txt", b"working version\n");
+
+        let staged = t
+            .repo
+            .working_file_diff(true, "file.txt", None)
+            .expect("staged diff")
+            .expect("staged file");
+        assert_eq!(staged.path, "file.txt");
+        assert!(patch_text(&staged).contains("+staged version"));
+        assert!(!patch_text(&staged).contains("working version"));
+        assert!(!patch_text(&staged).contains("other changed"));
+
+        let unstaged = t
+            .repo
+            .working_file_diff(false, "file.txt", None)
+            .expect("unstaged diff")
+            .expect("unstaged file");
+        assert_eq!(unstaged.path, "file.txt");
+        assert!(patch_text(&unstaged).contains("-staged version"));
+        assert!(patch_text(&unstaged).contains("+working version"));
+        assert!(!patch_text(&unstaged).contains("other changed"));
+    }
+
+    #[test]
+    fn working_file_diff_previews_only_requested_untracked_file() {
+        let t = TestRepo::new();
+        t.write("note.txt", b"first\nsecond\n");
+        // A second, much larger untracked file must never be scanned.
+        t.write("huge.txt", vec![b'x'; 4 * 1024 * 1024 + 16].as_slice());
+
+        let one = t
+            .repo
+            .working_file_diff(false, "note.txt", None)
+            .expect("untracked diff")
+            .expect("untracked file");
+        assert_eq!(one.path, "note.txt");
+        assert_eq!(one.status, FileStatus::Untracked);
+        assert_eq!(one.hunks[0].lines.len(), 2);
+        assert!(patch_text(&one).contains("+first"));
+        assert!(!patch_text(&one).contains("xxxx"));
+        assert!(t
+            .repo
+            .working_file_diff(true, "note.txt", None)
+            .expect("staged lookup")
+            .is_none());
+    }
+
+    #[test]
+    fn working_file_diff_notices_collapsed_untracked_directory() {
+        let t = TestRepo::new();
+        t.write("newdir/one.txt", b"one\n");
+        t.write("newdir/two.txt", b"two\n");
+
+        let dir = t
+            .repo
+            .working_file_diff(false, "newdir/", None)
+            .expect("directory diff")
+            .expect("directory preview");
+        assert_eq!(dir.path, "newdir/");
+        assert_eq!(dir.status, FileStatus::Untracked);
+        assert!(dir.hunks.is_empty());
+        assert_eq!(
+            dir.notice.as_deref(),
+            Some("Untracked directory — stage it to inspect individual files.")
+        );
+    }
+
+    #[test]
+    fn working_file_diff_detects_staged_rename_with_both_paths() {
+        let t = TestRepo::new();
+        t.write("old.txt", b"same content\n");
+        t.write("stay.txt", b"stay\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "base"]);
+
+        fs::rename(t.dir.join("old.txt"), t.dir.join("new.txt")).expect("rename");
+        t.repo.stage_files(&paths(&["old.txt", "new.txt"])).expect("stage rename");
+
+        let diff = t
+            .repo
+            .working_file_diff(true, "new.txt", Some("old.txt"))
+            .expect("staged rename")
+            .expect("rename found");
+        assert_eq!(diff.status, FileStatus::Renamed);
+        assert_eq!(diff.path, "new.txt");
+        assert_eq!(diff.old_path.as_deref(), Some("old.txt"));
+    }
+
+    #[test]
+    fn working_file_diff_uses_literal_pathspecs_for_odd_names() {
+        let odd: Vec<&str> = vec![
+            "app/users/[id]/page.tsx",
+            "a*b.txt",
+            "q?.txt",
+            ":leading.txt",
+            "with space.txt",
+            "-dash.txt",
+        ];
+        let t = TestRepo::new();
+        for &path in &odd {
+            t.write(path, b"base\n");
+        }
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "base"]);
+
+        for &path in &odd {
+            t.write(path, b"changed\n");
+        }
+        for &path in &odd {
+            let diff = t
+                .repo
+                .working_file_diff(false, path, None)
+                .unwrap_or_else(|err| panic!("literal pathspec {path:?}: {err}"))
+                .unwrap_or_else(|| panic!("no diff for {path:?}"));
+            assert_eq!(diff.path, path, "odd path {path:?}");
+            assert!(patch_text(&diff).contains("+changed"), "{path:?}");
+        }
     }
 }

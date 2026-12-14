@@ -292,6 +292,20 @@ pub struct DiffHunk {
     pub lines: Vec<DiffLine>,
 }
 
+/// Lightweight changed-file metadata for one commit or side of the working
+/// tree. Generated from `--raw`/`--numstat`, so no hunks are serialized until
+/// the user actually opens a file (GIT-64).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDiffSummary {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub status: FileStatus,
+    pub additions: usize,
+    pub deletions: usize,
+    pub is_binary: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FileDiff {

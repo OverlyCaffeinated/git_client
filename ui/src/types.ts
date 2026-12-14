@@ -210,6 +210,16 @@ export interface DiffHunk {
   lines: DiffLine[];
 }
 
+/** Lightweight changed-file metadata: no hunks are generated or transferred. */
+export interface FileDiffSummary {
+  path: string;
+  oldPath: string | null;
+  status: FileStatus;
+  additions: number;
+  deletions: number;
+  isBinary: boolean;
+}
+
 export interface FileDiff {
   path: string;
   oldPath: string | null;

@@ -11,6 +11,7 @@ import { host } from './host';
 import { useApp } from './store';
 import type {
   FileDiff,
+  FileDiffSummary,
   GraphConnection,
   GraphLayout,
   GraphRow,
@@ -22,7 +23,7 @@ import { TopBar, type SyncOperation } from './components/TopBar';
 import { Sidebar } from './components/Sidebar';
 import { Timeline } from './components/Timeline';
 import { Inspector } from './components/Inspector';
-import { DiffView } from './components/DiffView';
+import { countFileChanges, DiffView } from './components/DiffView';
 import { StagingPanel } from './components/StagingPanel';
 import { CommitComposer } from './components/CommitComposer';
 import { EmptyState } from './components/EmptyState';
@@ -31,7 +32,7 @@ import { ErrorToasts } from './components/ErrorToasts';
 import { ShortcutsOverlay } from './components/ShortcutsOverlay';
 import { BranchNameDialog } from './components/BranchNameDialog';
 import { ConfirmDialog } from './components/ConfirmDialog';
-import { FullDiffModal } from './components/FullDiffModal';
+import { FullDiffModal, type FullDiffSource } from './components/FullDiffModal';
 import { useShortcuts } from './hooks/useShortcuts';
 
 interface ErrorLike {
@@ -87,6 +88,19 @@ function snapshotFrom(value: unknown): RepoSnapshot | null {
   }
   if ('commits' in value && 'head' in value) return value as RepoSnapshot;
   return null;
+}
+
+/** Full FileDiffs -> lightweight summaries for the lazy full-diff modal. */
+function toSummary(file: FileDiff): FileDiffSummary {
+  const { additions, deletions } = countFileChanges(file);
+  return {
+    path: file.path,
+    oldPath: file.oldPath,
+    status: file.status,
+    additions,
+    deletions,
+    isBinary: file.isBinary,
+  };
 }
 
 /* ---------- Branch dialogs (GIT-37) ---------- */
@@ -282,18 +296,24 @@ export default function App() {
   const [branchDialogOpen, setBranchDialogOpen] = useState(false);
   const [branchStartPoint, setBranchStartPoint] = useState<string | null | undefined>(undefined);
   const [deleteDialog, setDeleteDialog] = useState<DeleteDialogState | null>(null);
+  // `workingDiff` is only loaded for an explicit "All files"/"Full diff"
+  // action; a StagingPanel click fetches that one file via getWorkingFileDiff.
   const [workingDiff, setWorkingDiff] = useState<FileDiff[]>([]);
   const [diffLoading, setDiffLoading] = useState(false);
+  const [selectedPatch, setSelectedPatch] = useState<FileDiff | null>(null);
+  const [selectedPatchLoading, setSelectedPatchLoading] = useState(false);
+  const workingFileRequestRef = useRef(0);
   const [selectedWorkingFile, setSelectedWorkingFile] = useState<{
     path: string;
     staged: boolean;
+    oldPath: string | null;
   } | null>(null);
   const [showAllWorkingFiles, setShowAllWorkingFiles] = useState(false);
 
   // Full-size changed-files diff modal (GIT-47), scoped to the active tab.
   type FullDiffTarget = { kind: 'commit'; hash: string } | { kind: 'working' };
   const [fullDiff, setFullDiff] = useState<FullDiffTarget | null>(null);
-  const [fullDiffFiles, setFullDiffFiles] = useState<FileDiff[]>([]);
+  const [fullDiffFiles, setFullDiffFiles] = useState<FileDiffSummary[]>([]);
   const [fullDiffLoading, setFullDiffLoading] = useState(false);
   const [fullDiffInitialPath, setFullDiffInitialPath] = useState<string | null>(null);
   const fullDiffRequestRef = useRef(0);
@@ -334,6 +354,8 @@ export default function App() {
   const layout = useMemo(() => computeGraphLayout(snapshot), [snapshot]);
   const status = snapshot?.status ?? null;
   const stagedCount = status?.staged.length ?? 0;
+  const hasChanges =
+    !!status && status.staged.length + status.unstaged.length + status.untracked.length > 0;
   const hasConflicts = status?.hasConflicts ?? false;
   const statusLoading = !!snapshot && status === null;
   const stagedSignature =
@@ -358,9 +380,13 @@ export default function App() {
     () =>
       showAllWorkingFiles || !effectiveSelection
         ? workingDiff
-        : workingDiff.filter((file) => file.path === effectiveSelection.path),
-    [workingDiff, showAllWorkingFiles, effectiveSelection],
+        : selectedPatch
+          ? [selectedPatch]
+          : [],
+    [workingDiff, showAllWorkingFiles, effectiveSelection, selectedPatch],
   );
+  const changesLoading =
+    showAllWorkingFiles || !effectiveSelection ? diffLoading : selectedPatchLoading;
 
   // Persist sidebar widths across sessions through the host (localStorage in
   // Tauri, webview state in VS Code).
@@ -413,6 +439,9 @@ export default function App() {
     setSelectedWorkingFile(null);
     setShowAllWorkingFiles(false);
     setWorkingDiff([]);
+    workingFileRequestRef.current += 1;
+    setSelectedPatch(null);
+    setSelectedPatchLoading(false);
     setBranchDialogOpen(false);
     setBranchStartPoint(undefined);
     setDeleteDialog(null);
@@ -427,17 +456,18 @@ export default function App() {
 
   useEffect(() => {
     if (selectedWorkingFile && !effectiveSelection) {
+      workingFileRequestRef.current += 1;
       setSelectedWorkingFile(null);
       setShowAllWorkingFiles(false);
+      setSelectedPatch(null);
     }
   }, [selectedWorkingFile, effectiveSelection]);
 
-  // Working-tree diff for the Changes tab. `snapshot` is replaced on every
-  // refresh (including the external-change poller), so staged, unstaged and
-  // untracked edits made inside or outside the app all reload the diff rather
-  // than leaving a stale one behind. Skip entirely while the tab is hidden.
+  // Full working-tree diff is loaded ONLY for the explicit "All files" view.
+  // `snapshot` is replaced on every refresh, so a visible all-files view is
+  // refreshed too; a single-file selection never triggers it (GIT-64).
   useEffect(() => {
-    if (rightTab !== 'changes' || !repoPath) {
+    if (rightTab !== 'changes' || !repoPath || !showAllWorkingFiles) {
       setDiffLoading(false);
       if (!repoPath) setWorkingDiff([]);
       return;
@@ -464,10 +494,10 @@ export default function App() {
   }, [
     repoPath,
     rightTab,
+    showAllWorkingFiles,
     snapshot,
     workingStaged,
     stagedSignature,
-    effectiveSelection?.path,
     pushToast,
   ]);
 
@@ -751,15 +781,37 @@ export default function App() {
     finishDelete(force, false);
   }, [deleteDialog, finishDelete]);
 
-  const handleSelectFile = useCallback((path: string, staged: boolean) => {
-    setSelectedWorkingFile({ path, staged });
-    setShowAllWorkingFiles(false);
-  }, []);
+  // A StagingPanel click loads only that file: never the whole working tree,
+  // and never a scan of all untracked files on the backend (GIT-64).
+  const handleSelectFile = useCallback(
+    (path: string, staged: boolean, oldPath: string | null) => {
+      setSelectedWorkingFile({ path, staged, oldPath });
+      setShowAllWorkingFiles(false);
+      if (!repoPath) return;
+      const requestId = ++workingFileRequestRef.current;
+      setSelectedPatch(null);
+      setSelectedPatchLoading(true);
+      api
+        .getWorkingFileDiff(repoPath, staged, path, oldPath)
+        .then((file) => {
+          if (requestId === workingFileRequestRef.current) setSelectedPatch(file);
+        })
+        .catch((error: unknown) => {
+          if (requestId !== workingFileRequestRef.current) return;
+          setSelectedPatch(null);
+          pushToast('error', errorMessage(error), errorDetails(error));
+        })
+        .finally(() => {
+          if (requestId === workingFileRequestRef.current) setSelectedPatchLoading(false);
+        });
+    },
+    [repoPath, pushToast],
+  );
 
-  // Inspector has already loaded this commit's diff — reuse it instead of a
-  // second IPC round trip, so the modal opens focused with no loading flash.
+  // The Inspector already loaded this commit's summaries — reuse them so the
+  // modal can open focused with no loading flash and fetch patches itself.
   const openCommitDiff = useCallback(
-    (hash: string, selectedPath: string | null, files: FileDiff[]) => {
+    (hash: string, selectedPath: string | null, files: FileDiffSummary[]) => {
       fullDiffRequestRef.current += 1;
       setFullDiff({ kind: 'commit', hash });
       setFullDiffFiles(files ?? []);
@@ -770,10 +822,27 @@ export default function App() {
   );
 
   const openWorkingDiff = useCallback(() => {
+    if (!repoPath) return;
+    const requestId = ++fullDiffRequestRef.current;
     setFullDiff({ kind: 'working' });
     setFullDiffFiles([]);
     setFullDiffInitialPath(effectiveSelection?.path ?? null);
-  }, [effectiveSelection?.path]);
+    setFullDiffLoading(true);
+    // Explicit action only: the full endpoint is capped by git-core.
+    api
+      .getWorkingDiff(repoPath, workingStaged)
+      .then((files) => {
+        if (requestId !== fullDiffRequestRef.current) return;
+        setFullDiffFiles((files ?? []).map(toSummary));
+        setFullDiffLoading(false);
+      })
+      .catch((error: unknown) => {
+        if (requestId !== fullDiffRequestRef.current) return;
+        setFullDiffFiles([]);
+        setFullDiffLoading(false);
+        pushToast('error', errorMessage(error), errorDetails(error));
+      });
+  }, [repoPath, workingStaged, effectiveSelection?.path, pushToast]);
 
   const closeFullDiff = useCallback(() => {
     fullDiffRequestRef.current += 1;
@@ -840,6 +909,12 @@ export default function App() {
       : 'Working tree changes';
   const fullDiffSubtitle =
     fullDiff?.kind === 'commit' ? `Commit ${fullDiff.hash}` : (repoPath ?? undefined);
+  const fullDiffSource: FullDiffSource | null =
+    fullDiff && repoPath
+      ? fullDiff.kind === 'commit'
+        ? { kind: 'commit', repoPath, hash: fullDiff.hash }
+        : { kind: 'working', repoPath, staged: workingStaged }
+      : null;
 
   useShortcuts(
     {
@@ -973,7 +1048,7 @@ export default function App() {
                     <button
                       type="button"
                       className="btn btn--ghost btn--small"
-                      disabled={workingDiff.length === 0}
+                      disabled={!hasChanges}
                       onClick={openWorkingDiff}
                       title="Open working-tree diffs in the full-size viewer"
                     >
@@ -1012,7 +1087,7 @@ export default function App() {
                       </button>
                     </div>
                   )}
-                  <DiffView files={visibleWorkingDiff} loading={diffLoading} repoPath={repoPath} />
+                  <DiffView files={visibleWorkingDiff} loading={changesLoading} repoPath={repoPath} />
                 </div>
               )}
             </div>
@@ -1028,13 +1103,15 @@ export default function App() {
       <ShortcutsOverlay open={shortcutsOpen} onClose={closeShortcuts} hostKind={host.kind} />
       {fullDiff && (
         <FullDiffModal
+          key={`${fullDiff.kind}:${fullDiff.kind === 'commit' ? fullDiff.hash : workingStaged}`}
           open
           title={fullDiffTitle}
           subtitle={fullDiffSubtitle}
-          files={fullDiff.kind === 'working' ? workingDiff : fullDiffFiles}
-          loading={fullDiff.kind === 'working' ? diffLoading : fullDiffLoading}
+          files={fullDiffFiles}
+          loading={fullDiffLoading}
           repoPath={repoPath}
           initialPath={fullDiffInitialPath}
+          source={fullDiffSource}
           onClose={closeFullDiff}
         />
       )}

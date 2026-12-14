@@ -358,6 +358,50 @@ fn malformed_json_returns_structured_errors_and_does_not_crash() {
 }
 
 #[test]
+fn lazy_single_file_diff_commands_use_the_camel_case_params() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    repo.commit_file("a.txt", "one\n");
+    repo.commit_file("b.txt", "two\n");
+    let hash = git(&repo.path, &["rev-parse", "HEAD"]);
+
+    let summaries = assert_ok(&client.send(
+        "get_commit_files",
+        json!({ "path": path, "hash": hash }),
+    ));
+    assert_eq!(summaries.as_array().map(Vec::len), Some(1));
+    assert_eq!(summaries[0]["path"], "b.txt");
+    assert_eq!(summaries[0]["status"], "added");
+    assert_eq!(summaries[0]["additions"], 1);
+
+    let patch = assert_ok(&client.send(
+        "get_commit_file_diff",
+        json!({ "path": path, "hash": hash, "filePath": "b.txt", "oldPath": null }),
+    ));
+    assert_eq!(patch["path"], "b.txt");
+
+    repo.write("untracked.txt", "preview\n");
+    let working = assert_ok(&client.send(
+        "get_working_file_diff",
+        json!({
+            "path": path,
+            "staged": false,
+            "filePath": "untracked.txt",
+            "oldPath": null,
+        }),
+    ));
+    assert_eq!(working["status"], "untracked");
+
+    // An omitted optional key must behave exactly like an explicit null.
+    let no_old_path = assert_ok(&client.send(
+        "get_working_file_diff",
+        json!({ "path": path, "staged": false, "filePath": "untracked.txt" }),
+    ));
+    assert_eq!(no_old_path["path"], "untracked.txt");
+}
+
+#[test]
 fn pipelined_concurrent_requests_are_complete_and_correlated_by_id() {
     let repo = TempRepo::new();
     let mut client = RpcClient::spawn();

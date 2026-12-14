@@ -12,6 +12,7 @@ import type {
   CommitOptions,
   CommitSummary,
   FileDiff,
+  FileDiffSummary,
   HistoryOptions,
   HistoryPage,
   RepoSnapshot,
@@ -43,8 +44,29 @@ export const checkExternalChanges = (path: string): Promise<boolean> =>
 export const getCommitDiff = (path: string, hash: string): Promise<FileDiff[]> =>
   host.invoke<FileDiff[]>('get_commit_diff', { path, hash });
 
+/** GIT-64: changed-file list without hunks; load patches one file at a time. */
+export const getCommitFiles = (path: string, hash: string): Promise<FileDiffSummary[]> =>
+  host.invoke<FileDiffSummary[]>('get_commit_files', { path, hash });
+
+export const getCommitFileDiff = (
+  path: string,
+  hash: string,
+  filePath: string,
+  oldPath: string | null,
+): Promise<FileDiff | null> =>
+  host.invoke<FileDiff | null>('get_commit_file_diff', { path, hash, filePath, oldPath });
+
 export const getWorkingDiff = (path: string, staged: boolean): Promise<FileDiff[]> =>
   host.invoke<FileDiff[]>('get_working_diff', { path, staged });
+
+/** GIT-64: one staged/unstaged/untracked file's patch, never the whole tree. */
+export const getWorkingFileDiff = (
+  path: string,
+  staged: boolean,
+  filePath: string,
+  oldPath: string | null,
+): Promise<FileDiff | null> =>
+  host.invoke<FileDiff | null>('get_working_file_diff', { path, staged, filePath, oldPath });
 
 /** A single page of history; never re-sends branches, tags or status. */
 export const getHistoryPage = (path: string, opts: HistoryOptions): Promise<HistoryPage> =>

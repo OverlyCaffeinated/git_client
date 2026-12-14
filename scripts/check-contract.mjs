@@ -205,6 +205,13 @@ for (const [method, key] of [
   ['get_history_page', 'opts'],
   ['get_commit_detail', 'hash'],
   ['get_branch_delete_info', 'name'],
+  // GIT-64: single-file diff lookups must use the same camelCase keys on all
+  // three surfaces (`oldPath` is optional but still sent explicitly).
+  ['get_commit_files', 'hash'],
+  ['get_commit_file_diff', 'filePath'],
+  ['get_commit_file_diff', 'oldPath'],
+  ['get_working_file_diff', 'filePath'],
+  ['get_working_file_diff', 'oldPath'],
 ]) {
   if (!ui.get(method)?.params.has(key)) fail(`${method}: UI does not send camelCase key '${key}'`);
   if (!tauri.get(method)?.has(key)) fail(`${method}: Tauri does not accept camelCase key '${key}'`);
@@ -283,6 +290,24 @@ if (!/'currentBranch'/.test(sources.types) || !/'allRefs'/.test(sources.types)) 
 }
 if (!/CurrentBranch/.test(sources.model) || !/AllRefs/.test(sources.model)) {
   fail('HistoryScope (git-core/src/model.rs) must offer CurrentBranch and AllRefs');
+}
+
+// GIT-64: the lightweight summary model is consumed by every host, so its
+// camelCase fields must agree between the Rust model and the TS mirror.
+requireFields(
+  sources.types,
+  'export interface FileDiffSummary {',
+  ['path', 'oldPath', 'status', 'additions', 'deletions', 'isBinary'],
+  'FileDiffSummary (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct FileDiffSummary {',
+  ['pub path', 'pub old_path', 'pub status', 'pub additions', 'pub deletions', 'pub is_binary'],
+  'FileDiffSummary (git-core/src/model.rs)',
+);
+if (!hasCamelCaseSerde(sources.model, 'FileDiffSummary')) {
+  fail('FileDiffSummary (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]');
 }
 requireFields(
   sources.types,

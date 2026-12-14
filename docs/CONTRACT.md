@@ -178,7 +178,10 @@ history/ref/sync mutations return `void` and the UI performs a single scoped
 `open_repository(path, opts?)`, `validate_path(path)`,
 `get_snapshot(path, opts?)`, `get_status(path)`, `get_history_page(path, opts)`,
 `get_commit_detail(path, hash)`, `get_branch_delete_info(path, name)`,
-`get_commit_diff(path, hash)`, `get_working_diff(path, staged)`,
+`get_commit_diff(path, hash)`, `get_commit_files(path, hash)`,
+`get_commit_file_diff(path, hash, filePath, oldPath)`,
+`get_working_diff(path, staged)`,
+`get_working_file_diff(path, staged, filePath, oldPath)`,
 `checkout_branch(path, name)`, `create_branch(path, opts)`,
 `delete_branch(path, name, force, delete_remote)`, `stage_files(path, paths)`,
 `unstage_files(path, paths)`, `stage_all(path)`, `unstage_all(path)`,
@@ -230,7 +233,8 @@ export const getSnapshot = (path: string): Promise<RepoSnapshot> =>
   invoke('get_snapshot', { path });
 ```
 Also export `openRepository`, `validatePath`, `getCommitDiff`,
-`getWorkingDiff`, `getHistoryPage`, `getCommitDetail`, `getBranchDeleteInfo`,
+`getCommitFiles`, `getCommitFileDiff`, `getWorkingDiff`, `getWorkingFileDiff`,
+`getHistoryPage`, `getCommitDetail`, `getBranchDeleteInfo`,
 `checkoutBranch`, `createBranch`, `deleteBranch`, `stageFiles`, `unstageFiles`,
 `stageAll`, `unstageAll`, `commitChanges`, `headLabel`.
 
@@ -258,7 +262,7 @@ Components (props fixed so owners stay independent):
 - `Timeline` + `GraphCanvas` (E): `{ snapshot: RepoSnapshot; layout: GraphLayout; selectedHash: string|null; onSelect(hash:string):void }`
 - `Inspector` (E): `{ snapshot: RepoSnapshot; hash: string|null; onSelect(hash:string):void }`
 - `DiffView` (E): `{ files: FileDiff[]; loading: boolean }` — reusable for commits and working tree.
-- `StagingPanel` (F): `{ snapshot: RepoSnapshot; onStage(paths:string[]):void; onUnstage(paths:string[]):void; onStageAll():void; onUnstageAll():void; onSelectFile(path:string,staged:boolean):void }`
+- `StagingPanel` (F): `{ snapshot: RepoSnapshot; onStage(paths:string[]):void; onUnstage(paths:string[]):void; onStageAll():void; onUnstageAll():void; onSelectFile(path:string,staged:boolean,oldPath:string|null):void }`
 - `CommitComposer` (F): `{ stagedCount: number; identityOk: boolean; onCommit(summary:string, description:string):void }`
 - `EmptyState`, `ErrorToasts`, `ShortcutsOverlay`, `useShortcuts` (F).
 
@@ -336,7 +340,7 @@ pushRemote(path: string): Promise<RepoSnapshot>   // invoke('push_remote', { pat
 - **`git-core`** is UI- and host-agnostic. It owns `GitRepo`, every view model,
   `GitError`, and — since GIT-53 — the shared watcher lifecycle
   (`git_core::WatcherState`, re-exported from `git-core/src/lib.rs`).
-- **Desktop host:** `src-tauri` registers the 22 commands below with Tauri and
+- **Desktop host:** `src-tauri` registers the 25 commands below with Tauri and
   manages one `git_core::WatcherState` via `State`. The UI calls them through
   `@tauri-apps/api/core`'s `invoke`.
 - **VS Code host (planned):** a long-lived `git-rpc` process speaks the
@@ -415,7 +419,7 @@ spec: no `jsonrpc` version field, no `error.code`/`error.message` object, no
 notifications, and no batch requests. See `docs/adr/0002-dual-host-vscode.md`
 for the decision and rationale.
 
-### Command registry (all 22, names and params from `ui/src/api.ts`)
+### Command registry (all 25, names and params from `ui/src/api.ts`)
 
 | `method` | JS export (`ui/src/api.ts`) | `params` keys (camelCase) | `result` |
 | --- | --- | --- | --- |
@@ -425,7 +429,10 @@ for the decision and rationale.
 | `get_status` | `getStatus` | `path` | `WorkingTreeStatus` |
 | `check_external_changes` | `checkExternalChanges` | `path` | `boolean` |
 | `get_commit_diff` | `getCommitDiff` | `path`, `hash` | `FileDiff[]` |
+| `get_commit_files` | `getCommitFiles` | `path`, `hash` | `FileDiffSummary[]` |
+| `get_commit_file_diff` | `getCommitFileDiff` | `path`, `hash`, `filePath`, `oldPath` | `FileDiff \| null` |
 | `get_working_diff` | `getWorkingDiff` | `path`, `staged` | `FileDiff[]` |
+| `get_working_file_diff` | `getWorkingFileDiff` | `path`, `staged`, `filePath`, `oldPath` | `FileDiff \| null` |
 | `get_history_page` | `getHistoryPage` | `path`, `opts` | `HistoryPage` |
 | `get_commit_detail` | `getCommitDetail` | `path`, `hash` | `CommitSummary \| null` |
 | `get_branch_delete_info` | `getBranchDeleteInfo` | `path`, `name` | `BranchDeleteInfo` |
@@ -441,6 +448,26 @@ for the decision and rationale.
 | `unstage_all` | `unstageAll` | `path` | `WorkingTreeStatus` |
 | `commit` | `commitChanges` | `path`, `opts` | `void` |
 | `head_label` | `headLabel` | `path` | `string` |
+
+GIT-64 adds a lightweight summary model and three lazy diff paths. The UI opens
+a commit with `getCommitFiles` (raw + numstat, no hunks), then loads each visible
+patch with `getCommitFileDiff`; the Changes tab loads one file at a time with
+`getWorkingFileDiff`. Both `filePath` and `oldPath` are literal pathspecs (the
+latter is `null` except for renames), so names containing globs, colons, spaces
+or leading dashes stay exact. The full `getCommitDiff` / `getWorkingDiff`
+endpoints remain only for explicit "load all" actions and are capped at
+`MAX_COMMIT_DIFF_LINES` in total.
+
+```ts
+interface FileDiffSummary {
+  path: string;
+  oldPath: string | null;
+  status: FileStatus;
+  additions: number;
+  deletions: number;
+  isBinary: boolean;
+}
+```
 
 Note the one intentional name mismatch: the Rust command and wire method are
 `commit`, while the JS export is `commitChanges` to avoid shadowing. Unknown

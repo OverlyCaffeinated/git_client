@@ -8,7 +8,8 @@ export interface StagingPanelProps {
   onUnstage(paths: string[]): void;
   onStageAll(): void;
   onUnstageAll(): void;
-  onSelectFile(path: string, staged: boolean): void;
+  /** `oldPath` lets the caller fetch a staged rename with both pathspecs. */
+  onSelectFile(path: string, staged: boolean, oldPath: string | null): void;
 }
 
 type FileStatusValue = FileChange['status'];
@@ -271,7 +272,7 @@ interface FileSectionProps {
   selectedKeys: Set<string>;
   emptyHint: string;
   onToggle(key: string): void;
-  onSelectFile(path: string, staged: boolean): void;
+  onSelectFile(path: string, staged: boolean, oldPath: string | null): void;
   onAction(paths: string[]): void;
   onAll(): void;
 }
@@ -324,7 +325,7 @@ function FileSection({
                 staged={staged}
                 selected={selectedKeys.has(key)}
                 onToggle={() => onToggle(key)}
-                onSelect={() => onSelectFile(change.path, staged)}
+                onSelect={() => onSelectFile(change.path, staged, change.oldPath ?? null)}
                 onAction={() => onAction([change.path])}
               />
             );

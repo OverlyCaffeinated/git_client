@@ -409,10 +409,33 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             let hash = param_string(params, "hash")?;
             to_value(GitRepo::open(&path)?.commit_diff(&hash)?)
         }
+        "get_commit_files" => {
+            let path = param_string(params, "path")?;
+            let hash = param_string(params, "hash")?;
+            to_value(GitRepo::open(&path)?.commit_files(&hash)?)
+        }
+        "get_commit_file_diff" => {
+            let path = param_string(params, "path")?;
+            let hash = param_string(params, "hash")?;
+            let file_path = param_string(params, "filePath")?;
+            let old_path = param_opt_value::<String>(params, "oldPath")?;
+            to_value(GitRepo::open(&path)?.commit_file_diff(&hash, &file_path, old_path.as_deref())?)
+        }
         "get_working_diff" => {
             let path = param_string(params, "path")?;
             let staged = param_bool(params, "staged")?;
             to_value(GitRepo::open(&path)?.working_diff(staged)?)
+        }
+        "get_working_file_diff" => {
+            let path = param_string(params, "path")?;
+            let staged = param_bool(params, "staged")?;
+            let file_path = param_string(params, "filePath")?;
+            let old_path = param_opt_value::<String>(params, "oldPath")?;
+            to_value(GitRepo::open(&path)?.working_file_diff(
+                staged,
+                &file_path,
+                old_path.as_deref(),
+            )?)
         }
         "get_history_page" => {
             let path = param_string(params, "path")?;

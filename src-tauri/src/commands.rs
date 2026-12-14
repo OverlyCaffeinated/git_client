@@ -10,9 +10,9 @@ use std::path::PathBuf;
 use tauri::State;
 
 use git_core::{
-    BranchDeleteInfo, BranchOptions, CommitOptions, CommitSummary, FileDiff, GitError,
-    GitErrorKind, GitRepo, HistoryOptions, HistoryPage, RepoSnapshot, RepoValidation, RepoWatcher,
-    Result, SnapshotOptions, WatcherState, WorkingTreeStatus,
+    BranchDeleteInfo, BranchOptions, CommitOptions, CommitSummary, FileDiff, FileDiffSummary,
+    GitError, GitErrorKind, GitRepo, HistoryOptions, HistoryPage, RepoSnapshot, RepoValidation,
+    RepoWatcher, Result, SnapshotOptions, WatcherState, WorkingTreeStatus,
 };
 
 fn repo(path: &str) -> Result<GitRepo> {
@@ -157,9 +157,41 @@ pub async fn get_commit_diff(path: String, hash: String) -> Result<Vec<FileDiff>
     blocking(move || repo(&path)?.commit_diff(&hash)).await
 }
 
+/// Lightweight changed-file list for a commit (no hunks yet, GIT-64).
+#[tauri::command]
+pub async fn get_commit_files(path: String, hash: String) -> Result<Vec<FileDiffSummary>> {
+    blocking(move || repo(&path)?.commit_files(&hash)).await
+}
+
+/// One file's patch from a commit; `oldPath` is supplied for renames.
+#[tauri::command]
+pub async fn get_commit_file_diff(
+    path: String,
+    hash: String,
+    file_path: String,
+    old_path: Option<String>,
+) -> Result<Option<FileDiff>> {
+    blocking(move || repo(&path)?.commit_file_diff(&hash, &file_path, old_path.as_deref())).await
+}
+
 #[tauri::command]
 pub async fn get_working_diff(path: String, staged: bool) -> Result<Vec<FileDiff>> {
     blocking(move || repo(&path)?.working_diff(staged)).await
+}
+
+/// One file's patch from the index or work tree; untracked files are previewed
+/// individually instead of scanning every untracked file in the repository.
+#[tauri::command]
+pub async fn get_working_file_diff(
+    path: String,
+    staged: bool,
+    file_path: String,
+    old_path: Option<String>,
+) -> Result<Option<FileDiff>> {
+    blocking(move || {
+        repo(&path)?.working_file_diff(staged, &file_path, old_path.as_deref())
+    })
+    .await
 }
 
 #[tauri::command]
