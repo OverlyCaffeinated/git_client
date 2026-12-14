@@ -404,8 +404,19 @@ shared source of truth for both hosts.
 It acquires the VS Code API once, posts messages, and correlates replies by an
 integer `id`; replies may arrive out of order.
 
+The webview announces readiness first: as soon as `host-vscode.ts` attaches its
+`window` `message` listener it posts `{ type: 'ready' }` exactly once (one
+announcement per `HostBridge` instance; the runtime `host` is a singleton). The
+extension must wait for this handshake before pushing workspace folders or any
+other unsolicited event — messages sent before the listener exists cannot be
+received by a webview, and retry timers are not a substitute for the handshake.
+Host events received before a listener subscribes are replayed by
+`subscribeHostEvents`, so a listener registered after the folders arrive still
+sees them.
+
 | Direction | Message | Notes |
 | --- | --- | --- |
+| webview → extension | `{ type: 'ready' }` | Sent once when the message listener attaches; the extension may then push host events. No `id`, no reply. |
 | webview → extension | `{ type: 'rpc', id, method, params }` | `method`/`params` are the registry entries above. |
 | extension → webview | `{ type: 'rpcResult', id, ok, result }` or `{ type: 'rpcResult', id, ok: false, error }` | `error` is the exact `GitError` object, not a wrapper. |
 | webview → extension | `{ type: 'openDirectoryDialog', id, title }` | Ask the extension to show a native folder picker. |

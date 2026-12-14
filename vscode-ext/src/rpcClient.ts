@@ -103,11 +103,13 @@ export class RpcClient {
 
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
+      // Serialize before registering the request: an unserializable `params`
+      // value must not leave an unreachable entry in `pending`.
+      const line = `${JSON.stringify({ id, method, params })}\n`;
       this.pending.set(id, {
         resolve: resolve as (value: unknown) => void,
         reject,
       });
-      const line = `${JSON.stringify({ id, method, params })}\n`;
       child.stdin.write(line, (error) => {
         if (!error) return;
         const request = this.pending.get(id);
@@ -177,14 +179,28 @@ export class RpcClient {
     this.buffer = '';
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string | Buffer) => this.onStdout(chunk));
+    // Capture `child` in every listener so events from a dead process cannot
+    // clobber the state of a replacement spawned by a later `call()`.
+    child.stdout.on('data', (chunk: string | Buffer) => this.onStdout(child, chunk));
     child.stderr.on('data', (chunk: string | Buffer) => this.onStderr(chunk));
-    child.on('error', (error: Error) => this.onProcessError(error));
-    child.on('exit', (code: number | null, signal: string | null) => this.onExit(code, signal));
+    child.stdin.on('error', (error: Error) => this.onStdinError(child, error));
+    child.on('error', (error: Error) => this.onProcessError(child, error));
+    child.on('exit', (code: number | null, signal: string | null) =>
+      this.onExit(child, code, signal),
+    );
     return child;
   }
 
-  private onStdout(chunk: string | Buffer): void {
+  private onStdinError(child: RpcProcess, error: Error): void {
+    if (this.child !== child) return;
+    // A failed spawn (ENOENT) or a write to a dead pipe (EPIPE) surfaces here
+    // as a stream 'error'. Without a listener Node treats it as uncaught and
+    // crashes the extension host; the write callback rejects the request.
+    this.logger.appendLine(`git-rpc: stdin error: ${messageOf(error)}`);
+  }
+
+  private onStdout(child: RpcProcess, chunk: string | Buffer): void {
+    if (this.child !== child) return;
     this.buffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
     let newline = this.buffer.indexOf('\n');
     while (newline !== -1) {
@@ -230,13 +246,15 @@ export class RpcClient {
     }
   }
 
-  private onProcessError(error: Error): void {
+  private onProcessError(child: RpcProcess, error: Error): void {
+    if (this.child !== child) return;
     this.logger.appendLine(`git-rpc: process error: ${messageOf(error)}`);
     this.child = null;
     this.rejectPending(new Error(`git-rpc failed to start: ${messageOf(error)}`));
   }
 
-  private onExit(code: number | null, signal: string | null): void {
+  private onExit(child: RpcProcess, code: number | null, signal: string | null): void {
+    if (this.child !== child) return;
     this.child = null;
     this.buffer = '';
     if (this.stopping) {
