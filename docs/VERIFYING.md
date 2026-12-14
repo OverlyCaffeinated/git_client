@@ -75,22 +75,53 @@ install the locally built installer). On macOS, unsigned builds may need
       tab switches and app restarts, and content reflows without clipping.
 - [ ] **External changes** — commit or stage from the terminal while the app is
       idle; the next poll surfaces a refresh prompt / updated snapshot.
-- [ ] **Themes and shortcuts** — the app respects the system light/dark setting;
+- [ ] **Themes and shortcuts** — the desktop app keeps its fixed dark theme;
+      system light/dark adaptation applies to the VS Code webview only. The
       shortcut overlay opens and its bindings work.
 
 ## VS Code extension smoke checklist
 
 Build the webview and extension, then either press **F5** (`cargo build -p
 git-rpc` first so the debug host finds `target/debug/git-rpc`) or install a
-locally packaged VSIX:
+locally packaged VSIX. A VSIX is self-contained only if a release `git-rpc` is
+staged into `vscode-ext/bin/` **before** packaging — the extension build does
+not create that binary, and an installed VSIX without it fails at runtime with
+"git-rpc binary not found". The snippets below use version `0.1.2` and one
+example target; substitute the current version and your OS/CPU target
+(`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `win32-x64`).
+Run them from the repository root.
+
+macOS / Linux (bash or zsh):
 
 ```bash
+cargo build --release -p git-rpc
+mkdir -p vscode-ext/bin
+cp target/release/git-rpc vscode-ext/bin/git-rpc
+chmod +x vscode-ext/bin/git-rpc
 npm --prefix ui run build:vscode
 npm --prefix vscode-ext run build
-# optional, self-contained package for the current platform:
-cd vscode-ext && npx --yes @vscode/vsce package
-code --install-extension git-client-*.vsix
+cd vscode-ext
+npx --yes @vscode/vsce package --target darwin-arm64 --out git-client-v0.1.2-darwin-arm64.vsix
+code --install-extension git-client-v0.1.2-darwin-arm64.vsix
 ```
+
+Windows (PowerShell):
+
+```powershell
+cargo build --release -p git-rpc
+New-Item -ItemType Directory -Force vscode-ext/bin | Out-Null
+Copy-Item target\release\git-rpc.exe vscode-ext\bin\git-rpc.exe
+npm --prefix ui run build:vscode
+npm --prefix vscode-ext run build
+Set-Location vscode-ext
+npx --yes @vscode/vsce package --target win32-x64 --out git-client-v0.1.2-win32-x64.vsix
+code --install-extension git-client-v0.1.2-win32-x64.vsix
+```
+
+`--out` names the VSIX like the release assets (`git-client-vX.Y.Z-<target>.vsix`),
+so the install command points at the exact file just built. Without `--out`,
+`vsce` writes `overly-caffeinated-git-<version>-<target>.vsix`; install that
+name instead (a `*.vsix` glob works in bash/zsh but not in PowerShell).
 
 - [ ] **F5 launch auto-open** — starting the extension host opens one tab for
       every Git repository in the current multi-root workspace. Re-running the

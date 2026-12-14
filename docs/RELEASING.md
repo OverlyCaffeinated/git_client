@@ -124,6 +124,11 @@ cd vscode-ext
 npx --yes @vscode/vsce publish --target <target> --pat "$VSCE_PAT"
 ```
 
+Stage `vscode-ext/bin/git-rpc` (`git-rpc.exe` on Windows) first, as shown in the
+VS Code section of [`README.md`](../README.md): `vsce publish` packages the
+directory as-is, so without the binary the published extension fails at runtime
+with "git-rpc binary not found".
+
 Keep `private: true` in `vscode-ext/package.json` until you are ready to make
 the extension public; Marketplace publishing also requires a non-private
 manifest and a `README.md`. The `repository` field and `LICENSE` are already
