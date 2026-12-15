@@ -1264,7 +1264,7 @@ export default function App() {
                     onSelectFile={handleSelectFile}
                   />
                   <CommitComposer
-                    key={activeTabId}
+                    key={`${activeTabId}:${repoPath ?? ''}`}
                     stagedCount={stagedCount}
                     hasConflicts={hasConflicts}
                     statusLoading={statusLoading}

@@ -195,13 +195,21 @@ export function CommitComposer({
   // submitting state has been rendered.
   const submittingRef = useRef(false);
 
-  // Switching repository (or tab, which remounts this component) leaves amend
-  // mode and its stale HEAD message behind.
+  // Amend mode belongs to one specific HEAD. A branch checkout, an external
+  // commit/pull, or an unborn/born HEAD transition can change HEAD while this
+  // component stays mounted on the same repo: leaving `amend` on would risk
+  // overwriting the new HEAD with the previous commit's pre-filled message,
+  // and on an unborn HEAD it would disable the checkbox and deadlock commits.
   useEffect(() => {
     headRequestRef.current += 1;
+    if (amend) {
+      const draft = draftBeforeAmend.current;
+      setSummary(draft?.summary ?? '');
+      setDescription(draft?.description ?? '');
+    }
     setAmend(false);
     draftBeforeAmend.current = null;
-  }, [repoPath]);
+  }, [repoPath, headHash, headUnborn]);
 
   const trimmedSummary = summary.trim();
   const canCommit =
