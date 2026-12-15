@@ -1,8 +1,17 @@
-//! Creating commits (GIT-22) and amending HEAD (GIT-71).
+//! Creating commits (GIT-22), amending HEAD (GIT-71) and commit-level history
+//! operations (GIT-74).
+//!
+//! Every history mutation resolves its `hash` through [`resolve_commit`] before
+//! running git, so a user-supplied value can never become an option or an
+//! ambiguous ref/path name. All of them mutate refs and/or the work tree; the
+//! hosts call them through `blocking_with_clean` and refresh the UI once.
+
+use std::path::Path;
+use std::process::Output;
 
 use crate::error::{GitError, GitErrorKind, Result};
-use crate::model::{CommitOptions, CommitSummary};
-use crate::util::run_git;
+use crate::model::{CommitOptions, CommitSummary, ResetMode};
+use crate::util::{run_git, run_git_checked};
 use crate::GitRepo;
 
 impl GitRepo {
@@ -72,6 +81,177 @@ impl GitRepo {
                 "The commit was created but could not be read back. Refresh and try again.",
             )),
         }
+    }
+
+    /// Check out one commit with a detached HEAD (GIT-74). The resolved OID can
+    /// never be mistaken for a path or an option; dirty-worktree conflicts are
+    /// translated by `GitError::from_command`.
+    pub fn checkout_commit(&self, hash: &str) -> Result<()> {
+        let oid = resolve_commit(self, hash)?;
+        run_git(self.root(), ["checkout", "--detach", oid.as_str(), "--"])?;
+        Ok(())
+    }
+
+    /// Create a tag at a commit (GIT-74). An empty/absent message creates a
+    /// lightweight tag, a non-empty message an annotated one. The name is
+    /// checked with `git check-ref-format` and a leading dash is rejected so it
+    /// can never be parsed as an option.
+    pub fn create_tag(&self, name: &str, target: &str, message: Option<&str>) -> Result<()> {
+        let root = self.root();
+        validate_tag_name(root, name)?;
+        let oid = resolve_commit(self, target)?;
+
+        let full_ref = format!("refs/tags/{name}");
+        let exists = run_git_checked(root, ["show-ref", "--verify", "--quiet", full_ref.as_str()])
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        if exists {
+            return Err(GitError::new(
+                GitErrorKind::BranchExists,
+                format!("A tag named '{name}' already exists."),
+            ));
+        }
+
+        match message {
+            Some(message) if !message.trim().is_empty() => {
+                run_git(root, ["tag", "-a", "-m", message, "--", name, oid.as_str()])?;
+            }
+            _ => {
+                run_git(root, ["tag", "--", name, oid.as_str()])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply a commit's changes to HEAD (GIT-74). Conflicts stop the sequence
+    /// and are mapped to `GitErrorKind::Conflict` with recovery instructions.
+    pub fn cherry_pick(&self, hash: &str) -> Result<()> {
+        let oid = resolve_commit(self, hash)?;
+        let args = ["cherry-pick", oid.as_str()];
+        let output = run_git_checked(self.root(), args)?;
+        if !output.status.success() {
+            return Err(mutation_error(&args, &output, "cherry-pick"));
+        }
+        Ok(())
+    }
+
+    /// Apply the inverse of a commit as a new commit (GIT-74). `--no-edit`
+    /// keeps the operation non-interactive; merge commits need an explicit
+    /// parent and get a clear message instead of raw git output.
+    pub fn revert_commit(&self, hash: &str) -> Result<()> {
+        let oid = resolve_commit(self, hash)?;
+        let args = ["revert", "--no-edit", oid.as_str()];
+        let output = run_git_checked(self.root(), args)?;
+        if !output.status.success() {
+            return Err(mutation_error(&args, &output, "revert"));
+        }
+        Ok(())
+    }
+
+    /// Move HEAD (and optionally the index and working tree) to a commit
+    /// (GIT-74). The mode is one of soft/mixed/hard; the resolved OID prevents
+    /// option injection and ref/path ambiguity.
+    pub fn reset_branch(&self, hash: &str, mode: ResetMode) -> Result<()> {
+        let oid = resolve_commit(self, hash)?;
+        run_git(self.root(), ["reset", mode.as_arg(), oid.as_str()])?;
+        Ok(())
+    }
+}
+
+/// Peel a user-supplied revision to a full commit OID. Leading dashes are
+/// rejected and `--end-of-options` keeps the value from being parsed as a git
+/// option; resolving the OID also avoids ref/path ambiguity in every mutation.
+fn resolve_commit(repo: &GitRepo, revision: &str) -> Result<String> {
+    let revision = revision.trim();
+    if revision.is_empty() || revision.starts_with('-') {
+        return Err(GitError::new(
+            GitErrorKind::Other,
+            "Enter a commit hash that does not start with a dash.",
+        ));
+    }
+    let spec = format!("{revision}^{{commit}}");
+    let output = run_git_checked(
+        repo.root(),
+        ["rev-parse", "--verify", "--end-of-options", spec.as_str()],
+    )?;
+    if !output.status.success() {
+        return Err(GitError::with_details(
+            GitErrorKind::BranchNotFound,
+            "That commit could not be found. It may have been deleted or rewritten.",
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Reject blank tag names, leading dashes and anything git's own ref-format
+/// validator refuses, before touching the repository.
+fn validate_tag_name(root: &Path, name: &str) -> Result<()> {
+    if name.trim().is_empty() || name.starts_with('-') {
+        return Err(GitError::new(
+            GitErrorKind::Other,
+            "Enter a tag name that does not start with a dash.",
+        ));
+    }
+    let full_ref = format!("refs/tags/{name}");
+    let outcome = run_git_checked(root, ["check-ref-format", full_ref.as_str()])?;
+    if outcome.status.success() {
+        Ok(())
+    } else {
+        Err(GitError::with_details(
+            GitErrorKind::Other,
+            "That tag name is not valid. Avoid spaces, '..', '~', '^', ':', '?' and '*'.",
+            String::from_utf8_lossy(&outcome.stderr).trim().to_string(),
+        ))
+    }
+}
+
+/// Cherry-pick and revert stop mid-sequence on conflicts; translate that into
+/// an actionable `Conflict` error instead of a generic command failure. Merge
+/// commits (which require `-m <parent>`) get an equally explicit hint.
+fn mutation_error(args: &[&str], output: &Output, operation: &str) -> GitError {
+    let base = GitError::from_command(args, output);
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    )
+    .to_lowercase();
+
+    if combined.contains("is a merge but no -m option") {
+        GitError::with_details(
+            GitErrorKind::Other,
+            format!(
+                "Cannot {operation} a merge commit without choosing a parent. Pick a non-merge commit, or run 'git {operation} -m <parent>' in a terminal."
+            ),
+            base.details.unwrap_or_default(),
+        )
+    } else if combined.contains("previous cherry-pick is now empty") {
+        // An empty cherry-pick is not a merge conflict; the user needs --skip.
+        GitError::with_details(
+            GitErrorKind::NothingToCommit,
+            "The cherry-pick is empty: those changes are already in HEAD. Use 'git cherry-pick --skip' or '--abort' in a terminal.",
+            base.details.unwrap_or_default(),
+        )
+    } else if combined.contains("would be overwritten by")
+        || combined.contains("local changes to the following files")
+    {
+        // Git refused before starting: there is no sequence to continue/abort.
+        base
+    } else if combined.contains("could not apply")
+        || combined.contains("conflict (")
+        || combined.contains("merge conflict")
+        || combined.contains("after resolving the conflicts")
+    {
+        GitError::with_details(
+            GitErrorKind::Conflict,
+            format!(
+                "The {operation} stopped because of conflicts. Resolve the conflicting files, then commit the result or run 'git {operation} --abort'."
+            ),
+            base.details.unwrap_or_default(),
+        )
+    } else {
+        base
     }
 }
 
@@ -353,6 +533,251 @@ mod tests {
             .expect_err("conflicts must block the commit");
         assert_eq!(err.kind, GitErrorKind::Conflict);
         assert_eq!(t.git(&["log", "-1", "--format=%s"]), "original");
+    }
+
+    #[test]
+    fn checkout_commit_detaches_head_and_rejects_bad_revisions() {
+        let t = TestRepo::new();
+        t.write("a.txt", b"a\n");
+        t.repo.stage_all().expect("stage");
+        let first = t
+            .repo
+            .commit(&TestRepo::options("first", ""))
+            .expect("first")
+            .hash;
+        t.write("b.txt", b"b\n");
+        t.repo.stage_all().expect("stage");
+        t.repo
+            .commit(&TestRepo::options("second", ""))
+            .expect("second");
+
+        t.repo.checkout_commit(&first).expect("detached checkout");
+        let head = t.repo.head_info().expect("head info");
+        assert!(head.detached, "HEAD must be detached");
+        assert_eq!(head.commit_hash.as_deref(), Some(first.as_str()));
+        assert!(!t.dir.join("b.txt").exists(), "worktree follows the OID");
+
+        let missing = t
+            .repo
+            .checkout_commit("no-such-commit")
+            .expect_err("unknown revision");
+        assert_eq!(missing.kind, GitErrorKind::BranchNotFound);
+        let option = t
+            .repo
+            .checkout_commit("--help")
+            .expect_err("leading dash is an option injection");
+        assert_eq!(option.kind, GitErrorKind::Other);
+        assert_eq!(t.git(&["rev-parse", "HEAD"]), first);
+    }
+
+    #[test]
+    fn create_tag_supports_lightweight_and_annotated_tags() {
+        let t = TestRepo::new();
+        t.write("a.txt", b"a\n");
+        t.repo.stage_all().expect("stage");
+        let hash = t
+            .repo
+            .commit(&TestRepo::options("base", ""))
+            .expect("base")
+            .hash;
+
+        t.repo.create_tag("v-light", &hash, None).expect("lightweight");
+        t.repo
+            .create_tag("v-ann", &hash, Some("release one"))
+            .expect("annotated");
+
+        let tags = t.repo.list_tags().expect("tags");
+        assert_eq!(tags.len(), 2);
+        let light = tags.iter().find(|tag| tag.name == "v-light").expect("v-light");
+        assert!(!light.annotated);
+        assert_eq!(light.target_hash, hash);
+        let ann = tags.iter().find(|tag| tag.name == "v-ann").expect("v-ann");
+        assert!(ann.annotated);
+        assert_eq!(ann.target_hash, hash);
+        assert!(t
+            .git(&["cat-file", "-p", "refs/tags/v-ann"])
+            .contains("release one"));
+
+        let duplicate = t
+            .repo
+            .create_tag("v-light", &hash, None)
+            .expect_err("duplicate tag");
+        assert_eq!(duplicate.kind, GitErrorKind::BranchExists);
+        let bad_name = t
+            .repo
+            .create_tag("bad name", &hash, None)
+            .expect_err("invalid ref name");
+        assert_eq!(bad_name.kind, GitErrorKind::Other);
+        let dash = t
+            .repo
+            .create_tag("-v", &hash, None)
+            .expect_err("leading dash");
+        assert_eq!(dash.kind, GitErrorKind::Other);
+        let bad_target = t
+            .repo
+            .create_tag("v-missing", "no-such-commit", None)
+            .expect_err("unknown target");
+        assert_eq!(bad_target.kind, GitErrorKind::BranchNotFound);
+        assert_eq!(t.repo.list_tags().expect("tags unchanged").len(), 2);
+    }
+
+    #[test]
+    fn cherry_pick_applies_a_commit_and_maps_conflicts() {
+        let t = TestRepo::new();
+        t.write("base.txt", b"base\n");
+        t.repo.stage_all().expect("stage");
+        t.repo.commit(&TestRepo::options("base", "")).expect("base");
+        let original = t.default_branch();
+
+        t.git(&["checkout", "-q", "-b", "feature"]);
+        t.write("feature.txt", b"feature\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "feature"]);
+        let feature = t.git(&["rev-parse", "HEAD"]);
+        t.git(&["checkout", "-q", &original]);
+
+        t.repo.cherry_pick(&feature).expect("cherry-pick");
+        assert!(t.dir.join("feature.txt").exists());
+        assert_eq!(t.git(&["log", "-1", "--format=%s"]), "feature");
+
+        // Conflicting edits stop the sequence and produce an actionable error.
+        let c = TestRepo::new();
+        c.write("file.txt", b"base\n");
+        c.repo.stage_all().expect("stage");
+        c.repo.commit(&TestRepo::options("base", "")).expect("base");
+        let base_branch = c.default_branch();
+        c.git(&["checkout", "-q", "-b", "other"]);
+        c.write("file.txt", b"other\n");
+        c.git(&["commit", "-qam", "other"]);
+        let other = c.git(&["rev-parse", "HEAD"]);
+        c.git(&["checkout", "-q", &base_branch]);
+        c.write("file.txt", b"main\n");
+        c.git(&["commit", "-qam", "main"]);
+
+        let err = c.repo.cherry_pick(&other).expect_err("conflict");
+        assert_eq!(err.kind, GitErrorKind::Conflict);
+        assert!(err.message.to_lowercase().contains("resolve"));
+        assert!(c.repo.worktree_status().expect("status").has_conflicts);
+        c.git(&["cherry-pick", "--abort"]);
+        assert!(!c.repo.worktree_status().expect("status").has_conflicts);
+    }
+
+    #[test]
+    fn cherry_pick_refusal_and_empty_pick_are_not_conflicts_to_abort() {
+        let t = TestRepo::new();
+        t.write("a.txt", b"a\n");
+        t.repo.stage_all().expect("stage");
+        t.repo.commit(&TestRepo::options("a", "")).expect("a");
+        let original = t.default_branch();
+        let tip = t.git(&["rev-parse", "HEAD"]);
+
+        // Re-picking the current tip is empty, not a merge conflict.
+        let empty = t.repo.cherry_pick(&tip).expect_err("empty cherry-pick");
+        assert_eq!(empty.kind, GitErrorKind::NothingToCommit);
+        assert!(empty.message.to_lowercase().contains("empty"), "{empty:?}");
+        assert!(!empty.message.contains("stopped because of conflicts"), "{empty:?}");
+
+        // A second branch edits the same file while main stays dirty: git
+        // refuses before starting, so there is no sequence to --abort.
+        t.git(&["checkout", "-q", "-b", "other"]);
+        t.write("a.txt", b"other\n");
+        t.git(&["commit", "-qam", "other"]);
+        let other = t.git(&["rev-parse", "HEAD"]);
+        t.git(&["checkout", "-q", &original]);
+        t.write("a.txt", b"dirty\n");
+        let dirty = t.repo.cherry_pick(&other).expect_err("dirty worktree");
+        assert!(!dirty.message.contains("--abort"), "{dirty:?}");
+        assert!(
+            dirty.message.to_lowercase().contains("uncommitted")
+                || dirty.message.to_lowercase().contains("overwritten"),
+            "{dirty:?}"
+        );
+    }
+
+    #[test]
+    fn revert_commit_creates_an_inverse_commit_and_explains_merge_commits() {
+        let t = TestRepo::new();
+        t.write("a.txt", b"a\n");
+        t.repo.stage_all().expect("stage");
+        t.repo.commit(&TestRepo::options("a", "")).expect("a");
+        t.write("b.txt", b"b\n");
+        t.repo.stage_all().expect("stage");
+        t.repo.commit(&TestRepo::options("b", "")).expect("b");
+        let second = t.git(&["rev-parse", "HEAD"]);
+
+        t.repo.revert_commit(&second).expect("revert");
+        assert!(!t.dir.join("b.txt").exists());
+        assert!(t.git(&["log", "-1", "--format=%s"]).contains("Revert"));
+
+        let m = TestRepo::new();
+        m.write("base.txt", b"base\n");
+        m.repo.stage_all().expect("stage");
+        m.repo.commit(&TestRepo::options("base", "")).expect("base");
+        let original = m.default_branch();
+        m.git(&["checkout", "-q", "-b", "topic"]);
+        m.write("topic.txt", b"topic\n");
+        m.git(&["add", "-A"]);
+        m.git(&["commit", "-q", "-m", "topic"]);
+        m.git(&["checkout", "-q", &original]);
+        m.write("main.txt", b"main\n");
+        m.git(&["add", "-A"]);
+        m.git(&["commit", "-q", "-m", "main"]);
+        m.git(&["merge", "-q", "--no-ff", "topic", "-m", "merge topic"]);
+        let merge = m.git(&["rev-parse", "HEAD"]);
+
+        let err = m.repo.revert_commit(&merge).expect_err("merge needs a parent");
+        assert_eq!(err.kind, GitErrorKind::Other);
+        assert!(err.message.contains("merge"));
+        assert!(err.message.contains("parent"));
+    }
+
+    #[test]
+    fn reset_branch_soft_mixed_and_hard_have_distinct_effects() {
+        let t = TestRepo::new();
+        t.write("file.txt", b"A\n");
+        t.repo.stage_all().expect("stage");
+        t.repo.commit(&TestRepo::options("A", "")).expect("A");
+        let first = t.git(&["rev-parse", "HEAD"]);
+        t.write("file.txt", b"B\n");
+        t.repo.stage_all().expect("stage");
+        t.repo.commit(&TestRepo::options("B", "")).expect("B");
+
+        // A dirty tracked edit plus a staged new file distinguishes all modes.
+        t.write("file.txt", b"dirty\n");
+        t.write("staged.txt", b"new\n");
+        t.repo
+            .stage_files(&["staged.txt".to_string()])
+            .expect("stage new file");
+
+        t.repo.reset_branch(&first, ResetMode::Soft).expect("soft");
+        assert_eq!(t.git(&["rev-parse", "HEAD"]), first);
+        let soft = t.repo.worktree_status().expect("soft status");
+        assert!(soft.staged.iter().any(|file| file.path == "file.txt"));
+        assert!(soft.staged.iter().any(|file| file.path == "staged.txt"));
+        assert!(soft.unstaged.iter().any(|file| file.path == "file.txt"));
+
+        t.repo.reset_branch(&first, ResetMode::Mixed).expect("mixed");
+        let mixed = t.repo.worktree_status().expect("mixed status");
+        assert!(mixed.staged.is_empty(), "mixed resets the index");
+        assert!(mixed.unstaged.iter().any(|file| file.path == "file.txt"));
+        assert!(mixed.untracked.iter().any(|file| file.path == "staged.txt"));
+
+        t.repo.reset_branch(&first, ResetMode::Hard).expect("hard");
+        let hard = t.repo.worktree_status().expect("hard status");
+        assert!(hard.staged.is_empty());
+        assert!(hard.unstaged.is_empty());
+        assert_eq!(
+            fs::read_to_string(t.dir.join("file.txt")).expect("restored file"),
+            "A\n"
+        );
+        // `--hard` resets tracked paths; it does not delete untracked files.
+        assert!(t.dir.join("staged.txt").exists());
+
+        let bad = t
+            .repo
+            .reset_branch("--hard", ResetMode::Hard)
+            .expect_err("option injection");
+        assert_eq!(bad.kind, GitErrorKind::Other);
     }
 
     #[test]

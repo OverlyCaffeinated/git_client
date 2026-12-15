@@ -17,6 +17,7 @@ import type {
   GraphLayout,
   GraphRow,
   RepoSnapshot,
+  ResetMode,
   WorkingTreeStatus,
 } from './types';
 
@@ -34,6 +35,8 @@ import { ShortcutsOverlay } from './components/ShortcutsOverlay';
 import { BranchNameDialog } from './components/BranchNameDialog';
 import { StashDialog } from './components/StashDialog';
 import { ConfirmDialog } from './components/ConfirmDialog';
+import { TagDialog } from './components/TagDialog';
+import { ResetDialog } from './components/ResetDialog';
 import { FullDiffModal, type FullDiffSource } from './components/FullDiffModal';
 import { stashMessage } from './components/stashes';
 import type { PatchRequest } from './components/patchBuilder';
@@ -310,6 +313,11 @@ export default function App() {
   const [stashBusy, setStashBusy] = useState(false);
   const stashBusyRef = useRef(false);
   const [deleteDialog, setDeleteDialog] = useState<DeleteDialogState | null>(null);
+  // GIT-74: commit-menu dialogs carry only the target hash; mutations capture
+  // the originating tab/path before the async call.
+  const [tagDialogHash, setTagDialogHash] = useState<string | null>(null);
+  const [checkoutCommitHash, setCheckoutCommitHash] = useState<string | null>(null);
+  const [resetDialogHash, setResetDialogHash] = useState<string | null>(null);
   // Destructive discards are always confirmed; the two buckets are derived
   // from the displayed status before the dialog opens (GIT-69).
   const [discardDialog, setDiscardDialog] = useState<DiscardOptions | null>(null);
@@ -475,6 +483,9 @@ export default function App() {
     setStashDialogOpen(false);
     setStashDropReference(null);
     setDeleteDialog(null);
+    setTagDialogHash(null);
+    setCheckoutCommitHash(null);
+    setResetDialogHash(null);
     setDiscardDialog(null);
     setPatchDialog(null);
     patchInFlightRef.current = false;
@@ -972,6 +983,67 @@ export default function App() {
     [repoPath, runMutation, selectedHash, branchStartPoint],
   );
 
+  /* GIT-74: the Timeline menu only reports intent; App owns every mutation and
+   * uses runMutation so each success triggers exactly one scoped refresh. */
+  const handleCreateTag = useCallback(
+    (name: string, message: string) => {
+      const target = tagDialogHash;
+      setTagDialogHash(null); // close first: a slow call must not leave a dialog up
+      if (!target || !repoPath) return;
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      const annotation = message.trim() ? message : null;
+      void runMutation(
+        (path) => api.createTag(path, trimmed, target, annotation),
+        `Created tag ${trimmed}.`,
+      );
+    },
+    [tagDialogHash, repoPath, runMutation],
+  );
+
+  const handleCheckoutCommitConfirm = useCallback(() => {
+    const hash = checkoutCommitHash;
+    setCheckoutCommitHash(null);
+    if (!hash || !repoPath) return;
+    void runMutation(
+      (path) => api.checkoutCommit(path, hash),
+      `Checked out ${hash.slice(0, 7)} in detached HEAD.`,
+    );
+  }, [checkoutCommitHash, repoPath, runMutation]);
+
+  const handleCherryPick = useCallback(
+    (hash: string) => {
+      void runMutation(
+        (path) => api.cherryPick(path, hash),
+        `Cherry-picked ${hash.slice(0, 7)}.`,
+      );
+    },
+    [runMutation],
+  );
+
+  const handleRevertCommit = useCallback(
+    (hash: string) => {
+      void runMutation(
+        (path) => api.revertCommit(path, hash),
+        `Reverted ${hash.slice(0, 7)}.`,
+      );
+    },
+    [runMutation],
+  );
+
+  const handleResetConfirm = useCallback(
+    (mode: ResetMode) => {
+      const hash = resetDialogHash;
+      setResetDialogHash(null);
+      if (!hash || !repoPath) return;
+      void runMutation(
+        (path) => api.resetBranch(path, hash, mode),
+        `Reset current branch to ${hash.slice(0, 7)} (${mode}).`,
+      );
+    },
+    [resetDialogHash, repoPath, runMutation],
+  );
+
   const handleDelete = useCallback(
     (name: string) => {
       if (!repoPath) return;
@@ -1160,6 +1232,12 @@ export default function App() {
       setPatchDialog(null);
     } else if (fullDiff) {
       closeFullDiff();
+    } else if (resetDialogHash) {
+      setResetDialogHash(null);
+    } else if (tagDialogHash) {
+      setTagDialogHash(null);
+    } else if (checkoutCommitHash) {
+      setCheckoutCommitHash(null);
     } else if (discardDialog) {
       setDiscardDialog(null);
     } else if (deleteDialog) {
@@ -1173,7 +1251,19 @@ export default function App() {
     } else {
       setShortcutsOpen(false);
     }
-  }, [patchDialog, fullDiff, closeFullDiff, discardDialog, deleteDialog, stashDropReference, stashDialogOpen, branchDialogOpen]);
+  }, [
+    patchDialog,
+    fullDiff,
+    closeFullDiff,
+    resetDialogHash,
+    tagDialogHash,
+    checkoutCommitHash,
+    discardDialog,
+    deleteDialog,
+    stashDropReference,
+    stashDialogOpen,
+    branchDialogOpen,
+  ]);
 
   // Background shortcuts must not fire behind an open modal or shortcuts overlay.
   // Esc stays active via handleEscape so the dialog can always be dismissed.
@@ -1185,7 +1275,10 @@ export default function App() {
     stashDropReference !== null ||
     stashDialogOpen ||
     patchDialog !== null ||
-    fullDiff !== null;
+    fullDiff !== null ||
+    tagDialogHash !== null ||
+    checkoutCommitHash !== null ||
+    resetDialogHash !== null;
 
   const expandedStash =
     fullDiff?.kind === 'commit'
@@ -1310,6 +1403,13 @@ export default function App() {
               hasMoreCommits={hasMoreCommits}
               loadingMore={loadingMore}
               onLoadMore={handleLoadMore}
+              onNewBranch={handleNewBranch}
+              onNewTag={setTagDialogHash}
+              onCheckoutCommit={setCheckoutCommitHash}
+              onCherryPick={handleCherryPick}
+              onRevertCommit={handleRevertCommit}
+              onReset={setResetDialogHash}
+              onToast={pushToast}
               searchFilter={searchFilter}
               onSearchFilterChange={setSearchFilter}
               onClearSearch={clearSearchFilter}
@@ -1463,6 +1563,44 @@ export default function App() {
           open
           onConfirm={handleCreateBranch}
           onCancel={() => setBranchDialogOpen(false)}
+        />
+      )}
+
+      {tagDialogHash && (
+        <TagDialog
+          key={tagDialogHash}
+          open
+          targetHash={tagDialogHash}
+          onConfirm={handleCreateTag}
+          onCancel={() => setTagDialogHash(null)}
+        />
+      )}
+
+      {checkoutCommitHash && (
+        <ConfirmDialog
+          open
+          danger
+          title="Checkout detached commit?"
+          confirmLabel="Checkout detached"
+          onConfirm={handleCheckoutCommitConfirm}
+          onCancel={() => setCheckoutCommitHash(null)}
+        >
+          <p>
+            HEAD will move to{' '}
+            <strong>{checkoutCommitHash.slice(0, 8)}</strong> with no branch attached. Commits
+            made in this state are easy to lose unless you create a branch first.
+          </p>
+          <p>Uncommitted changes that conflict with this commit will block the checkout.</p>
+        </ConfirmDialog>
+      )}
+
+      {resetDialogHash && (
+        <ResetDialog
+          key={resetDialogHash}
+          open
+          hash={resetDialogHash}
+          onConfirm={handleResetConfirm}
+          onCancel={() => setResetDialogHash(null)}
         />
       )}
 

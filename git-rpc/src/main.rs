@@ -24,7 +24,7 @@ use serde_json::Value;
 
 use git_core::{
     root_and_fingerprint, BranchOptions, CommitOptions, GitError, GitErrorKind, GitRepo,
-    HistoryOptions, PatchTarget, RepoWatcher, Result, SnapshotOptions, WatcherState,
+    HistoryOptions, PatchTarget, RepoWatcher, ResetMode, Result, SnapshotOptions, WatcherState,
 };
 
 /// Removes an id from the in-flight set when a worker finishes (or panics), so
@@ -536,6 +536,62 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
                 repo.delete_branch(&name, force, delete_remote)?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        /* GIT-74: commit-level history actions. Each mutates refs/worktree,
+         * refreshes the watcher through `blocking_with_clean`, and returns void
+         * so the UI owns the single scoped snapshot refresh. */
+        "checkout_commit" => {
+            let path = param_string(params, "path")?;
+            let hash = param_string(params, "hash")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.checkout_commit(&hash)?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        "create_tag" => {
+            let path = param_string(params, "path")?;
+            let name = param_string(params, "name")?;
+            let target = param_string(params, "target")?;
+            let message = param_opt_value::<String>(params, "message")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.create_tag(&name, &target, message.as_deref())?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        "cherry_pick" => {
+            let path = param_string(params, "path")?;
+            let hash = param_string(params, "hash")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.cherry_pick(&hash)?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        "revert_commit" => {
+            let path = param_string(params, "path")?;
+            let hash = param_string(params, "hash")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.revert_commit(&hash)?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        "reset_branch" => {
+            let path = param_string(params, "path")?;
+            let hash = param_string(params, "hash")?;
+            let mode = param_value::<ResetMode>(params, "mode")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.reset_branch(&hash, mode)?;
                 Ok((repo.root().to_path_buf(), ()))
             })?;
             to_value(())

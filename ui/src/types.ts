@@ -95,6 +95,9 @@ export type Decoration =
 /** Which refs a history walk starts from (default: current branch / HEAD). */
 export type HistoryScope = 'currentBranch' | 'allRefs';
 
+/** `git reset` mode for `resetBranch` (GIT-74); mirrors `git_core::ResetMode`. */
+export type ResetMode = 'soft' | 'mixed' | 'hard';
+
 /** Options for one page of history. Omitted/null fields use defaults. */
 export interface HistoryOptions {
   /** Default 1000, clamped to 1..=5000. */
