@@ -20,6 +20,7 @@ ui/tests/.hostVscode.test.cjs
 ui/tests/.shortcuts.test.cjs
 ui/tests/.branchTree.test.cjs
 ui/tests/.worktrees.test.cjs
+ui/tests/.diffLayout.test.cjs
 
 # VS Code extension build output (generated from ui/dist-vscode)
 vscode-ext/dist/

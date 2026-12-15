@@ -7,7 +7,12 @@ import {
 } from '../api';
 import { OpenFileButton } from '../OpenFileButton';
 import type { FileDiff, FileDiffSummary } from '../types';
-import { DiffView, statusBadge } from './DiffView';
+import {
+  DiffView,
+  DiffViewModeToggle,
+  statusBadge,
+  useDiffViewMode,
+} from './DiffView';
 
 /** Where lazily requested patches come from (GIT-64). */
 export type FullDiffSource =
@@ -96,6 +101,9 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
   const [allPatches, setAllPatches] = React.useState<FileDiff[] | null>(null);
   const [allLoading, setAllLoading] = React.useState(false);
   const [allError, setAllError] = React.useState<string | null>(null);
+  // GIT-78: persisted through HostBridge, so a split preference survives
+  // closing the modal and works identically in Tauri and VS Code webviews.
+  const [viewMode, setViewMode] = useDiffViewMode();
 
   const modalRef = React.useRef<HTMLDivElement | null>(null);
   const closeRef = React.useRef<HTMLButtonElement | null>(null);
@@ -332,6 +340,7 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
           {selectedPath && (
             <OpenFileButton repoPath={repoPath} relativePath={selectedPath} />
           )}
+          <DiffViewModeToggle mode={viewMode} onChange={setViewMode} />
           <div className="full-diff-stats" aria-label="Diff summary">
             <span title="Changed files">
               {safeFiles.length} {safeFiles.length === 1 ? 'file' : 'files'}
@@ -431,6 +440,7 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
                 fileId={(_file, index) => fileId(index)}
                 collapsedPaths={collapsed}
                 onToggleCollapse={toggleCollapse}
+                viewMode={viewMode}
               />
             )}
           </main>
