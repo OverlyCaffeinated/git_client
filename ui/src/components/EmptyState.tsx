@@ -1,7 +1,12 @@
 import type { CSSProperties } from 'react';
+import type { RecentRepo } from './recentRepos';
 
 export interface EmptyStateProps {
   onOpen(): void;
+  recentRepos?: RecentRepo[];
+  onOpenRecent?(path: string): void;
+  onRemoveRecent?(path: string): void;
+  onClearRecents?(): void;
 }
 
 const styles: Record<string, CSSProperties> = {
@@ -68,9 +73,109 @@ const styles: Record<string, CSSProperties> = {
     fontSize: 12,
     color: 'var(--text-muted, #9aa8b8)',
   },
+  recentSection: {
+    marginTop: 28,
+    paddingTop: 18,
+    borderTop: '1px solid var(--border, #232c38)',
+    textAlign: 'left',
+  },
+  recentHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    marginBottom: 8,
+  },
+  recentTitle: {
+    fontSize: 12,
+    fontWeight: 650,
+    color: 'var(--text-muted, #9aa8b8)',
+    letterSpacing: '0.04em',
+    textTransform: 'uppercase',
+  },
+  clearButton: {
+    padding: '3px 8px',
+    borderRadius: 6,
+    border: '1px solid var(--border, #232c38)',
+    background: 'transparent',
+    color: 'var(--text-muted, #9aa8b8)',
+    fontSize: 11,
+    cursor: 'pointer',
+  },
+  recentList: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 4,
+    maxHeight: 260,
+    overflowY: 'auto',
+  },
+  recentItem: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 4,
+    borderRadius: 8,
+    border: '1px solid transparent',
+  },
+  recentOpen: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 2,
+    flex: 1,
+    minWidth: 0,
+    padding: '8px 10px',
+    border: 0,
+    background: 'transparent',
+    color: 'inherit',
+    textAlign: 'left',
+    cursor: 'pointer',
+  },
+  recentName: {
+    fontSize: 13,
+    fontWeight: 600,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  recentPath: {
+    fontFamily: 'var(--mono, monospace)',
+    fontSize: 11,
+    color: 'var(--text-muted, #9aa8b8)',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  recentRemove: {
+    flex: '0 0 auto',
+    width: 26,
+    height: 26,
+    marginRight: 4,
+    borderRadius: 6,
+    border: 0,
+    background: 'transparent',
+    color: 'var(--text-muted, #9aa8b8)',
+    fontSize: 16,
+    lineHeight: 1,
+    cursor: 'pointer',
+  },
+  recentHint: {
+    marginTop: 8,
+    fontSize: 11,
+    color: 'var(--text-muted, #9aa8b8)',
+  },
 };
 
-export function EmptyState({ onOpen }: EmptyStateProps) {
+/** Keep long filesystem paths readable without hiding the repository name. */
+function truncatePath(path: string, max = 46): string {
+  return path.length <= max ? path : `…${path.slice(path.length - max + 1)}`;
+}
+
+export function EmptyState({
+  onOpen,
+  recentRepos = [],
+  onOpenRecent,
+  onRemoveRecent,
+  onClearRecents,
+}: EmptyStateProps) {
   return (
     <div style={styles.root}>
       <div style={styles.card}>
@@ -92,6 +197,51 @@ export function EmptyState({ onOpen }: EmptyStateProps) {
           Open Repository
         </button>
         <div style={styles.hint}>Any local folder with a Git repository will work — no setup required.</div>
+
+        {recentRepos.length > 0 && (
+          <section style={styles.recentSection} aria-label="Recent Repositories">
+            <div style={styles.recentHeader}>
+              <span style={styles.recentTitle}>Recent Repositories</span>
+              <button
+                type="button"
+                style={styles.clearButton}
+                onClick={onClearRecents}
+                title="Forget all recent repositories"
+              >
+                Clear
+              </button>
+            </div>
+            <div style={styles.recentList}>
+              {recentRepos.map((repo) => (
+                <div className="recent-repo-item" style={styles.recentItem} key={repo.path}>
+                  <button
+                    type="button"
+                    className="recent-repo-open"
+                    style={styles.recentOpen}
+                    title={repo.path}
+                    onClick={() => onOpenRecent?.(repo.path)}
+                  >
+                    <span style={styles.recentName}>{repo.name}</span>
+                    <span style={styles.recentPath}>{truncatePath(repo.path)}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="recent-repo-remove"
+                    style={styles.recentRemove}
+                    aria-label={`Remove ${repo.name} from recent repositories`}
+                    title="Remove from recent repositories"
+                    onClick={() => onRemoveRecent?.(repo.path)}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div style={styles.recentHint}>
+              Missing a folder? Use × to remove it from the list.
+            </div>
+          </section>
+        )}
       </div>
     </div>
   );

@@ -32,6 +32,7 @@ function main(): void {
     'commit',
     'navigateUp',
     'navigateDown',
+    'search',
     'toggleShortcuts',
     'paletteFallback',
     'escape',

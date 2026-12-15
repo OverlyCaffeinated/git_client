@@ -51,6 +51,15 @@
   --cyan: #39c5cf;
   --cyan-soft: rgba(57, 197, 207, 0.13);
 
+  /* GIT-78 — semantic syntax colors (GitHub-dark tuned). Word-diff tints layer
+     on top of these, so colored code and changed-token highlights coexist. */
+  --syn-keyword: #ff7b72;
+  --syn-string: #a5d6ff;
+  --syn-comment: #6e7681;
+  --syn-number: #79c0ff;
+  --syn-type: #7ee787;
+  --syn-fn: #d2a8ff;
+
   --graph-0: #58a6ff;
   --graph-1: #3fb950;
   --graph-2: #d29922;
@@ -126,6 +135,15 @@
   --amber-soft: var(--vscode-inputValidation-warningBackground, rgba(210, 153, 34, 0.14));
   --purple-soft: var(--vscode-list-inactiveSelectionBackground, rgba(163, 113, 247, 0.14));
   --cyan-soft: var(--vscode-list-inactiveSelectionBackground, rgba(57, 197, 207, 0.13));
+  /* Syntax colors follow VS Code theme colors where a close match exists and
+     fall back to semantic app colors in light / high-contrast themes. */
+  --syn-keyword: var(--vscode-terminal-ansiBrightRed, var(--red, #ff7b72));
+  --syn-string: var(--vscode-terminal-ansiBrightGreen, var(--green, #a5d6ff));
+  --syn-comment: var(--vscode-editorLineNumber-foreground, var(--text-dim, #6e7681));
+  --syn-number: var(--vscode-terminal-ansiBrightYellow, var(--amber, #79c0ff));
+  --syn-type: var(--vscode-terminal-ansiBrightCyan, var(--cyan, #7ee787));
+  --syn-fn: var(--vscode-terminal-ansiBrightBlue, var(--accent, #d2a8ff));
+
   --skeleton: var(--vscode-list-inactiveSelectionBackground, #30363d);
   --notice-bg: var(--vscode-textBlockQuote-background, rgba(88, 166, 255, 0.08));
   --surface-2: var(--vscode-editorWidget-background, #161b22);
@@ -259,6 +277,11 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
   height: 100vh;
   min-width: 860px;
   background: var(--bg);
+}
+
+/* The in-progress banner (GIT-76) takes its own row above the workspace. */
+.app-shell--operation {
+  grid-template-rows: 34px 56px auto minmax(0, 1fr);
 }
 
 /* ---------- Repository tabs (GIT-45) ---------- */
@@ -589,6 +612,52 @@ input::placeholder, textarea::placeholder { color: var(--text-dim); }
 .btn--danger:hover:not(:disabled) { background: var(--red-soft); border-color: var(--red); }
 .btn--small { padding: 3px 8px; font-size: 11px; }
 
+/* ---------- In-progress operation banner (GIT-76) ---------- */
+.operation-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 38px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 12px;
+}
+.operation-banner--conflict {
+  background: var(--amber-soft);
+  border-bottom-color: var(--amber);
+}
+.operation-banner-icon { font-size: 16px; line-height: 1; }
+.operation-banner-text {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+.operation-banner-text strong { color: var(--text); }
+.operation-banner-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.operation-banner-link:hover { color: var(--text); }
+.operation-banner-actions { display: flex; gap: 8px; flex: 0 0 auto; }
+.dialog-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
 /* ---------- Three-pane workspace ---------- */
 .workspace {
   display: grid;
@@ -679,6 +748,34 @@ body.is-resizing * {
   text-align: left;
 }
 .section-header:hover { background: var(--bg-row); color: var(--text); }
+.section-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+  padding: 7px 0 7px 12px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.section-actions { display: flex; align-items: center; gap: 4px; }
+.section-action {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-dim);
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.section-action:hover { color: var(--text); background: var(--bg-elevated); }
 .section-chevron { width: 10px; color: var(--text-dim); font-size: 10px; }
 .section-title { flex: 1; }
 .section-count {
@@ -792,6 +889,8 @@ body.is-resizing * {
 .ref-badge--open { color: var(--green); background: var(--green-soft); }
 .ref-badge--locked { color: var(--amber); background: var(--amber-soft); }
 .ref-badge--missing { color: var(--red); background: var(--red-soft); }
+/* GIT-72: stash selectors stay monospaced and visually distinct from branches. */
+.ref-badge--stash { color: var(--purple, #d2a8ff); background: var(--purple-soft, rgba(163, 113, 247, 0.22)); flex: 0 0 auto; }
 
 .row-actions { display: flex; gap: 2px; opacity: 0; transition: opacity .1s ease; }
 .ref-row:hover .row-actions, .ref-row:focus-within .row-actions { opacity: 1; }
@@ -850,6 +949,8 @@ body.is-resizing * {
 .context-item:hover { background: var(--bg-row-hover); }
 .context-item--danger { color: #ff9b95; }
 .context-item--danger:hover { background: var(--red-soft); }
+.context-item:disabled { color: var(--text-faint); cursor: not-allowed; }
+.context-item:disabled:hover { background: transparent; }
 
 /* ---------- Center: timeline + graph ---------- */
 /* Timeline owns its own scrolling and renders one GraphCanvas over the visible
@@ -870,6 +971,20 @@ body.is-resizing * {
   color: var(--text-dim);
   font-size: 11px;
 }
+.timeline-compare-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  padding: 6px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-elevated, var(--bg-panel));
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.timeline-compare-bar span { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.timeline-row-compare-anchor { box-shadow: inset 2px 0 0 var(--accent, #58a6ff); }
+.timeline-row-compare-target { box-shadow: inset 2px 0 0 var(--purple, #a371f7); }
 .commit-row,
 .commit-item {
   display: flex;
@@ -1041,6 +1156,77 @@ body.is-resizing * {
 }
 .diff-sign { flex: 0 0 16px; text-align: center; color: var(--text-dim); }
 
+/* GIT-78 — Unified | Split segmented toggle (modal header + optional toolbar). */
+.diff-view-toggle {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.diff-view-toggle button {
+  padding: 4px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  font-family: inherit;
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.diff-view-toggle button + button { border-left: 1px solid var(--border); }
+.diff-view-toggle button:hover:not([aria-pressed="true"]) { background: var(--bg-row); color: var(--text); }
+.diff-view-toggle button[aria-pressed="true"] { background: var(--accent-soft); color: var(--text); }
+.diff-view-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  display: flex;
+  justify-content: flex-end;
+  padding: 4px 6px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+}
+
+/* Intraline word-diff tint, layered over syntax-colored text spans. */
+.word-diff-add,
+.word-diff-del { border-radius: 2px; padding: 0 1px; }
+.word-diff-add {
+  background: rgba(63, 185, 80, 0.26);
+  background: color-mix(in srgb, var(--green) 26%, transparent);
+}
+.word-diff-del {
+  background: rgba(248, 81, 73, 0.26);
+  background: color-mix(in srgb, var(--red) 26%, transparent);
+}
+
+/* Lightweight syntax colors. Only colored tokens carry a class, so unmatched
+   text stays the normal diff foreground in every host theme. */
+.syn-keyword { color: var(--syn-keyword); }
+.syn-string { color: var(--syn-string); }
+.syn-comment { color: var(--syn-comment); font-style: italic; }
+.syn-number { color: var(--syn-number); }
+.syn-type { color: var(--syn-type); }
+.syn-fn { color: var(--syn-fn); }
+
+/* Side-by-side diff: two equal columns with their own gutters. Each cell
+   scrolls horizontally on its own so wide lines never break the alignment. */
+.diff-split-grid { width: 100%; }
+.diff-split-row { display: flex; width: 100%; }
+.diff-split-cell {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  line-height: 18px;
+  white-space: pre;
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+.diff-split-cell + .diff-split-cell { border-left: 1px solid var(--border); }
+.diff-split-cell--empty { min-height: 18px; }
+.diff-split-content { white-space: pre; overflow-x: auto; }
+
 .diff-line--addition, .diff-line.addition, .diff-line.add, .diff-line--add, .line-add {
   background: var(--green-soft);
   color: #b9f0c3;
@@ -1137,6 +1323,12 @@ body.is-resizing * {
   text-align: center;
   color: var(--text-muted);
 }
+/* GIT-79: recent repositories — the remove control stays subtle until the
+ * row is hovered or focused, so one-click reopening remains the primary action. */
+.recent-repo-item:hover { background: var(--bg-hover, rgba(255, 255, 255, 0.05)); }
+.recent-repo-remove { opacity: 0.35; transition: opacity 120ms ease; }
+.recent-repo-item:hover .recent-repo-remove,
+.recent-repo-item:focus-within .recent-repo-remove { opacity: 1; }
 .empty-state-icon {
   display: inline-grid;
   place-items: center;
@@ -1233,12 +1425,63 @@ body.is-resizing * {
 .modal-field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
 .modal-field label { color: var(--text-muted); font-size: 11px; font-weight: 600; }
 .modal-field input { width: 100%; font-family: var(--mono); }
+.modal-field select { width: 100%; font-family: var(--mono); }
+.modal-label { color: var(--text-muted); font-size: 11px; font-weight: 600; }
+.modal-inline { display: flex; gap: 8px; align-items: center; }
+.modal-inline input { flex: 1; min-width: 0; }
+.modal-mode { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; }
+.modal-mode label, .modal-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+.modal-mode input, .modal-checkbox input { width: auto; margin: 0; }
+.modal-checkbox { margin-bottom: 12px; }
+.modal-error { margin: 0 0 8px; color: var(--red); font-size: 12px; }
+/* GIT-72: optional include-untracked toggle in the Create Stash dialog. */
+.modal-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+.modal-check input { width: 14px; height: 14px; accent-color: var(--accent); cursor: pointer; }
 .modal-message { margin: 0; color: var(--text-muted); font-size: 12px; line-height: 1.5; }
 .modal-message p { margin: 0 0 8px; }
 .modal-message p:last-child { margin-bottom: 0; }
 .modal-message strong { color: var(--text); font-family: var(--mono); }
 .modal-message ul { margin: 0 0 8px; padding-left: 18px; max-height: 120px; overflow: auto; }
 .modal-message li { margin: 0 0 2px; font-family: var(--mono); }
+
+/* GIT-74: reset-mode picker (soft / mixed / hard). */
+.reset-modes { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; }
+.reset-mode {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.reset-mode--active { border-color: var(--accent); background: var(--bg-row-hover); }
+.reset-mode input { margin: 2px 0 0; }
+.reset-mode-label { color: var(--text); font-size: 12px; font-weight: 600; }
+.reset-mode-description { grid-column: 2; color: var(--text-muted); font-size: 11px; }
+.reset-warning {
+  margin: 10px 0 0;
+  padding: 8px 10px;
+  border: 1px solid rgba(248, 81, 73, 0.5);
+  border-radius: 6px;
+  color: #ff9b95;
+  font-size: 12px;
+  line-height: 1.5;
+}
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
 .shortcuts-list { display: grid; grid-template-columns: auto 1fr; gap: 8px 18px; font-size: 12px; }
 .shortcut-key {
@@ -1331,6 +1574,35 @@ body.is-resizing * {
   font-size: 10.5px;
   color: var(--text-dim);
 }
+.full-diff-compare-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-surface, rgba(255, 255, 255, 0.03));
+}
+.compare-mode,
+.compare-swap {
+  padding: 4px 9px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.compare-mode:hover,
+.compare-swap:hover { color: var(--text); background: var(--bg-row-hover); }
+.compare-mode.is-active {
+  border-color: var(--border-strong);
+  background: var(--accent-soft, rgba(88, 166, 255, 0.16));
+  color: var(--accent, #58a6ff);
+}
+.compare-swap { font-size: 14px; line-height: 1; }
 .full-diff-stats {
   display: flex;
   align-items: center;

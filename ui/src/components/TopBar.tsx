@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { host } from '../host';
 import {
   MAX_HISTORY_LIMIT,
   MIN_HISTORY_LIMIT,
@@ -351,6 +352,16 @@ export function TopBar({
                   <option value="allBranches">All branches</option>
                 </select>
               </label>
+              {host.kind === 'tauri' && (
+                <label className="settings-row">
+                  <span>Restore open tabs on launch</span>
+                  <input
+                    type="checkbox"
+                    checked={config.restoreTabs}
+                    onChange={(event) => setConfig({ restoreTabs: event.target.checked })}
+                  />
+                </label>
+              )}
               {openHostSettings && (
                 <button
                   className="btn btn--ghost btn--small"
