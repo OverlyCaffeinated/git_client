@@ -247,6 +247,10 @@ impl GitError {
                 let lower = self.message.to_lowercase();
                 if lower.contains("diverged") {
                     Some("Choose rebase or merge in your Git settings, then pull again.")
+                } else if lower.contains("stash conflicts") {
+                    // The stash message already explains how to recover; avoid
+                    // appending a conflicting "commit or stash first" hint.
+                    Some("Resolve them in the Changes panel, then retry.")
                 } else if lower.contains("pull") {
                     Some("Resolve the conflicting files, then commit or continue the rebase.")
                 } else if lower.contains("resolve")
