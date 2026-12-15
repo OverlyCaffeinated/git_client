@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use tauri::State;
 
 use git_core::{
-    BranchDeleteInfo, BranchOptions, CommitOptions, CommitSummary, FileDiff, FileDiffSummary,
-    root_and_fingerprint, GitError, GitErrorKind, GitRepo, HistoryOptions, HistoryPage,
-    RepoSnapshot, RepoValidation, RepoWatcher, Result, SnapshotOptions, WatcherState,
+    root_and_fingerprint, BranchDeleteInfo, BranchOptions, CommitOptions, CommitSummary, FileDiff,
+    FileDiffSummary, GitError, GitErrorKind, GitRepo, HistoryOptions, HistoryPage, RepoSnapshot,
+    RepoValidation, RepoWatcher, ResetMode, Result, SnapshotOptions, WatcherState,
     WorkingTreeStatus,
 };
 
@@ -275,6 +275,83 @@ pub async fn delete_branch(
     .await
 }
 
+/* Commit-level history actions (GIT-74). All mutate refs and/or the work tree,
+ * so they use `blocking_with_clean` and return void; the UI performs exactly
+ * one scoped `get_snapshot` refresh after success (GIT-63). */
+
+#[tauri::command]
+pub async fn checkout_commit(
+    path: String,
+    hash: String,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.checkout_commit(&hash)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn create_tag(
+    path: String,
+    name: String,
+    target: String,
+    message: Option<String>,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.create_tag(&name, &target, message.as_deref())?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn cherry_pick(
+    path: String,
+    hash: String,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.cherry_pick(&hash)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn revert_commit(
+    path: String,
+    hash: String,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.revert_commit(&hash)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn reset_branch(
+    path: String,
+    hash: String,
+    mode: ResetMode,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.reset_branch(&hash, mode)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
 /// Staging never changes commits or refs: return only the new working-tree
 /// status so the UI does not re-walk history for a one-file index change.
 #[tauri::command]
@@ -360,6 +437,66 @@ pub async fn commit(
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
         r.commit(&opts)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+/// Stash mutations (GIT-72). Like other history/ref mutations they return
+/// `void` and refresh the watcher baseline; the UI performs one scoped
+/// `get_snapshot` refresh after success.
+#[tauri::command]
+pub async fn stash_push(
+    path: String,
+    message: Option<String>,
+    include_untracked: bool,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.stash_push(message.as_deref(), include_untracked)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn stash_apply(
+    path: String,
+    reference: String,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.stash_apply(&reference)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn stash_pop(
+    path: String,
+    reference: String,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.stash_pop(&reference)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn stash_drop(
+    path: String,
+    reference: String,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.stash_drop(&reference)?;
         Ok((r.root().to_path_buf(), ()))
     })
     .await

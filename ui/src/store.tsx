@@ -92,6 +92,15 @@ function loadStoredConfig(): AppConfig {
   }
 }
 
+/** Per-tab commit search filters (GIT-73). Empty strings mean "no filter". */
+export interface CommitSearchFilter {
+  query: string;
+  author: string;
+  path: string;
+}
+
+export const EMPTY_SEARCH_FILTER: CommitSearchFilter = { query: '', author: '', path: '' };
+
 /** All state that belongs to one open repository tab (GIT-45). */
 export interface RepoTab {
   id: string;
@@ -110,6 +119,8 @@ export interface RepoTab {
   loadingMore: boolean;
   /** Tip pinned when paging `currentBranch` so new commits cannot shift the window. */
   historyAnchor: string | null;
+  /** Commit filters for this tab; switching tabs preserves them (GIT-73). */
+  searchFilter: CommitSearchFilter;
 }
 
 export interface AppState {
@@ -128,6 +139,12 @@ export interface AppState {
   hasMoreCommits: boolean;
   loadingMore: boolean;
   historyAnchor: string | null;
+  /** Active tab's commit search filters (GIT-73). */
+  searchFilter: CommitSearchFilter;
+  /** Update one filter field; the reload is debounced inside the store. */
+  setSearchFilter(patch: Partial<CommitSearchFilter>): void;
+  /** Clear all filters and restore the plain history window immediately. */
+  clearSearchFilter(): void;
   /** Preferences (page size, auto-refresh, interval, default scope). */
   config: AppConfig;
   /** Update preferences from the in-app settings popover (persists in-app). */
@@ -202,6 +219,7 @@ function makeTab(config: AppConfig = DEFAULT_CONFIG): RepoTab {
     hasMoreCommits: false,
     loadingMore: false,
     historyAnchor: null,
+    searchFilter: { ...EMPTY_SEARCH_FILTER },
   };
 }
 
@@ -303,6 +321,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const inFlightRef = useRef<Record<string, number>>({});
   const pollInFlightRef = useRef<Record<string, boolean>>({});
   const loadMoreRequestRef = useRef<Record<string, number>>({});
+  // Commit search debounce timers and request generations, per tab (GIT-73).
+  // A response from an older filter can never land on a newer one.
+  const searchTimerRef = useRef<Record<string, number>>({});
+  const searchRequestRef = useRef<Record<string, number>>({});
   // Working-tree status is fetched separately from the snapshot. Each tab keeps
   // its own request generation / in-flight marker so a slow status response
   // from a previous repository never lands on a newer snapshot.
@@ -489,7 +511,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
     async (
       tabId: string,
       path: string,
-      overrides?: { scope?: HistoryScope; limit?: number; anchorHash?: string | null },
+      overrides?: {
+        scope?: HistoryScope;
+        limit?: number;
+        anchorHash?: string | null;
+        searchFilter?: CommitSearchFilter;
+      },
     ) => {
       const requestId = (requestIdRef.current[tabId] ?? 0) + 1;
       requestIdRef.current[tabId] = requestId;
@@ -511,10 +538,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
         // it walks from HEAD rather than the old paging anchor.
         const limit =
           overrides?.limit ?? Math.min(MAX_HISTORY_LIMIT, Math.max(pageSize, loadedCount));
+        // Search filters belong to the tab, so a refresh, scope switch or
+        // debounced search all re-run the same query (GIT-73). An override lets
+        // the clear action bypass a pending debounce with an empty filter.
+        const filter = overrides?.searchFilter ?? tab?.searchFilter ?? EMPTY_SEARCH_FILTER;
         const snap = await api.getSnapshot(path, {
           scope: overrides?.scope ?? tab?.historyScope ?? 'currentBranch',
           limit,
           anchorHash: overrides?.anchorHash ?? null,
+          query: filter.query || null,
+          author: filter.author || null,
+          pathFilter: filter.path || null,
           // The working-tree scan is moved off the snapshot's critical path.
           includeStatus: false,
         });
@@ -646,6 +680,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
           skip: tab.snapshot.commits.length,
           scope: tab.historyScope,
           anchorHash: tab.historyAnchor,
+          query: tab.searchFilter.query || null,
+          author: tab.searchFilter.author || null,
+          pathFilter: tab.searchFilter.path || null,
         });
         if (requestId !== loadMoreRequestRef.current[tabId] || !tabExists(tabId)) return;
         // Build the next window from the committed ref, not from React's
@@ -686,6 +723,66 @@ export function AppProvider({ children }: { children: ReactNode }) {
     },
     [releaseLoadMore, reportError, tabExists, updateTabs],
   );
+
+  // GIT-73: typing updates the tab's filter immediately (the input stays
+  // responsive) but the history reload is debounced. Each keystroke bumps the
+  // tab's request generation, so a timer or response from an older filter is
+  // discarded instead of replacing a newer result.
+  const setSearchFilter = useCallback(
+    (patch: Partial<CommitSearchFilter>) => {
+      const tabId = activeTabIdRef.current;
+      const tab = tabsRef.current.find((item) => item.id === tabId);
+      if (!tab) return;
+      updateTabs((prev) =>
+        prev.map((item) =>
+          item.id === tabId
+            ? { ...item, searchFilter: { ...item.searchFilter, ...patch } }
+            : item,
+        ),
+      );
+      searchRequestRef.current[tabId] = (searchRequestRef.current[tabId] ?? 0) + 1;
+      const requestId = searchRequestRef.current[tabId];
+      if (searchTimerRef.current[tabId]) window.clearTimeout(searchTimerRef.current[tabId]);
+      // No repository open yet: keep the filter for when one is loaded, but do
+      // not issue a request for a path we do not have.
+      if (!tab.repoPath) return;
+      searchTimerRef.current[tabId] = window.setTimeout(() => {
+        if (requestId !== searchRequestRef.current[tabId]) return;
+        delete searchTimerRef.current[tabId];
+        const current = tabsRef.current.find((item) => item.id === tabId);
+        if (!current?.repoPath) return;
+        // A search is always page 1 at the configured size, never the deeper
+        // depth the user may have paged to before typing.
+        void load(tabId, current.repoPath, {
+          limit: current.historyLimit,
+          anchorHash: null,
+        });
+      }, 250);
+    },
+    [load, updateTabs],
+  );
+
+  const clearSearchFilter = useCallback(() => {
+    const tabId = activeTabIdRef.current;
+    const tab = tabsRef.current.find((item) => item.id === tabId);
+    if (!tab) return;
+    if (searchTimerRef.current[tabId]) window.clearTimeout(searchTimerRef.current[tabId]);
+    delete searchTimerRef.current[tabId];
+    searchRequestRef.current[tabId] = (searchRequestRef.current[tabId] ?? 0) + 1;
+    updateTabs((prev) =>
+      prev.map((item) =>
+        item.id === tabId ? { ...item, searchFilter: { ...EMPTY_SEARCH_FILTER } } : item,
+      ),
+    );
+    // Clearing restores the plain window immediately rather than after a debounce.
+    if (tab.repoPath) {
+      void load(tabId, tab.repoPath, {
+        limit: tab.historyLimit,
+        anchorHash: null,
+        searchFilter: EMPTY_SEARCH_FILTER,
+      });
+    }
+  }, [load, updateTabs]);
 
   const refresh = useCallback(async () => {
     const tab = tabsRef.current.find((item) => item.id === activeTabIdRef.current);
@@ -773,6 +870,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       delete loadMoreRequestRef.current[id];
       delete statusRequestRef.current[id];
       delete statusInFlightRef.current[id];
+      if (searchTimerRef.current[id]) window.clearTimeout(searchTimerRef.current[id]);
+      delete searchTimerRef.current[id];
+      delete searchRequestRef.current[id];
 
       if (current.length === 1) {
         const fresh = makeTab(configRef.current);
@@ -815,9 +915,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const appendToken = loadMoreRequestRef.current[tabId];
       beginRequest(tabId);
       try {
+        const openingFilter =
+          tabsRef.current.find((item) => item.id === tabId)?.searchFilter ?? EMPTY_SEARCH_FILTER;
         const result = await api.openRepository(target, {
           limit: configRef.current.pageSize,
           scope: configRef.current.defaultScope,
+          query: openingFilter.query || null,
+          author: openingFilter.author || null,
+          pathFilter: openingFilter.path || null,
           includeStatus: false,
         });
         if (requestId !== requestIdRef.current[tabId] || !tabExists(tabId)) return;
@@ -1076,6 +1181,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       hasMoreCommits: activeTab.hasMoreCommits,
       loadingMore: activeTab.loadingMore,
       historyAnchor: activeTab.historyAnchor,
+      searchFilter: activeTab.searchFilter,
+      setSearchFilter,
+      clearSearchFilter,
       config,
       setConfig: applyConfig,
       openHostSettings,
@@ -1111,6 +1219,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       ensureStatus,
       setHistoryScope,
       loadMore,
+      setSearchFilter,
+      clearSearchFilter,
       openRepo,
       openRepoInNewTab,
       newTab,

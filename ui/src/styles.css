@@ -792,6 +792,8 @@ body.is-resizing * {
 .ref-badge--open { color: var(--green); background: var(--green-soft); }
 .ref-badge--locked { color: var(--amber); background: var(--amber-soft); }
 .ref-badge--missing { color: var(--red); background: var(--red-soft); }
+/* GIT-72: stash selectors stay monospaced and visually distinct from branches. */
+.ref-badge--stash { color: var(--purple, #d2a8ff); background: var(--purple-soft, rgba(163, 113, 247, 0.22)); flex: 0 0 auto; }
 
 .row-actions { display: flex; gap: 2px; opacity: 0; transition: opacity .1s ease; }
 .ref-row:hover .row-actions, .ref-row:focus-within .row-actions { opacity: 1; }
@@ -850,6 +852,8 @@ body.is-resizing * {
 .context-item:hover { background: var(--bg-row-hover); }
 .context-item--danger { color: #ff9b95; }
 .context-item--danger:hover { background: var(--red-soft); }
+.context-item:disabled { color: var(--text-faint); cursor: not-allowed; }
+.context-item:disabled:hover { background: transparent; }
 
 /* ---------- Center: timeline + graph ---------- */
 /* Timeline owns its own scrolling and renders one GraphCanvas over the visible
@@ -1247,12 +1251,47 @@ body.is-resizing * {
 .modal-field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
 .modal-field label { color: var(--text-muted); font-size: 11px; font-weight: 600; }
 .modal-field input { width: 100%; font-family: var(--mono); }
+/* GIT-72: optional include-untracked toggle in the Create Stash dialog. */
+.modal-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+.modal-check input { width: 14px; height: 14px; accent-color: var(--accent); cursor: pointer; }
 .modal-message { margin: 0; color: var(--text-muted); font-size: 12px; line-height: 1.5; }
 .modal-message p { margin: 0 0 8px; }
 .modal-message p:last-child { margin-bottom: 0; }
 .modal-message strong { color: var(--text); font-family: var(--mono); }
 .modal-message ul { margin: 0 0 8px; padding-left: 18px; max-height: 120px; overflow: auto; }
 .modal-message li { margin: 0 0 2px; font-family: var(--mono); }
+
+/* GIT-74: reset-mode picker (soft / mixed / hard). */
+.reset-modes { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; }
+.reset-mode {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.reset-mode--active { border-color: var(--accent); background: var(--bg-row-hover); }
+.reset-mode input { margin: 2px 0 0; }
+.reset-mode-label { color: var(--text); font-size: 12px; font-weight: 600; }
+.reset-mode-description { grid-column: 2; color: var(--text-muted); font-size: 11px; }
+.reset-warning {
+  margin: 10px 0 0;
+  padding: 8px 10px;
+  border: 1px solid rgba(248, 81, 73, 0.5);
+  border-radius: 6px;
+  color: #ff9b95;
+  font-size: 12px;
+  line-height: 1.5;
+}
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
 .shortcuts-list { display: grid; grid-template-columns: auto 1fr; gap: 8px 18px; font-size: 12px; }
 .shortcut-key {

@@ -149,6 +149,14 @@ function hasCamelCaseSerde(source, structName) {
   return /#\[serde\([^\]]*rename_all\s*=\s*"camelCase"[^\]]*\)\]\s*$/m.test(before);
 }
 
+/** Same parity guard as `hasCamelCaseSerde`, for a unit-variant enum. */
+function hasCamelCaseSerdeEnum(source, enumName) {
+  const position = source.indexOf(`pub enum ${enumName} {`);
+  if (position === -1) return false;
+  const before = source.slice(Math.max(0, position - 200), position);
+  return /#\[serde\([^\]]*rename_all\s*=\s*"camelCase"[^\]]*\)\]\s*$/m.test(before);
+}
+
 const ui = extractUiCommands(sources.ui);
 const tauri = extractTauriCommands(sources.tauri);
 const rpc = extractRpcCommands(sources.rpc);
@@ -228,6 +236,23 @@ for (const [method, key] of [
   // GIT-69: discard keeps tracked restores and untracked deletions separate.
   ['discard_files', 'trackedPaths'],
   ['discard_files', 'untrackedPaths'],
+  // GIT-74: commit actions are flat params; `message` is always sent (null for
+  // a lightweight tag) and `mode` is a ResetMode string on every surface.
+  ['checkout_commit', 'hash'],
+  ['create_tag', 'name'],
+  ['create_tag', 'target'],
+  ['create_tag', 'message'],
+  ['cherry_pick', 'hash'],
+  ['revert_commit', 'hash'],
+  ['reset_branch', 'hash'],
+  ['reset_branch', 'mode'],
+  // GIT-72: stash creation carries an optional message and an explicit flag;
+  // the other three commands take a validated `stash@{N}` reference.
+  ['stash_push', 'message'],
+  ['stash_push', 'includeUntracked'],
+  ['stash_apply', 'reference'],
+  ['stash_pop', 'reference'],
+  ['stash_drop', 'reference'],
 ]) {
   if (!ui.get(method)?.params.has(key)) fail(`${method}: UI does not send camelCase key '${key}'`);
   if (!tauri.get(method)?.has(key)) fail(`${method}: Tauri does not accept camelCase key '${key}'`);
@@ -275,7 +300,7 @@ function requireFields(source, header, fields, label) {
 requireFields(
   sources.types,
   'export interface HistoryOptions {',
-  ['limit', 'skip', 'scope', 'anchorHash'],
+  ['limit', 'skip', 'scope', 'anchorHash', 'query', 'author', 'pathFilter'],
   'HistoryOptions (ui/src/types.ts)',
 );
 requireFields(
@@ -287,13 +312,30 @@ requireFields(
 requireFields(
   sources.model,
   'pub struct HistoryOptions {',
-  ['pub limit', 'pub skip', 'pub scope', 'pub anchor_hash'],
+  [
+    'pub limit',
+    'pub skip',
+    'pub scope',
+    'pub anchor_hash',
+    'pub query',
+    'pub author',
+    'pub path_filter',
+  ],
   'HistoryOptions (git-core/src/model.rs)',
 );
 requireFields(
   sources.model,
   'pub struct SnapshotOptions {',
-  ['pub limit', 'pub skip', 'pub scope', 'pub anchor_hash', 'pub include_status'],
+  [
+    'pub limit',
+    'pub skip',
+    'pub scope',
+    'pub anchor_hash',
+    'pub query',
+    'pub author',
+    'pub path_filter',
+    'pub include_status',
+  ],
   'SnapshotOptions (git-core/src/model.rs)',
 );
 for (const structName of ['HistoryOptions', 'SnapshotOptions']) {
@@ -333,6 +375,24 @@ for (const key of ['trackedPaths', 'untrackedPaths']) {
   if (!new RegExp(`^\\s*${key}\\s*:`, 'm').test(discardTs)) {
     fail(`DiscardOptions (ui/src/types.ts) is missing field '${key}'`);
   }
+}
+
+// GIT-74: ResetMode travels as a flat string on all three surfaces. The TS
+// union and the serde enum must list the same three camelCase wire values.
+const resetModeTs = sources.types.match(/export type ResetMode = [^;]+;/)?.[0] ?? '';
+for (const variant of ['soft', 'mixed', 'hard']) {
+  if (!resetModeTs.includes(`'${variant}'`)) {
+    fail(`ResetMode (ui/src/types.ts) is missing wire value '${variant}'`);
+  }
+}
+const resetModeRs = block(sources.model, 'pub enum ResetMode {');
+for (const variant of ['Soft', 'Mixed', 'Hard']) {
+  if (!new RegExp(`^\\s*${variant}\\s*,`, 'm').test(resetModeRs)) {
+    fail(`ResetMode (git-core/src/model.rs) is missing variant '${variant}'`);
+  }
+}
+if (!hasCamelCaseSerdeEnum(sources.model, 'ResetMode')) {
+  fail('ResetMode (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]');
 }
 requireFields(
   sources.types,
@@ -400,6 +460,47 @@ requireFields(
 );
 if (!/WorktreeInfo/.test(sources.doc) || !/RepoSnapshot\.worktrees/.test(sources.doc)) {
   fail('docs/CONTRACT.md must document WorktreeInfo and RepoSnapshot.worktrees (GIT-68)');
+}
+
+// GIT-72: stashes travel on RepoSnapshot, so no listing RPC command is added.
+// The model must still agree field-for-field across the Rust and TypeScript mirrors.
+requireFields(
+  sources.types,
+  'export interface StashEntry {',
+  ['index', 'reference', 'hash', 'shortHash', 'message', 'branch', 'timestamp'],
+  'StashEntry (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct StashEntry {',
+  [
+    'pub index',
+    'pub reference',
+    'pub hash',
+    'pub short_hash',
+    'pub message',
+    'pub branch',
+    'pub timestamp',
+  ],
+  'StashEntry (git-core/src/model.rs)',
+);
+if (!hasCamelCaseSerde(sources.model, 'StashEntry')) {
+  fail('StashEntry (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]');
+}
+requireFields(
+  sources.types,
+  'export interface RepoSnapshot {',
+  ['stashes'],
+  'RepoSnapshot (ui/src/types.ts) stashes',
+);
+requireFields(
+  sources.model,
+  'pub struct RepoSnapshot {',
+  ['pub stashes'],
+  'RepoSnapshot (git-core/src/model.rs) stashes',
+);
+if (!/StashEntry/.test(sources.doc) || !/RepoSnapshot\.stashes/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document StashEntry and RepoSnapshot.stashes (GIT-72)');
 }
 
 if (problems.length > 0) {

@@ -49,6 +49,8 @@ function groupsFor(mod: string, hostKind: ShortcutHostKind): ShortcutGroup[] {
         { id: 'navigateDown', keys: ['↑', '↓'], label: 'Move between commits' },
         { id: 'navigateUp', keys: ['j', 'k'], label: 'Move between commits (keyboard)' },
         { id: 'jumpHead', keys: [mod, 'H'], label: 'Jump to HEAD' },
+        { id: 'search', keys: [mod, 'F'], label: 'Search commits' },
+        { id: 'search', keys: ['/'], label: 'Search commits (no modifier)' },
       ],
     },
     {

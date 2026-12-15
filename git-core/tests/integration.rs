@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use common::{
-    commit_all, git, git_allow_fail, git_text, read_text, set_local_identity, write_file,
-    write_text, Fixture, TempDir, WithoutIdentity,
+    commit_all, git, git_allow_fail, git_command, git_text, read_text, set_local_identity,
+    write_file, write_text, Fixture, TempDir, WithoutIdentity,
 };
 use git_core::{
     graph, BranchOptions, CommitOptions, CommitSummary, Decoration, FileStatus, GitErrorKind,
@@ -1220,4 +1220,99 @@ fn compare_endpoints_resolve_revisions_and_honor_two_vs_three_dot() {
         .get_compare_files("--output=/tmp/nope", &topic, false)
         .is_err());
     assert!(repo.get_compare_diff(&trunk, "missing-ref", true).is_err());
+}
+
+// GIT-73 — message/SHA/author/path search on the public paginated API
+// ---------------------------------------------------------------------------
+
+#[test]
+fn history_search_filters_through_public_api() {
+    let fixture = Fixture::new("history-search");
+    let root = fixture.path();
+    let repo = &fixture.repo;
+
+    write_text(root, "a.txt", "a\n");
+    git(root, &["add", "-A"]);
+    let authored = git_command(root)
+        .args(["commit", "-q", "-m", "Fix [GIT-60] issue"])
+        .env("GIT_AUTHOR_NAME", "Ada Lovelace")
+        .env("GIT_AUTHOR_EMAIL", "ada@example.com")
+        .output()
+        .expect("commit with custom author");
+    assert!(authored.status.success(), "author commit failed");
+    let first = git_text(root, &["rev-parse", "HEAD"]);
+    write_text(root, "src/main.rs", "b\n");
+    let second = commit_all(root, "other work");
+    write_text(root, "c.txt", "c\n");
+    let _third = commit_all(root, "Follow up [GIT-60]");
+
+    // Regex characters are literal and matching ignores case.
+    let grep = repo
+        .walk_history_page(&HistoryOptions {
+            query: Some("git-60".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(grep.commits.len(), 2);
+    assert_eq!(grep.commits[0].subject, "Follow up [GIT-60]");
+
+    let by_author = repo
+        .walk_history_page(&HistoryOptions {
+            author: Some("ADA".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(by_author.commits.len(), 1);
+    assert_eq!(by_author.commits[0].hash, first);
+
+    let by_sha = repo
+        .walk_history_page(&HistoryOptions {
+            query: Some(first[..10].to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(by_sha.commits.len(), 1);
+    assert_eq!(by_sha.commits[0].hash, first);
+
+    let by_path = repo
+        .walk_history_page(&HistoryOptions {
+            path_filter: Some("src".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(by_path.commits.len(), 1);
+    assert_eq!(by_path.commits[0].hash, second);
+
+    // Filtered pages keep the same skip/limit/has-more contract.
+    let first_page = repo
+        .walk_history_page(&HistoryOptions {
+            query: Some("git-60".into()),
+            limit: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(first_page.commits.len(), 1);
+    assert!(first_page.has_more);
+    let last_page = repo
+        .walk_history_page(&HistoryOptions {
+            query: Some("git-60".into()),
+            limit: Some(1),
+            skip: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(last_page.commits.len(), 1);
+    assert!(!last_page.has_more);
+    assert_ne!(first_page.commits[0].hash, last_page.commits[0].hash);
+
+    // The same filters travel on snapshots (the UI's first search page).
+    let snapshot = repo
+        .snapshot_with_options(&SnapshotOptions {
+            query: Some("git-60".into()),
+            include_status: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(snapshot.commits.len(), 2);
+    assert!(snapshot.status.is_none());
 }
