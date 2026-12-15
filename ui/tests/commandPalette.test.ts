@@ -156,6 +156,43 @@ function main(): void {
     id: 'tab-2',
   });
 
+  /* ---------- GIT-81: sidebar toggles ---------- */
+  const leftToggle = built.find((item) => item.id === 'action:toggleLeftSidebar');
+  const rightToggle = built.find((item) => item.id === 'action:toggleRightSidebar');
+  assert.deepEqual(leftToggle?.action, { type: 'toggleLeftSidebar' });
+  assert.deepEqual(rightToggle?.action, { type: 'toggleRightSidebar' });
+  assert.equal(leftToggle?.label, 'Hide left sidebar');
+  assert.equal(rightToggle?.label, 'Hide right sidebar');
+  assert.equal(leftToggle?.shortcut, '⌘[');
+  assert.equal(rightToggle?.shortcut, '⌘]');
+  for (const keyword of ['panel', 'pane', 'sidebar', 'branches', 'inspector', 'changes', 'layout']) {
+    assert.ok(leftToggle?.keywords?.includes(keyword), `left toggle keyword: ${keyword}`);
+    assert.ok(rightToggle?.keywords?.includes(keyword), `right toggle keyword: ${keyword}`);
+  }
+  assert.ok(searchCommands(built, 'sidebar layout').some((item) => item.id === 'action:toggleLeftSidebar'));
+  assert.ok(searchCommands(built, 'sidebar layout').some((item) => item.id === 'action:toggleRightSidebar'));
+
+  // Labels and hints flip with the stored visibility / platform modifier.
+  const hiddenPanes = buildCommands({
+    snapshot: snapshot(),
+    tabs: [],
+    activeTabId: 'tab-1',
+    mod: 'Ctrl',
+    state: { leftVisible: false, rightVisible: false },
+  });
+  assert.equal(hiddenPanes.find((item) => item.id === 'action:toggleLeftSidebar')?.label,
+    'Show left sidebar');
+  assert.equal(hiddenPanes.find((item) => item.id === 'action:toggleRightSidebar')?.label,
+    'Show right sidebar');
+  assert.equal(hiddenPanes.find((item) => item.id === 'action:toggleLeftSidebar')?.shortcut, 'Ctrl[');
+  assert.equal(hiddenPanes.find((item) => item.id === 'action:toggleRightSidebar')?.shortcut, 'Ctrl]');
+
+  // Toggles are disabled without a repository, like the TopBar buttons.
+  const noRepo = buildCommands({ snapshot: null, tabs: [], activeTabId: 'tab-1' });
+  assert.equal(noRepo.find((item) => item.id === 'action:toggleLeftSidebar')?.disabled, true);
+  assert.equal(noRepo.find((item) => item.id === 'action:toggleRightSidebar')?.disabled, true);
+  assert.ok(!searchCommands(noRepo, '').some((item) => item.id === 'action:toggleLeftSidebar'));
+
   // VS Code hides chords the workbench intercepts; fallbacks are not labelled
   // as single-key actions on the rows themselves.
   const vscodeCommands = buildCommands({
@@ -167,6 +204,9 @@ function main(): void {
   });
   assert.equal(vscodeCommands.find((item) => item.id === 'action:refresh')?.shortcut, undefined);
   assert.equal(vscodeCommands.find((item) => item.id === 'action:openRepo')?.shortcut, undefined);
+  // GIT-81 brackets are safe in the VS Code webview too.
+  assert.equal(vscodeCommands.find((item) => item.id === 'action:toggleLeftSidebar')?.shortcut, 'Ctrl[');
+  assert.equal(vscodeCommands.find((item) => item.id === 'action:toggleRightSidebar')?.shortcut, 'Ctrl]');
 
   /* ---------- Ranking and deterministic tie-breaks ---------- */
   const ranked = searchCommands(built, 'fe');

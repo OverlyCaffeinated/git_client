@@ -1,8 +1,9 @@
-/** Pure-Node tests for the shared shortcut policy (GIT-57). */
+/** Pure-Node tests for the shared shortcut policy (GIT-57 / GIT-81). */
 import assert from 'node:assert/strict';
 
 import {
   isPaletteShortcut,
+  isPaneToggleShortcut,
   isShortcutEnabled,
   SHORTCUT_IDS,
   type ShortcutId,
@@ -34,6 +35,9 @@ function main(): void {
     'navigateDown',
     'search',
     'toggleShortcuts',
+    // GIT-81: Mod+[ / Mod+] reach the webview in both hosts.
+    'toggleLeftSidebar',
+    'toggleRightSidebar',
     'paletteFallback',
     'escape',
   ] as ShortcutId[]) {
@@ -62,6 +66,25 @@ function main(): void {
     'physical KeyK must not hijack Mod+T on a non-QWERTY layout');
   assert.equal(isPaletteShortcut({ key: 'k', ctrlKey: true, shiftKey: true }, 'tauri', false), false,
     'modifier combinations must not open the palette accidentally');
+
+  // GIT-81: Mod+[ / Mod+] toggle the two sidebars in BOTH hosts.
+  assert.equal(isPaneToggleShortcut({ key: '[', ctrlKey: true }, 'tauri', false), 'toggleLeftSidebar');
+  assert.equal(isPaneToggleShortcut({ key: ']', ctrlKey: true }, 'tauri', false), 'toggleRightSidebar');
+  assert.equal(isPaneToggleShortcut({ key: '[', metaKey: true }, 'tauri', true), 'toggleLeftSidebar');
+  assert.equal(isPaneToggleShortcut({ key: ']', metaKey: true }, 'tauri', true), 'toggleRightSidebar');
+  assert.equal(isPaneToggleShortcut({ key: '[', ctrlKey: true }, 'vscode', false), 'toggleLeftSidebar');
+  assert.equal(isPaneToggleShortcut({ key: ']', ctrlKey: true }, 'vscode', false), 'toggleRightSidebar');
+
+  // Exact Mod only: plain, Shift, Alt and the other modifier are ignored.
+  assert.equal(isPaneToggleShortcut({ key: '[' }, 'tauri', false), null);
+  assert.equal(isPaneToggleShortcut({ key: '[', ctrlKey: true, shiftKey: true }, 'tauri', false), null);
+  assert.equal(isPaneToggleShortcut({ key: '[', ctrlKey: true, altKey: true }, 'tauri', false), null);
+  assert.equal(isPaneToggleShortcut({ key: '[', metaKey: true }, 'tauri', false), null);
+  assert.equal(isPaneToggleShortcut({ key: '{', ctrlKey: true, shiftKey: true }, 'tauri', false), null);
+  assert.equal(isPaneToggleShortcut({ key: 'b', ctrlKey: true }, 'tauri', false), null,
+    'Mod+B still belongs to newBranch, not a pane toggle');
+  assert.equal(isPaneToggleShortcut({ key: ']', metaKey: true }, 'tauri', false), null,
+    'on non-Mac, Cmd+] is the other modifier and must not be hijacked');
 
   // The policy is exhaustive: no id is accidentally omitted from the list.
   assert.equal(new Set(SHORTCUT_IDS).size, SHORTCUT_IDS.length);

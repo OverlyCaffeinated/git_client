@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { host } from '../host';
+import { detectMacPlatform } from '../hooks/shortcutPolicy';
 import {
   MAX_HISTORY_LIMIT,
   MIN_HISTORY_LIMIT,
@@ -26,6 +27,59 @@ export interface TopBarProps {
   onPush?: () => void;
   /** Active sync operation for this tab, or null when idle. */
   syncing?: SyncOperation | null;
+  /** Whether each workspace sidebar is currently visible (GIT-81). */
+  leftVisible?: boolean;
+  rightVisible?: boolean;
+  onToggleLeftSidebar?: () => void;
+  onToggleRightSidebar?: () => void;
+}
+
+/**
+ * Theme-aware pane glyph: `currentColor` follows the button's text colour, so
+ * the enabled/hover/active states come from the same CSS variables as the app
+ * marks and other icon buttons. No font-dependent Unicode glyph is involved.
+ */
+function SidebarIcon({ side, visible }: { side: 'left' | 'right'; visible: boolean }) {
+  const divider = side === 'left' ? 6.5 : 9.5;
+  const paneX = side === 'left' ? 2.5 : 10;
+  return (
+    <svg
+      className="sidebar-toggle-icon"
+      viewBox="0 0 16 16"
+      width="16"
+      height="16"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <rect
+        x="1.5"
+        y="2.5"
+        width="13"
+        height="11"
+        rx="2"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.25"
+      />
+      <rect
+        x={paneX}
+        y="3.25"
+        width="3.5"
+        height="9.5"
+        rx="1"
+        fill="currentColor"
+        opacity={visible ? 0.85 : 0.25}
+      />
+      <line
+        x1={divider}
+        y1="2.5"
+        x2={divider}
+        y2="13.5"
+        stroke="currentColor"
+        strokeWidth="1.25"
+      />
+    </svg>
+  );
 }
 
 export function TopBar({
@@ -39,6 +93,10 @@ export function TopBar({
   onPull,
   onPush,
   syncing = null,
+  leftVisible = true,
+  rightVisible = true,
+  onToggleLeftSidebar,
+  onToggleRightSidebar,
 }: TopBarProps) {
   const {
     repoPath,
@@ -109,6 +167,13 @@ export function TopBar({
 
   const repoName = snapshot?.name || 'No repository';
 
+  // Tooltips name the action that a click/shortcut will perform. Mod is Cmd on
+  // macOS and Ctrl elsewhere, matching useShortcuts in both hosts (GIT-81).
+  const mod = detectMacPlatform() ? '⌘' : 'Ctrl';
+  const chord = (key: string) => (mod === '⌘' ? `${mod}${key}` : `${mod}+${key}`);
+  const leftToggleTitle = `${leftVisible ? 'Hide' : 'Show'} left sidebar (${chord('[')})`;
+  const rightToggleTitle = `${rightVisible ? 'Hide' : 'Show'} right sidebar (${chord(']')})`;
+
   // Any in-flight sync (or a reload) for this tab disables the whole group;
   // the active operation alone decides which button shows its busy label.
   const syncBusy = !!syncing || loading;
@@ -136,6 +201,17 @@ export function TopBar({
   return (
     <header className="topbar">
       <div className="topbar-left">
+        <button
+          className="btn btn--icon pane-toggle pane-toggle--left"
+          type="button"
+          onClick={onToggleLeftSidebar}
+          disabled={!snapshot}
+          aria-label="Toggle left sidebar"
+          aria-pressed={leftVisible}
+          title={leftToggleTitle}
+        >
+          <SidebarIcon side="left" visible={leftVisible} />
+        </button>
         <span className="app-mark" aria-hidden="true">⑂</span>
         <span className="repo-name" title={snapshot?.path ?? repoPath ?? ''}>
           {repoName}
@@ -392,6 +468,17 @@ export function TopBar({
           aria-label="Keyboard shortcuts"
         >
           ?
+        </button>
+        <button
+          className="btn btn--icon pane-toggle pane-toggle--right"
+          type="button"
+          onClick={onToggleRightSidebar}
+          disabled={!snapshot}
+          aria-label="Toggle right sidebar"
+          aria-pressed={rightVisible}
+          title={rightToggleTitle}
+        >
+          <SidebarIcon side="right" visible={rightVisible} />
         </button>
       </div>
     </header>

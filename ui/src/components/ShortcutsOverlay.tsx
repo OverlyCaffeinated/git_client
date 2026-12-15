@@ -74,6 +74,13 @@ function groupsFor(mod: string, hostKind: ShortcutHostKind): ShortcutGroup[] {
       items: [{ id: 'newBranch', keys: [mod, 'B'], label: 'Create a new branch' }],
     },
     {
+      title: 'Layout',
+      items: [
+        { id: 'toggleLeftSidebar', keys: [mod, '['], label: 'Toggle left sidebar' },
+        { id: 'toggleRightSidebar', keys: [mod, ']'], label: 'Toggle right sidebar' },
+      ],
+    },
+    {
       title: 'Commit',
       items: [{ id: 'commit', keys: [mod, 'Enter'], label: 'Open Changes and focus summary' }],
     },
