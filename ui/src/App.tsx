@@ -11,6 +11,7 @@ import { host } from './host';
 import { useApp, type RepoTab } from './store';
 import { rootKey } from './path';
 import type {
+  ConflictResolution,
   CreateWorktreeOptions,
   DiscardOptions,
   FileDiff,
@@ -30,6 +31,7 @@ import { Timeline } from './components/Timeline';
 import { Inspector } from './components/Inspector';
 import { DiffView } from './components/DiffView';
 import { StagingPanel } from './components/StagingPanel';
+import { ConflictResolverModal } from './components/ConflictResolverModal';
 import { CommitComposer } from './components/CommitComposer';
 import { EmptyState } from './components/EmptyState';
 import { TabBar } from './components/TabBar';
@@ -363,6 +365,11 @@ export default function App() {
   // Tab switches invalidate in-flight operations so a slow Tab A continuation
   // cannot clear Tab B's busy state when it finally resolves (GIT-76).
   const operationRequestRef = useRef(0);
+  // GIT-83: conflict resolver state is scoped to the tab/repo it was opened
+  // from so a tab switch cannot resolve paths in a different repository.
+  const [resolverPaths, setResolverPaths] = useState<string[] | null>(null);
+  const [resolverInitial, setResolverInitial] = useState<string | null>(null);
+  const resolverOriginRef = useRef<{ tabId: string; path: string } | null>(null);
   // GIT-70: hunk/line patches are confirmed (discard) and applied here so both
   // the Changes pane and the full-diff modal share one RPC + status merge path.
   const [patchDialog, setPatchDialog] = useState<PatchRequest | null>(null);
@@ -600,6 +607,9 @@ export default function App() {
     setRebaseDialog(null);
     setRenameDialog(null);
     setAbortDialog(false);
+    setResolverPaths(null);
+    setResolverInitial(null);
+    resolverOriginRef.current = null;
     setOperationBusy(false);
     operationInFlight.current = false;
     operationRequestRef.current += 1;
@@ -1459,6 +1469,42 @@ export default function App() {
     void runOperation(api.abortOperation, 'Operation aborted.');
   }, [runOperation]);
 
+  // GIT-83: unmerged paths appear in both status buckets; de-duplicate them so
+  // the file rail never offers the same conflict twice.
+  const conflictedPaths = useCallback((): string[] => {
+    const seen = new Set<string>();
+    for (const file of [...(status?.staged ?? []), ...(status?.unstaged ?? []), ...(status?.untracked ?? [])]) {
+      if (file.status === 'conflict') seen.add(file.path);
+    }
+    return [...seen];
+  }, [status]);
+
+  const openResolver = useCallback((path?: string) => {
+    if (!repoPath) return;
+    const paths = conflictedPaths();
+    if (paths.length === 0) return;
+    ensureStatus();
+    resolverOriginRef.current = { tabId: activeTabId, path: repoPath };
+    setResolverPaths(paths);
+    setResolverInitial(path && paths.includes(path) ? path : paths[0]);
+  }, [repoPath, conflictedPaths, ensureStatus, activeTabId]);
+
+  const resolveQuick = useCallback((path: string, resolution: ConflictResolution) => {
+    void runMutation((originPath) => api.resolveConflictFile(originPath, path, resolution));
+  }, [runMutation]);
+
+  // The modal keeps the full rail (with resolved badges) and advances itself;
+  // App only owns the single scoped snapshot refresh and the error toast.
+  const handleResolverResolved = useCallback((_path: string) => {
+    const origin = resolverOriginRef.current;
+    if (origin) void refreshTab(origin.tabId);
+    else void refresh();
+  }, [refreshTab, refresh]);
+
+  const resolverError = useCallback((message: string, details?: string) => {
+    pushToast('error', message, details);
+  }, [pushToast]);
+
   // A StagingPanel click selects only that file: the effect above fetches one
   // patch, never the whole working tree or a scan of all untracked files
   // (GIT-64).
@@ -1697,7 +1743,11 @@ export default function App() {
   // Escape is handled globally (not just on .modal-card) so it closes the
   // active dialog/overlay even when focus is on static text or document.body.
   const handleEscape = useCallback(() => {
-    if (paletteOpen) {
+    if (resolverPaths !== null) {
+      // The modal traps Escape itself (with unsaved-edit confirmation); this
+      // branch is a fallback for focus outside the dialog.
+      setResolverPaths(null);
+    } else if (paletteOpen) {
       setPaletteOpen(false);
     } else if (patchDialog) {
       setPatchDialog(null);
@@ -1737,6 +1787,7 @@ export default function App() {
       setShortcutsOpen(false);
     }
   }, [
+    resolverPaths,
     paletteOpen,
     patchDialog,
     fullDiff,
@@ -1761,6 +1812,7 @@ export default function App() {
   // Background shortcuts must not fire behind an open modal or shortcuts overlay.
   // Esc stays active via handleEscape so the dialog can always be dismissed.
   const modalsOpen =
+    resolverPaths !== null ||
     paletteOpen ||
     shortcutsOpen ||
     branchDialogOpen ||
@@ -1893,14 +1945,10 @@ export default function App() {
                 <button
                   type="button"
                   className="operation-banner-link"
-                  onClick={() => {
-                    setRightTab('changes');
-                    // Status may still be pending after a tab/repo switch: ask
-                    // for it now so the conflicted files actually appear.
-                    ensureStatus();
-                  }}
+                  onClick={() => openResolver(conflictedPaths()[0])}
+                  title="Open the three-way resolver on the first conflicted file"
                 >
-                  Review conflicts →
+                  Resolve Conflicts →
                 </button>
               </>
             ) : statusLoading ? (
@@ -2076,6 +2124,9 @@ export default function App() {
                     onUnstageAll={handleUnstageAll}
                     onStash={handleOpenStash}
                     onSelectFile={handleSelectFile}
+                    onResolve={openResolver}
+                    onUseOurs={(path) => resolveQuick(path, { mode: 'ours' })}
+                    onUseTheirs={(path) => resolveQuick(path, { mode: 'theirs' })}
                   />
                   <CommitComposer
                     key={`${activeTabId}:${repoPath ?? ''}`}
@@ -2481,6 +2532,21 @@ export default function App() {
           <p><strong>This cannot be undone.</strong> The matching lines will be
             reverted to the staged version in the work tree.</p>
         </ConfirmDialog>
+      )}
+
+      {resolverPaths !== null && repoPath && (
+        <ConflictResolverModal
+          repoPath={resolverOriginRef.current?.path ?? repoPath}
+          files={resolverPaths}
+          initialPath={resolverInitial}
+          onClose={() => {
+            setResolverPaths(null);
+            setResolverInitial(null);
+            resolverOriginRef.current = null;
+          }}
+          onResolved={handleResolverResolved}
+          onError={resolverError}
+        />
       )}
     </div>
   );

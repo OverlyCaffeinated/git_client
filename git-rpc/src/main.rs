@@ -23,8 +23,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use git_core::{
-    root_and_fingerprint, BranchOptions, CommitOptions, CreateWorktreeOptions, GitError,
-    GitErrorKind, GitRepo, HistoryOptions, PatchTarget, RepoWatcher, ResetMode, Result,
+    root_and_fingerprint, BranchOptions, CommitOptions, ConflictResolution, CreateWorktreeOptions,
+    GitError, GitErrorKind, GitRepo, HistoryOptions, PatchTarget, RepoWatcher, ResetMode, Result,
     SnapshotOptions, WatcherState,
 };
 
@@ -630,6 +630,24 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
                     repo.abort_operation()
                 };
                 Ok((repo.root().to_path_buf(), result))
+            })?;
+            to_value(())
+        }
+        /* GIT-83: conflict reading is a plain lookup; resolution is a mutation
+         * and therefore refreshes WatcherState through blocking_with_clean. */
+        "get_conflict_file" => {
+            let path = param_string(params, "path")?;
+            let file_path = param_string(params, "filePath")?;
+            to_value(git_core::get_conflict_file(Path::new(&path), &file_path)?)
+        }
+        "resolve_conflict_file" => {
+            let path = param_string(params, "path")?;
+            let file_path = param_string(params, "filePath")?;
+            let resolution = param_value::<ConflictResolution>(params, "resolution")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.resolve_conflict_file(&file_path, resolution)?;
+                Ok((repo.root().to_path_buf(), ()))
             })?;
             to_value(())
         }

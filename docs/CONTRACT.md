@@ -213,7 +213,8 @@ history/ref/sync mutations return `void` and the UI performs a single scoped
 `delete_branch(path, name, force, delete_remote)`, `merge_branch(path, name,
 noFastForward)`, `rebase_branch(path, onto)`,
 `rename_branch(path, oldName, newName)`, `continue_operation(path)`,
-`abort_operation(path)`, `stage_files(path, paths)`,
+`abort_operation(path)`, `get_conflict_file(path, filePath)`,
+`resolve_conflict_file(path, filePath, resolution)`, `stage_files(path, paths)`,
 `unstage_files(path, paths)`, `discard_files(path, trackedPaths, untrackedPaths)`,
 `apply_working_patch(path, patch, target, reverse)`,
 `stage_all(path)`, `unstage_all(path)`, `commit(path, opts)`,
@@ -254,6 +255,45 @@ conflict-safe variant of `blocking_with_clean`), and refresh `WatcherState`
 captured inside the closure instead of being propagated with `?`.
 Conflicts surface as `GitErrorKind::Conflict`; the UI also refreshes on that
 error so the banner and conflicted files appear immediately.
+
+### Three-way conflict resolver (GIT-83)
+
+`get_conflict_file(path, filePath)` validates `filePath` as a safe repo-relative
+path (no `..`, NUL, leading `-`, `.git` component or symlinked parent; the
+deepest existing part must canonicalize inside the repo root), then reads the
+unmerged index through `git ls-files --unmerged -z -- <path>` and the three
+sides through `git cat-file -p :1:<path>` / `:2:` / `:3:` plus the bounded
+working-tree bytes (2 MiB limit). All git calls use argv arrays and the shared
+`GIT_TERMINAL_PROMPT=0` guardrail; no shell is involved.
+
+`resolve_conflict_file(path, filePath, resolution)` accepts the internally
+tagged `ConflictResolution` (`{"mode":"ours" | "theirs" | "delete"}` or
+`{"mode":"content","content":"..."}`), writes `Content` atomically via a
+sibling temp file plus rename — preserving the file's existing CRLF/LF style —
+and stages with `git add -- <path>` / `git rm -f -- <path>` / `git checkout
+--ours|--theirs -- <path>`. Only paths with unmerged index entries are
+accepted. The resolution mutation runs through `blocking_with_clean` in **both**
+hosts; the UI then does one scoped snapshot refresh and auto-advances.
+
+```ts
+interface ConflictFileContent {
+  path: string;
+  conflictKind: 'content' | 'add_add' | 'modify_delete' | 'delete_modify' | 'binary';
+  isBinary: boolean;
+  base: string | null;       // :1:
+  ours: string | null;       // :2:
+  theirs: string | null;     // :3:
+  workingTree: string | null;
+  oursLabel: string;
+  theirsLabel: string;
+  truncated: boolean;
+}
+type ConflictResolution =
+  | { mode: 'ours' }
+  | { mode: 'theirs' }
+  | { mode: 'content'; content: string }
+  | { mode: 'delete' };
+```
 
 `RepoSnapshot.operation` is `null` or one of `merge`, `rebase`, `cherryPick`,
 `revert`. It is detected cheaply from the worktree's **private** `git_dir`
@@ -641,7 +681,7 @@ spec: no `jsonrpc` version field, no `error.code`/`error.message` object, no
 notifications, and no batch requests. See `docs/adr/0002-dual-host-vscode.md`
 for the decision and rationale.
 
-### Command registry (all 49, names and params from `ui/src/api.ts`)
+### Command registry (all 51, names and params from `ui/src/api.ts`)
 
 | `method` | JS export (`ui/src/api.ts`) | `params` keys (camelCase) | `result` |
 | --- | --- | --- | --- |
@@ -674,6 +714,8 @@ for the decision and rationale.
 | `rename_branch` | `renameBranch` | `path`, `oldName`, `newName` | `void` |
 | `continue_operation` | `continueOperation` | `path` | `void` |
 | `abort_operation` | `abortOperation` | `path` | `void` |
+| `get_conflict_file` | `getConflictFile` | `path`, `filePath` | `ConflictFileContent` |
+| `resolve_conflict_file` | `resolveConflictFile` | `path`, `filePath`, `resolution` | `void` |
 | `fetch_remote` | `fetchRemote` | `path` | `void` |
 | `pull_remote` | `pullRemote` | `path` | `void` |
 | `push_remote` | `pushRemote` | `path` | `void` |
