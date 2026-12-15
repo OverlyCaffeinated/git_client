@@ -1,5 +1,10 @@
 import { useEffect, useRef } from 'react';
-import { isShortcutEnabled, type ShortcutHostKind } from './shortcutPolicy';
+import {
+  detectMacPlatform,
+  isPaletteShortcut,
+  isShortcutEnabled,
+  type ShortcutHostKind,
+} from './shortcutPolicy';
 
 export interface ShortcutHandlers {
   onOpen?: () => void;
@@ -9,6 +14,8 @@ export interface ShortcutHandlers {
   onJumpHead?: () => void;
   onNewTab?: () => void;
   onCloseTab?: () => void;
+  /** Cmd/Ctrl+K (or the VS Code fallbacks) opens the command palette. */
+  onPalette?: () => void;
   onToggleShortcuts?: () => void;
   /** Focus the commit search field (Mod+F or `/`, GIT-73). */
   onSearch?: () => void;
@@ -20,13 +27,6 @@ export interface ShortcutHandlers {
    * Defaults to true.
    */
   enabled?: boolean;
-}
-
-function detectMac(): boolean {
-  if (typeof navigator === 'undefined') return false;
-  const platform = navigator.platform ?? '';
-  const userAgent = navigator.userAgent ?? '';
-  return /mac|iphone|ipad|ipod/i.test(platform) || /macintosh|mac os x/i.test(userAgent);
 }
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -51,7 +51,9 @@ function isEditableTarget(target: EventTarget | null): boolean {
  *
  * Mod shortcuts require the exact Mod (no Shift/Alt) combination, and plain
  * navigation keys require no modifier at all, so browser/OS chords such as
- * Cmd+Shift+R or Ctrl+J are never hijacked.
+ * Cmd+Shift+R or Ctrl+J are never hijacked. The palette is the intentional
+ * exception: Mod+K, Mod+Shift+P and Alt+K are matched by an explicit policy
+ * helper before the single-key switch.
  *
  * When `enabled` is false (either via the second argument or `handlers.enabled`,
  * e.g. when a modal or shortcuts overlay is open) every shortcut except Esc is
@@ -73,7 +75,7 @@ export function useShortcuts(
   handlersRef.current = handlers;
   const hostKindRef = useRef(hostKind);
   hostKindRef.current = hostKind;
-  const isMac = useRef(detectMac()).current;
+  const isMac = useRef(detectMacPlatform()).current;
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -96,6 +98,15 @@ export function useShortcuts(
       if (isEditableTarget(event.target)) return;
 
       const mod = isMac ? event.metaKey : event.ctrlKey;
+
+      // Command palette. Checked before the single-key chords so Cmd+K cannot
+      // be mistaken for anything else, and behind the policy so VS Code's own
+      // Cmd+K chord is never swallowed. The fallbacks work in both hosts.
+      if (isPaletteShortcut(event, host, isMac)) {
+        event.preventDefault();
+        current.onPalette?.();
+        return;
+      }
 
       // Requiring !shiftKey keeps browser/OS chords (Cmd+Shift+R, Cmd+Shift+O,
       // ...) out of the single-key mod actions.

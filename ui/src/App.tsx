@@ -8,7 +8,7 @@ import {
 } from 'react';
 import * as api from './api';
 import { host } from './host';
-import { useApp } from './store';
+import { useApp, type RepoTab } from './store';
 import { rootKey } from './path';
 import type {
   CreateWorktreeOptions,
@@ -42,9 +42,12 @@ import { ConfirmDialog } from './components/ConfirmDialog';
 import { TagDialog } from './components/TagDialog';
 import { ResetDialog } from './components/ResetDialog';
 import { FullDiffModal, type FullDiffSource } from './components/FullDiffModal';
+import { CommandPalette } from './components/CommandPalette';
+import { buildCommands, type PaletteAction } from './components/paletteCore';
 import { stashMessage } from './components/stashes';
 import type { PatchRequest } from './components/patchBuilder';
 import { useShortcuts } from './hooks/useShortcuts';
+import { detectMacPlatform } from './hooks/shortcutPolicy';
 
 interface ErrorLike {
   kind?: unknown;
@@ -52,6 +55,14 @@ interface ErrorLike {
   hint?: unknown;
   details?: unknown;
   friendly?: unknown;
+}
+
+/** Concise palette/tab label: snapshot name, path basename or "New Tab". */
+function tabLabel(tab: RepoTab): string {
+  if (tab.snapshot?.name) return tab.snapshot.name;
+  const path = tab.repoPath ?? tab.snapshot?.path;
+  if (!path) return 'New Tab';
+  return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 }
 
 function errorText(value: unknown): string | undefined {
@@ -279,6 +290,7 @@ export default function App() {
     applyStatus,
     applySnapshot,
     ensureStatus,
+    setHistoryScope,
     recentRepos,
     removeRecentRepo,
     clearRecentRepos,
@@ -306,6 +318,7 @@ export default function App() {
   );
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   /** Focus target for the commit-search shortcut (GIT-73). */
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const [focusCommitSummary, setFocusCommitSummary] = useState(false);
@@ -445,6 +458,48 @@ export default function App() {
   const statusLoading = !!snapshot && status === null;
   const stagedSignature =
     status?.staged.map((file) => `${file.path}:${file.status}`).join('\u0000') ?? '';
+
+  const modLabel = useMemo(() => (detectMacPlatform() ? '⌘' : 'Ctrl'), []);
+  // Pure builder: guards are attached as `disabled` flags so the modal can
+  // filter them with the same rules used by the visible buttons.
+  const paletteCommands = useMemo(
+    () => {
+      // A closed palette needs no commands: avoid rebuilding thousands of
+      // objects on every poll/loading/sync state change.
+      if (!paletteOpen) return [];
+      return buildCommands({
+        snapshot,
+        tabs: tabs.map((tab) => ({
+          id: tab.id,
+          name: tabLabel(tab),
+          path: tab.repoPath ?? tab.snapshot?.path ?? null,
+        })),
+        activeTabId,
+        recentRepos: recentRepos.map((entry) => entry.path),
+        hostKind: host.kind,
+        mod: modLabel,
+        state: {
+          loading,
+          syncing: !!syncing,
+          hasChanges,
+          unborn: !!snapshot?.head?.unborn,
+          detached: !!snapshot?.head?.detached,
+        },
+      });
+    },
+    [
+      paletteOpen,
+      snapshot,
+      tabs,
+      activeTabId,
+      recentRepos,
+      host.kind,
+      modLabel,
+      loading,
+      syncing,
+      hasChanges,
+    ],
+  );
 
   // A selection only makes sense while its file is still in the section it was
   // picked from. Deriving this instead of trusting the raw state keeps the diff
@@ -1544,10 +1599,107 @@ export default function App() {
     setFocusCommitSummary(false);
   }, [focusCommitSummary, rightTab]);
 
+  const openPalette = useCallback(() => setPaletteOpen(true), []);
+  const closePalette = useCallback(() => setPaletteOpen(false), []);
+
+  /**
+   * Palette rows call the very same handlers as the buttons they mirror — no
+   * duplicate store logic and no bypass of the sync/commit guards.
+   */
+  const executePaletteAction = useCallback(
+    (action: PaletteAction) => {
+      switch (action.type) {
+        case 'refresh':
+          handleRefresh();
+          break;
+        case 'fetch':
+          handleFetch();
+          break;
+        case 'pull':
+          handlePull();
+          break;
+        case 'push':
+          handlePush();
+          break;
+        case 'newBranch':
+          handleNewBranch();
+          break;
+        case 'setScope':
+          void setHistoryScope(action.scope);
+          break;
+        case 'showChanges':
+          setRightTab('changes');
+          ensureStatus();
+          break;
+        case 'showInspector':
+          setRightTab('inspector');
+          break;
+        case 'openFullDiff':
+          openWorkingDiff();
+          break;
+        case 'openRepo':
+          void handleOpen();
+          break;
+        case 'newTab':
+          handleNewTab();
+          break;
+        case 'shortcuts':
+          setShortcutsOpen(true);
+          break;
+        case 'checkout':
+          handleCheckout(action.branch);
+          break;
+        case 'inspect':
+          handleSelect(action.hash);
+          break;
+        case 'openWorktree':
+          handleOpenWorktree(action.path);
+          break;
+        case 'switchTab':
+          selectTab(action.id);
+          break;
+        case 'openRecent':
+          // An empty tab would otherwise stay behind as a dangling tab; fill
+          // it instead, matching EmptyState's recent-repository behaviour.
+          if (repoPath) void openRepoInNewTab(action.path);
+          else void openRepo(action.path);
+          break;
+        // No backend command exists for these optional capabilities in this
+        // build; the builder never emits them unless a host opts in.
+        case 'stash':
+        case 'compare':
+        case 'newWorktree':
+          break;
+      }
+    },
+    [
+      handleRefresh,
+      handleFetch,
+      handlePull,
+      handlePush,
+      handleNewBranch,
+      setHistoryScope,
+      setRightTab,
+      ensureStatus,
+      openWorkingDiff,
+      handleOpen,
+      handleNewTab,
+      handleCheckout,
+      handleSelect,
+      handleOpenWorktree,
+      selectTab,
+      openRepoInNewTab,
+      openRepo,
+      repoPath,
+    ],
+  );
+
   // Escape is handled globally (not just on .modal-card) so it closes the
   // active dialog/overlay even when focus is on static text or document.body.
   const handleEscape = useCallback(() => {
-    if (patchDialog) {
+    if (paletteOpen) {
+      setPaletteOpen(false);
+    } else if (patchDialog) {
       setPatchDialog(null);
     } else if (fullDiff) {
       closeFullDiff();
@@ -1585,6 +1737,7 @@ export default function App() {
       setShortcutsOpen(false);
     }
   }, [
+    paletteOpen,
     patchDialog,
     fullDiff,
     closeFullDiff,
@@ -1608,6 +1761,7 @@ export default function App() {
   // Background shortcuts must not fire behind an open modal or shortcuts overlay.
   // Esc stays active via handleEscape so the dialog can always be dismissed.
   const modalsOpen =
+    paletteOpen ||
     shortcutsOpen ||
     branchDialogOpen ||
     worktreeDialogOpen ||
@@ -1685,6 +1839,7 @@ export default function App() {
       onJumpHead: handleJumpHead,
       onNewTab: handleNewTab,
       onCloseTab: handleCloseActiveTab,
+      onPalette: openPalette,
       onToggleShortcuts: () => setShortcutsOpen((open) => !open),
       onEscape: handleEscape,
       onNavigate: moveSelection,
@@ -1710,6 +1865,7 @@ export default function App() {
         onRefresh={handleRefresh}
         onOpen={handleOpen}
         onShortcuts={() => setShortcutsOpen(true)}
+        onPalette={openPalette}
         onJumpHead={handleJumpHead}
         onFetch={handleFetch}
         onPull={handlePull}
@@ -1977,6 +2133,14 @@ export default function App() {
       )}
 
       <ErrorToasts toasts={toasts} onDismiss={dismissToast} />
+      <CommandPalette
+        open={paletteOpen}
+        onClose={closePalette}
+        commands={paletteCommands}
+        onExecute={executePaletteAction}
+        hostKind={host.kind}
+        mod={modLabel}
+      />
       <ShortcutsOverlay open={shortcutsOpen} onClose={closeShortcuts} hostKind={host.kind} />
       {fullDiff && (
         <FullDiffModal

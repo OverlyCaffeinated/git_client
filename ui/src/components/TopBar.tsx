@@ -16,6 +16,8 @@ export interface TopBarProps {
   /** Opens the native OS directory picker (also bound to Cmd/Ctrl+O). */
   onOpen: () => void;
   onShortcuts: () => void;
+  /** Opens the command palette (also bound to Cmd/Ctrl+K). */
+  onPalette?: () => void;
   /** Optional shortcut to jump the selection to HEAD. */
   onJumpHead?: () => void;
   /** Optional remote sync handlers; rendered only while a repo is open. */
@@ -31,6 +33,7 @@ export function TopBar({
   onRefresh,
   onOpen,
   onShortcuts,
+  onPalette,
   onJumpHead,
   onFetch,
   onPull,
@@ -254,6 +257,17 @@ export function TopBar({
       )}
 
       <div className="topbar-actions">
+        {onPalette && (
+          <button
+            className="btn btn--icon palette-trigger"
+            type="button"
+            onClick={onPalette}
+            aria-label="Command palette"
+            title="Command palette (Cmd/Ctrl+K; in VS Code use Alt+K or this button)"
+          >
+            ⌕
+          </button>
+        )}
         {onJumpHead && head?.commitHash && (
           <button
             className="btn btn--ghost"
