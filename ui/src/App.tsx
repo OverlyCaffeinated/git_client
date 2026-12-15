@@ -1012,22 +1012,25 @@ export default function App() {
     setFullDiffLoading(false);
   }, [repoPath, workingStaged, effectiveSelection?.path]);
 
-  // Keep the modal's sidebar in sync with status changes (patches land, files
-  // move between sections) while it stays open on the same side.
-  useEffect(() => {
-    if (!fullDiff || fullDiff.kind !== 'working' || !status) return;
-    const changes = fullDiff.staged ? status.staged : [...status.unstaged, ...status.untracked];
-    setFullDiffFiles(
-      changes.map((file) => ({
+  // Derive the working-mode modal summaries synchronously from the live status
+  // so FullDiffModal sees the refreshed file list on the *same* render that
+  // bumps reloadToken after a patch lands. A parent effect would run after the
+  // child's reload effect and leave the child refetching a file that just
+  // vanished. Commit diffs reuse the summaries snapshotted when they opened.
+  const modalFiles = useMemo(() => {
+    if (fullDiff?.kind === 'working' && status) {
+      const changes = fullDiff.staged ? status.staged : [...status.unstaged, ...status.untracked];
+      return changes.map((file) => ({
         path: file.path,
         oldPath: file.oldPath,
         status: file.status,
         additions: 0,
         deletions: 0,
         isBinary: false,
-      })),
-    );
-  }, [fullDiff, status]);
+      }));
+    }
+    return fullDiffFiles;
+  }, [fullDiff, status, fullDiffFiles]);
 
   const closeFullDiff = useCallback(() => {
     fullDiffRequestRef.current += 1;
@@ -1319,7 +1322,7 @@ export default function App() {
           open
           title={fullDiffTitle}
           subtitle={fullDiffSubtitle}
-          files={fullDiffFiles}
+          files={modalFiles}
           loading={fullDiffLoading}
           repoPath={repoPath}
           initialPath={fullDiffInitialPath}
