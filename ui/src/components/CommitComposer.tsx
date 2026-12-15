@@ -1,5 +1,7 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { getCommitDetail } from '../api';
+import type { CommitSummary } from '../types';
 
 export interface CommitComposerProps {
   stagedCount: number;
@@ -22,12 +24,25 @@ export interface CommitComposerProps {
    * tab remounts. Single source of truth for the submitting UI.
    */
   submitting?: boolean;
-  /** Resolves true only when the commit actually succeeded. */
-  onCommit(summary: string, description: string): Promise<boolean>;
+  /** An unborn HEAD has no commit to amend (GIT-71). */
+  headUnborn?: boolean;
+  /** Whether the current branch tracks an upstream (GIT-71). */
+  hasUpstream?: boolean;
+  /** Commits ahead of upstream; 0 with an upstream means HEAD was pushed. */
+  ahead?: number;
+  /** Repo/HEAD identity for the on-demand commit-detail lookup (GIT-71). */
+  repoPath?: string | null;
+  headHash?: string | null;
+  /** HEAD's message when the current history window already contains it. */
+  headCommit?: CommitSummary | null;
+  /** Resolves true only when the commit (or amend) actually succeeded. */
+  onCommit(summary: string, description: string, amend: boolean): Promise<boolean>;
 }
 
 const WARN_AT = 50;
 const LIMIT = 72;
+const PUSHED_WARNING =
+  'The last commit has already been pushed to upstream. Amending will rewrite history and require a force push.';
 
 const styles: Record<string, CSSProperties> = {
   root: {
@@ -112,6 +127,28 @@ const styles: Record<string, CSSProperties> = {
     display: 'flex',
     gap: 6,
   },
+  checkboxRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 7,
+    fontSize: 12,
+    fontWeight: 600,
+    cursor: 'pointer',
+  },
+  checkbox: {
+    accentColor: 'var(--accent-strong, #2f7fd4)',
+    margin: 0,
+  },
+  pushedWarning: {
+    padding: '9px 11px',
+    borderRadius: 7,
+    background: 'rgba(217,119,6,0.14)',
+    border: '1px solid rgba(217,119,6,0.55)',
+    color: 'var(--warn-text, #b45309)',
+    fontSize: 12,
+    fontWeight: 600,
+    lineHeight: 1.5,
+  },
   button: {
     alignSelf: 'flex-end',
     padding: '8px 16px',
@@ -138,33 +175,101 @@ export function CommitComposer({
   hasConflicts = false,
   statusLoading = false,
   submitting = false,
+  headUnborn = false,
+  hasUpstream = false,
+  ahead = 0,
+  repoPath = null,
+  headHash = null,
+  headCommit = null,
   onCommit,
 }: CommitComposerProps) {
   const [summary, setSummary] = useState('');
   const [description, setDescription] = useState('');
+  const [amend, setAmend] = useState(false);
+  // The draft typed before amend mode was enabled is restored when the user
+  // toggles back off, so pre-filling HEAD's message never destroys their work.
+  const draftBeforeAmend = useRef<{ summary: string; description: string } | null>(null);
+  // Invalidates an off-page getCommitDetail response after a toggle/reset.
+  const headRequestRef = useRef(0);
   // Ref guards against two submissions in the same tick, before the parent's
   // submitting state has been rendered.
   const submittingRef = useRef(false);
 
+  // Amend mode belongs to one specific HEAD. A branch checkout, an external
+  // commit/pull, or an unborn/born HEAD transition can change HEAD while this
+  // component stays mounted on the same repo: leaving `amend` on would risk
+  // overwriting the new HEAD with the previous commit's pre-filled message,
+  // and on an unborn HEAD it would disable the checkbox and deadlock commits.
+  useEffect(() => {
+    headRequestRef.current += 1;
+    if (amend) {
+      const draft = draftBeforeAmend.current;
+      setSummary(draft?.summary ?? '');
+      setDescription(draft?.description ?? '');
+    }
+    setAmend(false);
+    draftBeforeAmend.current = null;
+  }, [repoPath, headHash, headUnborn]);
+
   const trimmedSummary = summary.trim();
   const canCommit =
     trimmedSummary.length > 0 &&
-    stagedCount > 0 &&
+    (amend || stagedCount > 0) &&
     identityOk &&
     !hasConflicts &&
     !statusLoading &&
-    !submitting;
+    !submitting &&
+    !(amend && headUnborn);
 
   const guidance: string[] = [];
   if (statusLoading) guidance.push('Loading working-tree status…');
   if (hasConflicts) guidance.push('Resolve all merge conflicts before committing.');
   if (submitting) guidance.push('A commit is already in progress. Please wait.');
   if (!identityOk) guidance.push('Configure git user.name and user.email to enable committing.');
-  if (stagedCount === 0) guidance.push('Stage at least one file before committing.');
+  if (!amend && stagedCount === 0) guidance.push('Stage at least one file before committing.');
   if (trimmedSummary.length === 0) guidance.push('Enter a short commit summary.');
 
   const counterColor =
     summary.length > LIMIT ? '#dc2626' : summary.length > WARN_AT ? '#d97706' : 'var(--muted, #6b7280)';
+
+  /** Fill only the fields the user left blank with HEAD's subject and body. */
+  const applyHeadMessage = (commit: CommitSummary | null) => {
+    if (!commit) return;
+    setSummary((current) => (current.trim().length > 0 ? current : commit.subject));
+    setDescription((current) => (current.trim().length > 0 ? current : (commit.body ?? '')));
+  };
+
+  const toggleAmend = () => {
+    if (headUnborn || submitting) return;
+    headRequestRef.current += 1;
+    if (amend) {
+      setAmend(false);
+      const draft = draftBeforeAmend.current;
+      if (draft) {
+        setSummary(draft.summary);
+        setDescription(draft.description);
+      }
+      draftBeforeAmend.current = null;
+      return;
+    }
+
+    draftBeforeAmend.current = { summary, description };
+    setAmend(true);
+    if (headCommit) {
+      applyHeadMessage(headCommit);
+    } else if (repoPath && headHash) {
+      // HEAD may be outside the loaded page (or the snapshot may be stale):
+      // ask the backend for the exact commit instead of guessing (GIT-71).
+      const request = headRequestRef.current;
+      void getCommitDetail(repoPath, headHash)
+        .then((detail) => {
+          if (headRequestRef.current === request) applyHeadMessage(detail);
+        })
+        .catch(() => {
+          // Keep whatever the user typed; a failed lookup must not block them.
+        });
+    }
+  };
 
   const submit = async () => {
     if (!canCommit || submittingRef.current) return;
@@ -172,8 +277,11 @@ export function CommitComposer({
     try {
       // Keep the typed message until the commit is confirmed; a failed commit
       // (hook, identity, conflict, ...) must not discard the user's work.
-      const succeeded = await onCommit(trimmedSummary, description.trim());
+      const succeeded = await onCommit(trimmedSummary, description.trim(), amend);
       if (succeeded) {
+        headRequestRef.current += 1;
+        draftBeforeAmend.current = null;
+        setAmend(false);
         setSummary('');
         setDescription('');
       }
@@ -201,6 +309,23 @@ export function CommitComposer({
         <h2 style={styles.heading}>Commit</h2>
         <span style={styles.hintText}>Ctrl/Cmd + Enter to commit</span>
       </div>
+
+      <label style={styles.checkboxRow} title={headUnborn ? 'Cannot amend when there are no commits yet.' : 'Rewrite the last commit instead of creating a new one'}>
+        <input
+          type="checkbox"
+          style={styles.checkbox}
+          checked={amend}
+          disabled={headUnborn || submitting}
+          onChange={toggleAmend}
+        />
+        Amend last commit
+      </label>
+
+      {amend && hasUpstream && ahead === 0 && (
+        <div style={styles.pushedWarning} role="alert">
+          {PUSHED_WARNING}
+        </div>
+      )}
 
       <div>
         <label style={styles.label} htmlFor="commit-summary">
@@ -256,10 +381,16 @@ export function CommitComposer({
         style={{ ...styles.button, ...(canCommit ? {} : styles.buttonDisabled) }}
         disabled={!canCommit}
         onClick={submit}
-        title={canCommit ? 'Create commit' : guidance.join(' ')}
+        title={canCommit ? (amend ? 'Amend last commit' : 'Create commit') : guidance.join(' ')}
         aria-busy={submitting}
       >
-        {submitting ? 'Committing…' : `Commit (${stagedCount} staged)`}
+        {submitting
+          ? amend
+            ? 'Amending…'
+            : 'Committing…'
+          : amend
+            ? 'Amend commit'
+            : `Commit (${stagedCount} staged)`}
       </button>
     </div>
   );

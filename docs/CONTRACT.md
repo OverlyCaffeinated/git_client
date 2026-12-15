@@ -123,11 +123,19 @@ impl GitRepo {
     pub fn commit(&self, opts: &CommitOptions) -> Result<CommitSummary>;
 }
 ```
-Validate: summary non-blank, at least one staged file, identity configured
-(`self.author_identity()`). Build `-m summary` plus `-m description` when
-non-empty. Support initial root commit (unborn HEAD) naturally via `git commit`.
-Run `git commit --no-verify`? NO — respect hooks: run plain `git commit -m ...`.
+Validate: summary non-blank, identity configured (`self.author_identity()`),
+no merge conflicts. Build `-m summary` plus `-m description` when non-empty.
+Support initial root commit (unborn HEAD) naturally via `git commit`. Run
+`git commit --no-verify`? NO — respect hooks: run plain `git commit -m ...`.
 Return the newly created commit via `commit_detail(HEAD)`.
+
+`CommitOptions` is `{ summary, description, amend? }`; `amend` defaults to
+`false` for older callers. With `amend: true` (GIT-71) the backend runs
+`git commit --amend` with the same message flags. It rejects an unborn HEAD
+with `GitErrorKind::Other` and the message "Cannot amend when there are no
+commits yet.", but allows **zero staged files** so the commit message alone can
+be rewritten. Identity and conflict guards apply to amends too; hooks still
+run.
 
 ### `branches.rs` — GIT-15/16/17/18 (owner: Worker C)
 ```rust
@@ -185,6 +193,7 @@ history/ref/sync mutations return `void` and the UI performs a single scoped
 `checkout_branch(path, name)`, `create_branch(path, opts)`,
 `delete_branch(path, name, force, delete_remote)`, `stage_files(path, paths)`,
 `unstage_files(path, paths)`, `discard_files(path, trackedPaths, untrackedPaths)`,
+`apply_working_patch(path, patch, target, reverse)`,
 `stage_all(path)`, `unstage_all(path)`, `commit(path, opts)`,
 `stash_push(path, message, includeUntracked)`, `stash_apply(path, reference)`,
 `stash_pop(path, reference)`, `stash_drop(path, reference)`, `head_label(path)`.
@@ -200,6 +209,26 @@ rejected; the untracked symlink itself is unlinked with `fs::remove_file`
 `remove_dir_all` only after `symlink_metadata` confirms a real directory inside
 the repo root. Like staging, it returns `WorkingTreeStatus` and refreshes
 `WatcherState` via `blocking_with_clean`.
+
+`apply_working_patch` (GIT-70) streams a unified patch to `git apply -` via a
+piped stdin — no shell, no temporary file, and no path guessing. `target` is
+`'index'` (`--cached`) or `'worktree'`; `reverse` adds `--reverse`. The three
+UI operations map to:
+
+| UI action | target | reverse |
+| --- | --- | --- |
+| Stage hunk / selected lines | `index` | `false` |
+| Unstage hunk / selected lines | `index` | `true` |
+| Discard hunk / selected lines | `worktree` | `true` |
+
+`--whitespace=nowarn` keeps trailing whitespace from blocking an otherwise
+valid hunk. A failed apply returns a structured `GitError` carrying git's
+stderr in `details` (e.g. when the file changed since the diff was captured).
+Like staging, it returns only `WorkingTreeStatus` and refreshes `WatcherState`
+via `blocking_with_clean`; the UI merges it with `applyStatus` and refetches
+only the selected file's patch. `PatchTarget` is serialized camelCase
+(`Index`/`Worktree` → `'index'`/`'worktree'`). `DiffLine.noNewline` mirrors
+Git's `\ No newline at end of file` marker so a rebuilt patch stays applicable.
 
 `opts` on `open_repository`/`get_snapshot` is an optional `SnapshotOptions`
 object; an omitted or JSON `null` value keeps the old defaults
@@ -312,8 +341,8 @@ Also export `openRepository`, `validatePath`, `getCommitDiff`,
 `getCommitFiles`, `getCommitFileDiff`, `getWorkingDiff`, `getWorkingFileDiff`,
 `getHistoryPage`, `getCommitDetail`, `getBranchDeleteInfo`,
 `checkoutBranch`, `createBranch`, `deleteBranch`, `stageFiles`, `unstageFiles`,
-`discardFiles`, `stageAll`, `unstageAll`, `commitChanges`, `stashPush`,
-`stashApply`, `stashPop`, `stashDrop`, `headLabel`.
+`discardFiles`, `applyWorkingPatch`, `stageAll`, `unstageAll`, `commitChanges`,
+`stashPush`, `stashApply`, `stashPop`, `stashDrop`, `headLabel`.
 
 `store.ts` (Worker D) exports a small React context/hook:
 ```ts
@@ -417,7 +446,7 @@ pushRemote(path: string): Promise<void>   // invoke('push_remote', { path })
 - **`git-core`** is UI- and host-agnostic. It owns `GitRepo`, every view model,
   `GitError`, and — since GIT-53 — the shared watcher lifecycle
   (`git_core::WatcherState`, re-exported from `git-core/src/lib.rs`).
-- **Desktop host:** `src-tauri` registers the 26 commands below with Tauri and
+- **Desktop host:** `src-tauri` registers the 27 commands below with Tauri and
   manages one `git_core::WatcherState` via `State`. The UI calls them through
   `@tauri-apps/api/core`'s `invoke`.
 - **VS Code host (planned):** a long-lived `git-rpc` process speaks the
@@ -473,8 +502,8 @@ Field rules:
   `ui/src/api.ts`. The `git-rpc` dispatcher maps them onto the snake_case Rust
   parameters (e.g. `deleteRemote` → `delete_remote`). Nested `opts` objects use
   the camelCase fields in `ui/src/types.ts`: `CommitOptions` is
-  `{ summary, description }`; `BranchOptions` is
-  `{ name, startPoint, checkout }`.
+  `{ summary, description, amend? }` (`amend` defaults to `false`);
+  `BranchOptions` is `{ name, startPoint, checkout }`.
 - `result` — the same serde model Tauri returns (`RepoSnapshot`, `FileDiff[]`,
   `RepoValidation`, `boolean`, `string` as listed), serialized camelCase.
 - `error` — the exact `GitError` serialization from `git-core/src/error.rs`:
@@ -496,7 +525,7 @@ spec: no `jsonrpc` version field, no `error.code`/`error.message` object, no
 notifications, and no batch requests. See `docs/adr/0002-dual-host-vscode.md`
 for the decision and rationale.
 
-### Command registry (all 30, names and params from `ui/src/api.ts`)
+### Command registry (all 31, names and params from `ui/src/api.ts`)
 
 | `method` | JS export (`ui/src/api.ts`) | `params` keys (camelCase) | `result` |
 | --- | --- | --- | --- |
@@ -522,6 +551,7 @@ for the decision and rationale.
 | `stage_files` | `stageFiles` | `path`, `paths` | `WorkingTreeStatus` |
 | `unstage_files` | `unstageFiles` | `path`, `paths` | `WorkingTreeStatus` |
 | `discard_files` | `discardFiles` | `path`, `trackedPaths`, `untrackedPaths` | `WorkingTreeStatus` |
+| `apply_working_patch` | `applyWorkingPatch` | `path`, `patch`, `target`, `reverse` | `WorkingTreeStatus` |
 | `stage_all` | `stageAll` | `path` | `WorkingTreeStatus` |
 | `unstage_all` | `unstageAll` | `path` | `WorkingTreeStatus` |
 | `commit` | `commitChanges` | `path`, `opts` | `void` |

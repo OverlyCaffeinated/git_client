@@ -24,7 +24,7 @@ use serde_json::Value;
 
 use git_core::{
     root_and_fingerprint, BranchOptions, CommitOptions, GitError, GitErrorKind, GitRepo,
-    HistoryOptions, RepoWatcher, Result, SnapshotOptions, WatcherState,
+    HistoryOptions, PatchTarget, RepoWatcher, Result, SnapshotOptions, WatcherState,
 };
 
 /// Removes an id from the in-flight set when a worker finishes (or panics), so
@@ -581,6 +581,21 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             let status = blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
                 repo.discard_files(&tracked_paths, &untracked_paths)?;
+                let status = repo.get_status()?;
+                Ok((repo.root().to_path_buf(), status))
+            })?;
+            to_value(status)
+        }
+        // GIT-70: one hunk or a partial line selection is applied through a
+        // piped `git apply`; only the new status returns, never a full snapshot.
+        "apply_working_patch" => {
+            let path = param_string(params, "path")?;
+            let patch = param_string(params, "patch")?;
+            let target = param_value::<PatchTarget>(params, "target")?;
+            let reverse = param_bool(params, "reverse")?;
+            let status = blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.apply_patch(&patch, target, reverse)?;
                 let status = repo.get_status()?;
                 Ok((repo.root().to_path_buf(), status))
             })?;
