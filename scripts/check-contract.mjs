@@ -143,7 +143,10 @@ function block(source, header) {
 }
 
 function hasCamelCaseSerde(source, structName) {
-  const position = source.indexOf(`pub struct ${structName} {`);
+  const position = Math.max(
+    source.indexOf(`pub struct ${structName} {`),
+    source.indexOf(`pub enum ${structName} {`),
+  );
   if (position === -1) return false;
   const before = source.slice(Math.max(0, position - 200), position);
   return /#\[serde\([^\]]*rename_all\s*=\s*"camelCase"[^\]]*\)\]\s*$/m.test(before);
@@ -215,6 +218,10 @@ for (const [method, key] of [
   // GIT-69: discard keeps tracked restores and untracked deletions separate.
   ['discard_files', 'trackedPaths'],
   ['discard_files', 'untrackedPaths'],
+  // GIT-70: the hunk/line patch and its target/reverse flags are flat keys.
+  ['apply_working_patch', 'patch'],
+  ['apply_working_patch', 'target'],
+  ['apply_working_patch', 'reverse'],
 ]) {
   if (!ui.get(method)?.params.has(key)) fail(`${method}: UI does not send camelCase key '${key}'`);
   if (!tauri.get(method)?.has(key)) fail(`${method}: Tauri does not accept camelCase key '${key}'`);
@@ -321,6 +328,30 @@ requireFields(
 if (!hasCamelCaseSerde(sources.model, 'FileDiffSummary')) {
   fail('FileDiffSummary (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]');
 }
+
+// GIT-70: PatchTarget and DiffLine.noNewline cross both hosts verbatim, so the
+// Rust model and the TS mirror must agree.
+if (!/type PatchTarget\s*=\s*'index'\s*\|\s*'worktree'/.test(sources.types)) {
+  fail('PatchTarget (ui/src/types.ts) must be the union index | worktree');
+}
+if (!/pub enum PatchTarget\s*\{[\s\S]*?Index,[\s\S]*?Worktree,/.test(sources.model)) {
+  fail('PatchTarget (git-core/src/model.rs) must offer Index and Worktree');
+}
+if (!hasCamelCaseSerde(sources.model, 'PatchTarget')) {
+  fail('PatchTarget (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]');
+}
+requireFields(
+  sources.types,
+  'export interface DiffLine {',
+  ['origin', 'oldNumber', 'newNumber', 'content', 'noNewline'],
+  'DiffLine (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct DiffLine {',
+  ['pub origin', 'pub old_number', 'pub new_number', 'pub content', 'pub no_newline'],
+  'DiffLine (git-core/src/model.rs)',
+);
 
 // GIT-69: the UI pairs the two discard buckets explicitly. They travel as flat
 // camelCase params (checked above), never as a nested opts object.

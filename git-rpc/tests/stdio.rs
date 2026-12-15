@@ -812,3 +812,96 @@ fn discard_files_handles_odd_filenames_over_stdio() {
         assert!(!repo.path.join(name).exists(), "untracked {name:?} survives");
     }
 }
+
+#[test]
+fn apply_working_patch_stages_unstages_and_discards_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    repo.write("file.txt", "base\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "base"]);
+    repo.write("file.txt", "changed\n");
+
+    let patch = concat!(
+        "diff --git a/file.txt b/file.txt\n",
+        "--- a/file.txt\n",
+        "+++ b/file.txt\n",
+        "@@ -1 +1 @@\n",
+        "-base\n",
+        "+changed\n",
+    );
+
+    let staged = assert_ok(&client.send(
+        "apply_working_patch",
+        json!({ "path": path, "patch": patch, "target": "index", "reverse": false }),
+    ));
+    assert_eq!(staged["staged"].as_array().map(Vec::len), Some(1));
+    assert_eq!(staged["unstaged"].as_array().map(Vec::len), Some(0));
+
+    let unstaged = assert_ok(&client.send(
+        "apply_working_patch",
+        json!({ "path": path, "patch": patch, "target": "index", "reverse": true }),
+    ));
+    assert_eq!(unstaged["staged"].as_array().map(Vec::len), Some(0));
+    assert_eq!(unstaged["unstaged"].as_array().map(Vec::len), Some(1));
+
+    let discarded = assert_ok(&client.send(
+        "apply_working_patch",
+        json!({ "path": path, "patch": patch, "target": "worktree", "reverse": true }),
+    ));
+    assert_eq!(discarded["unstaged"].as_array().map(Vec::len), Some(0));
+    assert_eq!(
+        std::fs::read_to_string(repo.path.join("file.txt")).expect("restored file"),
+        "base\n"
+    );
+
+    // Our own mutation must not look like an external change on the next poll.
+    assert_ok(&client.send("open_repository", json!({ "path": path })));
+    let changed = assert_ok(&client.send("check_external_changes", json!({ "path": path })));
+    assert_eq!(changed, false);
+}
+
+#[test]
+fn apply_working_patch_rejects_bad_patches_and_targets_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    repo.write("file.txt", "base\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "base"]);
+
+    let stale = concat!(
+        "diff --git a/file.txt b/file.txt\n",
+        "--- a/file.txt\n",
+        "+++ b/file.txt\n",
+        "@@ -1 +1 @@\n",
+        "-not base\n",
+        "+changed\n",
+    );
+    let failed = client.send(
+        "apply_working_patch",
+        json!({ "path": path, "patch": stale, "target": "worktree", "reverse": false }),
+    );
+    assert_eq!(failed["ok"], false);
+    assert_eq!(failed["error"]["kind"], "gitCommand");
+    assert!(failed["error"]["details"]
+        .as_str()
+        .is_some_and(|details| details.contains("git apply")));
+    assert_eq!(
+        std::fs::read_to_string(repo.path.join("file.txt")).expect("file unchanged"),
+        "base\n"
+    );
+
+    let bad_target = client.send(
+        "apply_working_patch",
+        json!({ "path": path, "patch": stale, "target": "HEAD", "reverse": false }),
+    );
+    assert_eq!(bad_target["ok"], false);
+    let missing = client.send(
+        "apply_working_patch",
+        json!({ "path": path, "patch": stale, "reverse": false }),
+    );
+    assert_eq!(missing["ok"], false);
+}
