@@ -8,6 +8,7 @@ import {
 import { OpenFileButton } from '../OpenFileButton';
 import type { FileDiff, FileDiffSummary } from '../types';
 import { DiffView, statusBadge } from './DiffView';
+import type { PatchRequest } from './patchBuilder';
 
 /** Where lazily requested patches come from (GIT-64). */
 export type FullDiffSource =
@@ -29,6 +30,10 @@ export interface FullDiffModalProps {
   initialPath?: string | null;
   /** When set, sidebar clicks fetch only that file's patch from this source. */
   source?: FullDiffSource | null;
+  /** GIT-70: working-tree patches are applied by App, which owns the RPC. */
+  onApplyPatch?: (request: PatchRequest) => void;
+  /** Bumped after a patch lands so cached patches are refetched. */
+  reloadToken?: number;
   onClose(): void;
 }
 
@@ -86,7 +91,7 @@ function placeholderFile(summary: FileDiffSummary): FileDiff {
  * The explicit "All files" action still uses the capped full-diff endpoints.
  */
 export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | null {
-  const { open, title, subtitle, files, loading, repoPath, initialPath, source, onClose } = props;
+  const { open, title, subtitle, files, loading, repoPath, initialPath, source, onApplyPatch, reloadToken, onClose } = props;
   const [filter, setFilter] = React.useState('');
   const [selectedPath, setSelectedPath] = React.useState<string | null>(null);
   const [collapsed, setCollapsed] = React.useState<ReadonlySet<string>>(new Set());
@@ -106,7 +111,9 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
   // single-file clicks (GIT-64 review).
   const pathRequestRef = React.useRef<Map<string, number>>(new Map());
   const allRequestRef = React.useRef(0);
-  const loadPatchRef = React.useRef<(summary: FileDiffSummary) => Promise<void>>(async () => {});
+  const loadPatchRef = React.useRef<(summary: FileDiffSummary, force?: boolean) => Promise<void>>(
+    async () => {},
+  );
 
   const safeFiles = React.useMemo(() => (Array.isArray(files) ? files : []), [files]);
 
@@ -131,9 +138,15 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
     };
   }, [open]);
 
+  // Latest values for the reload effect: that effect intentionally depends on
+  // `reloadToken` alone, so selecting a different file cannot refetch patches.
+  const latestRef = React.useRef({ open, source, selectedPath, initialPath, safeFiles, allPatches });
+  latestRef.current = { open, source, selectedPath, initialPath, safeFiles, allPatches };
+  const firstReloadRef = React.useRef(true);
+
   const loadPatch = React.useCallback(
-    async (summary: FileDiffSummary): Promise<void> => {
-      if (!source || patches[summary.path] || loadingPaths.has(summary.path)) return;
+    async (summary: FileDiffSummary, force = false): Promise<void> => {
+      if (!source || (!force && (patches[summary.path] || loadingPaths.has(summary.path)))) return;
       const requestId = (pathRequestRef.current.get(summary.path) ?? 0) + 1;
       pathRequestRef.current.set(summary.path, requestId);
       setLoadingPaths((previous) => new Set(previous).add(summary.path));
@@ -187,8 +200,51 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
     if (initial) void loadPatchRef.current(initial);
   }, [open, loading, initialPath, safeFiles]);
 
-  const loadAll = React.useCallback(async (): Promise<void> => {
-    if (!source || allPatches || allLoading) return;
+  // A patch applied from inside the modal (or the Changes pane) invalidates
+  // cached patches. Drop them and refetch the focused file with a fresh
+  // request id so an older in-flight patch cannot land afterwards.
+  React.useEffect(() => {
+    if (firstReloadRef.current) {
+      firstReloadRef.current = false;
+      return;
+    }
+    const {
+      open: isOpen,
+      source: activeSource,
+      selectedPath: selected,
+      initialPath: initial,
+      safeFiles: summaries,
+      allPatches: hadAll,
+    } = latestRef.current;
+    if (!isOpen || !activeSource) return;
+    pathRequestRef.current.clear();
+    allRequestRef.current += 1;
+    setPatches({});
+    setErrors({});
+    setAllPatches(null);
+    // Clearing the request ids invalidates in-flight loads, whose `finally`
+    // can no longer clear their own spinner. Reset both explicitly or the
+    // affected rows stay stuck in the loading state forever.
+    setLoadingPaths(new Set());
+    setAllLoading(false);
+    setCollapsed(new Set());
+    if (selected === null && hadAll) {
+      // The "All files" view was active: refetch the whole diff, otherwise
+      // every file except the first would disappear from the sidebar.
+      void loadAllRef.current(true);
+      return;
+    }
+    const summary =
+      summaries.find((candidate) => candidate.path === selected) ??
+      summaries.find((candidate) => candidate.path === initial) ??
+      summaries[0] ??
+      null;
+    setSelectedPath(summary?.path ?? null);
+    if (summary) void loadPatchRef.current(summary, true);
+  }, [reloadToken]);
+
+  const loadAll = React.useCallback(async (force = false): Promise<void> => {
+    if (!source || (!force && (allPatches || allLoading))) return;
     const requestId = ++allRequestRef.current;
     setAllLoading(true);
     setAllError(null);
@@ -204,7 +260,7 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
       if (requestId === allRequestRef.current) setAllLoading(false);
     }
   }, [source, allPatches, allLoading]);
-  const loadAllRef = React.useRef(loadAll);
+  const loadAllRef = React.useRef<(force?: boolean) => Promise<void>>(loadAll);
   loadAllRef.current = loadAll;
 
   const matchingFiles = React.useMemo(() => {
@@ -431,6 +487,9 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
                 fileId={(_file, index) => fileId(index)}
                 collapsedPaths={collapsed}
                 onToggleCollapse={toggleCollapse}
+                mode={source?.kind === 'working' ? 'working' : 'commit'}
+                staged={source?.kind === 'working' ? source.staged : false}
+                onApplyPatch={source?.kind === 'working' ? onApplyPatch : undefined}
               />
             )}
           </main>

@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { OpenFileButton } from '../OpenFileButton';
-import type { DiffLine, DiffHunk, FileDiff } from '../types';
+import { patchRequest, type PatchRequest } from './patchBuilder';
+import type { DiffLine, DiffHunk, FileDiff, LineOrigin } from '../types';
 
 export interface DiffViewProps {
   files: FileDiff[];
@@ -17,6 +18,15 @@ export interface DiffViewProps {
   collapsedPaths?: ReadonlySet<string>;
   /** Shows a collapse toggle and sticky header when provided. */
   onToggleCollapse?: (path: string) => void;
+  /**
+   * Working-tree diffs alone offer hunk/line mutations (GIT-70). Callers that
+   * show commit diffs simply omit `onApplyPatch` / leave `mode` at 'commit'.
+   */
+  mode?: 'working' | 'commit';
+  /** True for the staged (HEAD→index) side of the working tree. */
+  staged?: boolean;
+  /** Receives a ready-to-send patch; App owns the RPC and confirmation. */
+  onApplyPatch?: (request: PatchRequest) => void;
 }
 
 type ChangeKind = 'add' | 'del' | 'ctx';
@@ -146,10 +156,72 @@ function EmptyState(): React.ReactElement {
   );
 }
 
-function HunkView({ hunk }: { hunk: DiffHunk }): React.ReactElement {
+const isChangeLine = (origin: LineOrigin | unknown): boolean => changeKind(origin) !== 'ctx';
+
+/** Only real, complete working-tree patches can be rebuilt and applied. */
+export const canMutateFile = (file: FileDiff): boolean => {
+  const status = String(file.status ?? '').toLowerCase();
+  if (file.isBinary || file.truncated || file.path.endsWith('/')) return false;
+  // Untracked previews are synthetic; renames/copies need extra mode headers.
+  // Type changes need old/new mode lines and conflicts cannot be patched at all.
+  if (
+    ['untracked', 'u', 'renamed', 'r', 'copied', 'c', 'typechanged', 't', 'conflict', 'x'].includes(
+      status,
+    )
+  ) {
+    return false;
+  }
+  return (file.hunks ?? []).some((hunk) => (hunk.lines ?? []).length > 0);
+};
+
+const ACTION_STYLE: React.CSSProperties = {
+  background: 'var(--surface-3, #21262d)',
+  border: '1px solid var(--border, #30363d)',
+  borderRadius: 4,
+  color: 'var(--text, #c9d1d9)',
+  cursor: 'pointer',
+  fontFamily: 'inherit',
+  fontSize: 11,
+  padding: '2px 7px',
+};
+const DANGER_STYLE: React.CSSProperties = { ...ACTION_STYLE, color: '#ff7b72' };
+
+interface HunkViewProps {
+  hunk: DiffHunk;
+  file?: FileDiff;
+  canMutate?: boolean;
+  staged?: boolean;
+  selected?: ReadonlySet<number>;
+  onApplyPatch?: (request: PatchRequest) => void;
+  onToggleLine?: (index: number, shift: boolean) => void;
+}
+
+function HunkView({
+  hunk,
+  file,
+  canMutate = false,
+  staged = false,
+  selected,
+  onApplyPatch,
+  onToggleLine,
+}: HunkViewProps): React.ReactElement {
   const header =
     hunk.header ||
     `@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`;
+  const count = selected?.size ?? 0;
+  const apply = (action: 'stage' | 'unstage' | 'discard', partial: boolean): void => {
+    if (!file || !onApplyPatch) return;
+    const label = partial ? `selected lines (${count})` : 'hunk';
+    onApplyPatch(
+      patchRequest(
+        action,
+        file,
+        hunk,
+        partial ? (selected ?? new Set<number>()) : null,
+        `${action === 'stage' ? 'Stage' : action === 'unstage' ? 'Unstage' : 'Discard'} ${label}`,
+      ),
+    );
+  };
 
   return (
     <div className="diff-hunk" style={{ margin: '8px 0', border: '1px solid var(--border, #30363d)', borderRadius: 6, overflow: 'hidden' }}>
@@ -166,22 +238,81 @@ function HunkView({ hunk }: { hunk: DiffHunk }): React.ReactElement {
           overflowX: 'auto',
         }}
       >
-        {header}
+        <span>{header}</span>
+        {canMutate && onApplyPatch && (
+          <div
+            className="diff-hunk-actions"
+            style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginTop: 6, whiteSpace: 'normal' }}
+          >
+            {staged ? (
+              <>
+                <button type="button" className="diff-hunk-action" style={ACTION_STYLE} onClick={() => apply('unstage', false)}>
+                  Unstage hunk
+                </button>
+                {count > 0 && (
+                  <button type="button" className="diff-hunk-action" style={ACTION_STYLE} onClick={() => apply('unstage', true)}>
+                    Unstage selected lines ({count})
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                <button type="button" className="diff-hunk-action" style={ACTION_STYLE} onClick={() => apply('stage', false)}>
+                  Stage hunk
+                </button>
+                <button type="button" className="diff-hunk-action diff-hunk-action--danger" style={DANGER_STYLE} onClick={() => apply('discard', false)}>
+                  Discard hunk
+                </button>
+                {count > 0 && (
+                  <>
+                    <button type="button" className="diff-hunk-action" style={ACTION_STYLE} onClick={() => apply('stage', true)}>
+                      Stage selected lines ({count})
+                    </button>
+                    <button type="button" className="diff-hunk-action diff-hunk-action--danger" style={DANGER_STYLE} onClick={() => apply('discard', true)}>
+                      Discard selected lines ({count})
+                    </button>
+                  </>
+                )}
+              </>
+            )}
+            <span style={{ color: 'var(--text-faint, #6e7681)', fontSize: 10 }}>
+              Click +/− lines to select; Shift-click selects a range.
+            </span>
+          </div>
+        )}
       </div>
       <div style={{ overflowX: 'auto' }}>
         {(hunk.lines ?? []).map((line: DiffLine, lineIndex: number) => {
           const kind = changeKind(line.origin);
           const style = LINE_STYLES[kind];
+          const selectable = canMutate && isChangeLine(line.origin);
+          const isSelected = selectable && selected?.has(lineIndex) === true;
           return (
             <div
               key={lineIndex}
-              className={`diff-line diff-line-${kind}`}
+              className={`diff-line diff-line-${kind}${isSelected ? ' diff-line-selected' : ''}`}
+              role={selectable ? 'button' : undefined}
+              tabIndex={selectable ? 0 : undefined}
+              aria-pressed={selectable ? isSelected : undefined}
+              title={selectable ? 'Select this line (Shift-click for a range)' : undefined}
+              onClick={selectable ? (event) => onToggleLine?.(lineIndex, event.shiftKey) : undefined}
+              onKeyDown={
+                selectable
+                  ? (event) => {
+                      if (event.key === 'Enter' || event.key === ' ') {
+                        event.preventDefault();
+                        onToggleLine?.(lineIndex, event.shiftKey);
+                      }
+                    }
+                  : undefined
+              }
               style={{
                 display: 'flex',
                 width: 'max-content',
                 minWidth: '100%',
-                background: style.background,
-                borderLeft: `2px solid ${style.border}`,
+                background: isSelected ? 'rgba(88, 166, 255, 0.18)' : style.background,
+                borderLeft: `2px solid ${isSelected ? '#58a6ff' : style.border}`,
+                cursor: selectable ? 'pointer' : undefined,
                 fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
                 fontSize: 12,
                 lineHeight: '18px',
@@ -230,7 +361,81 @@ function HunkView({ hunk }: { hunk: DiffHunk }): React.ReactElement {
  * We show an honest notice pointing users to `git diff` instead.
  */
 export const DiffView = (props: DiffViewProps): React.ReactElement => {
-  const { files, loading, repoPath, fileId, collapsedPaths, onToggleCollapse } = props;
+  const {
+    files,
+    loading,
+    repoPath,
+    fileId,
+    collapsedPaths,
+    onToggleCollapse,
+    mode = 'commit',
+    staged = false,
+    onApplyPatch,
+  } = props;
+
+  // Hooks must run on every render, including the loading/empty states.
+  const [selectedLines, setSelectedLines] = React.useState<Record<string, ReadonlySet<number>>>({});
+  const lastClickRef = React.useRef<{ key: string; index: number } | null>(null);
+
+  // Line indices belong to the exact diff they were picked from. Clear them
+  // when the files, the staged/unstaged side, or the repository changes so a
+  // refresh or a branch switch cannot carry stale indices onto a different
+  // hunk (including an equal-length edit).
+  const filesSignature = (files ?? [])
+    .map((file) =>
+      [
+        file.path,
+        file.status,
+        (file.hunks ?? [])
+          .map((hunk) => `${hunk.header}:${hunk.lines?.length ?? 0}`)
+          .join('|'),
+      ].join(':'),
+    )
+    .join('\u0000');
+  React.useEffect(() => {
+    setSelectedLines({});
+    lastClickRef.current = null;
+  }, [filesSignature, staged, repoPath]);
+
+  const toggleLine = React.useCallback(
+    (key: string, index: number, shift: boolean, hunk: DiffHunk): void => {
+      if (!isChangeLine(hunk.lines?.[index]?.origin)) return;
+      // Capture the anchor before mutating it: state updaters run later, and
+      // reading the ref inside the updater would see this click's index.
+      const anchor = lastClickRef.current;
+      setSelectedLines((previous) => {
+        const next = new Set(previous[key] ?? []);
+        if (shift && anchor?.key === key) {
+          const from = Math.min(anchor.index, index);
+          const to = Math.max(anchor.index, index);
+          for (let i = from; i <= to; i += 1) {
+            if (isChangeLine(hunk.lines?.[i]?.origin)) next.add(i);
+          }
+        } else if (next.has(index)) {
+          next.delete(index);
+        } else {
+          next.add(index);
+        }
+        return { ...previous, [key]: next };
+      });
+      lastClickRef.current = { key, index };
+    },
+    [],
+  );
+
+  const handleApply = React.useCallback(
+    (request: PatchRequest): void => {
+      // A discard opens a confirmation dialog that may be cancelled, so keep
+      // the selection until the refresh proves the patch was applied. Applied
+      // patches immediately change the diff and invalidate their hunk indices.
+      if (request.action !== 'discard') {
+        setSelectedLines({});
+        lastClickRef.current = null;
+      }
+      onApplyPatch?.(request);
+    },
+    [onApplyPatch],
+  );
 
   if (loading) return <LoadingSkeleton />;
 
@@ -351,9 +556,24 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
             )}
 
             {!collapsedPaths?.has(file.path) &&
-              (file.hunks ?? []).map((hunk, hunkIndex) => (
-                <HunkView key={hunkIndex} hunk={hunk} />
-              ))}
+              (file.hunks ?? []).map((hunk, hunkIndex) => {
+                const canMutate = mode === 'working' && Boolean(onApplyPatch) && canMutateFile(file);
+                // Include the side and repo so stale indices from the staged
+                // view or a previous repository can never match this hunk.
+                const key = `${repoPath ?? ''}:${String(staged)}:${file.path}:${fileIndex}:${hunkIndex}:${hunk.header}:${hunk.lines?.length ?? 0}`;
+                return (
+                  <HunkView
+                    key={hunkIndex}
+                    hunk={hunk}
+                    file={canMutate ? file : undefined}
+                    canMutate={canMutate}
+                    staged={staged}
+                    selected={selectedLines[key]}
+                    onApplyPatch={canMutate ? handleApply : undefined}
+                    onToggleLine={canMutate ? (index, shift) => toggleLine(key, index, shift, hunk) : undefined}
+                  />
+                );
+              })}
           </section>
         );
       })}
