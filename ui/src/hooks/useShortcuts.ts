@@ -10,6 +10,8 @@ export interface ShortcutHandlers {
   onNewTab?: () => void;
   onCloseTab?: () => void;
   onToggleShortcuts?: () => void;
+  /** Focus the commit search field (Mod+F or `/`, GIT-73). */
+  onSearch?: () => void;
   onEscape?: () => void;
   onNavigate?: (delta: number) => void;
   /**
@@ -124,6 +126,11 @@ export function useShortcuts(
             event.preventDefault();
             current.onJumpHead?.();
             return;
+          case 'f':
+            if (!isShortcutEnabled(host, 'search')) break;
+            event.preventDefault();
+            current.onSearch?.();
+            return;
           case 't':
             if (!isShortcutEnabled(host, 'newTab')) break;
             event.preventDefault();
@@ -145,6 +152,20 @@ export function useShortcuts(
           current.onToggleShortcuts?.();
           return;
         }
+      }
+
+      // Plain '/' is the modifier-free alias for focusing commit search.
+      if (
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key === '/' &&
+        isShortcutEnabled(host, 'search')
+      ) {
+        event.preventDefault();
+        current.onSearch?.();
+        return;
       }
 
       // On macOS `mod` is Cmd only; check Ctrl explicitly as well so Ctrl+J /

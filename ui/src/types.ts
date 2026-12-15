@@ -105,6 +105,12 @@ export interface HistoryOptions {
   scope?: HistoryScope | null;
   /** Pin the tip while paging 'currentBranch' (drift-free). */
   anchorHash?: string | null;
+  /** Case-insensitive literal message match, or an exact/abbreviated SHA. */
+  query?: string | null;
+  /** Case-insensitive literal author match. */
+  author?: string | null;
+  /** Literal file/directory path filter (no glob magic). */
+  pathFilter?: string | null;
 }
 
 /** Options accepted by openRepository / getSnapshot. */

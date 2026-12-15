@@ -262,7 +262,7 @@ function requireFields(source, header, fields, label) {
 requireFields(
   sources.types,
   'export interface HistoryOptions {',
-  ['limit', 'skip', 'scope', 'anchorHash'],
+  ['limit', 'skip', 'scope', 'anchorHash', 'query', 'author', 'pathFilter'],
   'HistoryOptions (ui/src/types.ts)',
 );
 requireFields(
@@ -274,13 +274,30 @@ requireFields(
 requireFields(
   sources.model,
   'pub struct HistoryOptions {',
-  ['pub limit', 'pub skip', 'pub scope', 'pub anchor_hash'],
+  [
+    'pub limit',
+    'pub skip',
+    'pub scope',
+    'pub anchor_hash',
+    'pub query',
+    'pub author',
+    'pub path_filter',
+  ],
   'HistoryOptions (git-core/src/model.rs)',
 );
 requireFields(
   sources.model,
   'pub struct SnapshotOptions {',
-  ['pub limit', 'pub skip', 'pub scope', 'pub anchor_hash', 'pub include_status'],
+  [
+    'pub limit',
+    'pub skip',
+    'pub scope',
+    'pub anchor_hash',
+    'pub query',
+    'pub author',
+    'pub path_filter',
+    'pub include_status',
+  ],
   'SnapshotOptions (git-core/src/model.rs)',
 );
 for (const structName of ['HistoryOptions', 'SnapshotOptions']) {

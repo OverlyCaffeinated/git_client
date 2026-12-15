@@ -211,6 +211,9 @@ interface HistoryOptions {
   skip?: number | null;       // default 0
   scope?: HistoryScope | null;// default 'currentBranch'
   anchorHash?: string | null; // pin the tip for drift-free 'currentBranch' paging
+  query?: string | null;      // case-insensitive literal message match, or an exact/abbreviated SHA
+  author?: string | null;     // case-insensitive literal author match
+  pathFilter?: string | null; // literal file/directory path (no glob magic)
 }
 interface SnapshotOptions extends HistoryOptions {
   includeStatus?: boolean | null; // default true; UI passes false, then calls getStatus
@@ -234,6 +237,18 @@ interface BranchDeleteInfo {
 `historyLimit`, and `historyAnchor`. Branch listings keep `isMerged` /
 `unmergedCount` but no longer spawn a `rev-list` per branch: `unmergedCount`
 is `0` there, and the exact count is served by `get_branch_delete_info`.
+
+Commit search (GIT-73) reuses these options on both `get_snapshot` (first page)
+and `get_history_page` (`Load more`). `query` and `author` are passed to git as
+`--fixed-strings --regexp-ignore-case --grep=<value>` /
+`--author=<value>`, so regex metacharacters (e.g. `[GIT-60]`) match literally and
+a value beginning with `-` cannot become another option. When `query` is a
+4–40 digit hex string that resolves to a commit it is an exact SHA lookup
+instead of a message grep; on `currentBranch` that commit must be reachable from
+the pinned anchor. `pathFilter` is passed as global `--literal-pathspecs` plus
+`-- <value>`, keeping dashes and glob characters literal. Filters compose with
+`scope`, `limit`, `skip` and `hasMore` unchanged; omitting all three filters
+restores the plain history window.
 
 ### Worktrees on `RepoSnapshot` (GIT-68)
 
