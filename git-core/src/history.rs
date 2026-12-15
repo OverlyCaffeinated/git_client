@@ -33,7 +33,10 @@ fn looks_like_hex_rev(value: &str) -> bool {
 /// A query must be at least this long before it is treated as an exact SHA
 /// lookup. Shorter all-hex words (`dead`, `added`, `cafe`, `facade`, ...) are
 /// far more likely to be message text and must keep grepping messages (GIT-73).
-const MIN_SHA_QUERY_LEN: usize = 8;
+/// Short SHAs shown by `git log --oneline`, the Timeline and the UI's Copy
+/// Short SHA action are 7 characters, so accept that as the minimum exact
+/// lookup length (4–6 char hex words stay literal message greps).
+const MIN_SHA_QUERY_LEN: usize = 7;
 
 /// Filter values are always appended as a single `--<opt>=<value>` argument (or
 /// after a `--` separator for paths). Trimming whitespace and stripping control
@@ -1151,7 +1154,7 @@ mod tests {
         git_ok(&repo.path, &["checkout", "-q", "main"]);
         let git_repo = repo.git_repo();
 
-        for needle in [second.as_str(), &second[..8]] {
+        for needle in [second.as_str(), &second[..8], &second[..7]] {
             let page = git_repo
                 .walk_history_page(&HistoryOptions {
                     query: Some(needle.to_string()),
