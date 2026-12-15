@@ -283,6 +283,18 @@ export interface BranchOptions {
   checkout: boolean;
 }
 
+/** Options accepted by `createWorktree` (GIT-77). */
+export interface CreateWorktreeOptions {
+  /** Destination directory; must not exist as a non-empty directory. */
+  targetPath: string;
+  /** Existing branch/ref to check out, or start point for a new branch. */
+  startPoint: string | null;
+  /** When set, create this branch with `-b <name>`. */
+  newBranch: string | null;
+  /** Detached HEAD when neither a new nor an existing branch is selected. */
+  detach: boolean;
+}
+
 export interface GraphConnection {
   /** Hash of the parent this edge points to. */
   toHash: string;

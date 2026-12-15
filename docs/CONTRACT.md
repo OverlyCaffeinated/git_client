@@ -266,6 +266,44 @@ pub struct WorktreeInfo {
 `isPrunable`) and `RepoSnapshot.worktrees: WorktreeInfo[]`.
 `scripts/check-contract.mjs` checks this parity in both languages.
 
+### Worktree lifecycle commands (GIT-77)
+
+Five commands extend the registry below. All five are mutations routed through
+`blocking_with_clean` in **both** hosts (blocking pool in Tauri, worker thread
+in `git-rpc`) and return `void` except `create_worktree`, which returns the
+canonical path of the new worktree so the UI can open it in a new tab. The UI
+performs one scoped `get_snapshot` refresh after each success.
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateWorktreeOptions {
+    pub target_path: String,
+    pub start_point: Option<String>,
+    pub new_branch: Option<String>,
+    #[serde(default)]
+    pub detach: bool,
+}
+```
+
+The TS mirror is `CreateWorktreeOptions` in `ui/src/types.ts`
+(`targetPath`, `startPoint`, `newBranch`, `detach`). The core methods are:
+
+- `create_worktree(&CreateWorktreeOptions) -> String` — rejects an empty or
+  leading-dash destination and an existing non-empty directory, validates the
+  new branch with `git check-ref-format refs/heads/<name>` and the start point
+  with `git rev-parse --verify --end-of-options <start>^{commit}`, then runs
+  `git worktree add [--detach | -b <new_branch>] -- <target_path> [<start_point>]`.
+- `remove_worktree(worktreePath, force)` — only registered non-main,
+  non-current worktrees; runs `git worktree remove [--force] -- <path>`.
+- `lock_worktree(worktreePath, reason)` / `unlock_worktree(worktreePath)` —
+  only registered non-main worktrees; `reason` is optional/nullable and travels
+  as `--reason <reason>`.
+- `prune_worktrees()` — runs `git worktree prune`.
+
+Every path/ref argument is validated before being passed to Git, and `--` is
+used before user-supplied paths so a leading dash can never become a flag.
+
 ## UI contract (`ui/src/types.ts` + `ui/src/api.ts`, owner: Worker D)
 
 `types.ts` re-declares the camelCase models as TypeScript interfaces with the
@@ -440,7 +478,7 @@ Field rules:
   parameters (e.g. `deleteRemote` → `delete_remote`). Nested `opts` objects use
   the camelCase fields in `ui/src/types.ts`: `CommitOptions` is
   `{ summary, description }`; `BranchOptions` is
-  `{ name, startPoint, checkout }`.
+  `{ name, startPoint, checkout }`; `CreateWorktreeOptions` is `{ targetPath, startPoint, newBranch, detach }`.
 - `result` — the same serde model Tauri returns (`RepoSnapshot`, `FileDiff[]`,
   `RepoValidation`, `boolean`, `string` as listed), serialized camelCase.
 - `error` — the exact `GitError` serialization from `git-core/src/error.rs`:
@@ -462,7 +500,7 @@ spec: no `jsonrpc` version field, no `error.code`/`error.message` object, no
 notifications, and no batch requests. See `docs/adr/0002-dual-host-vscode.md`
 for the decision and rationale.
 
-### Command registry (all 26, names and params from `ui/src/api.ts`)
+### Command registry (all 31, names and params from `ui/src/api.ts`)
 
 | `method` | JS export (`ui/src/api.ts`) | `params` keys (camelCase) | `result` |
 | --- | --- | --- | --- |
@@ -491,6 +529,11 @@ for the decision and rationale.
 | `stage_all` | `stageAll` | `path` | `WorkingTreeStatus` |
 | `unstage_all` | `unstageAll` | `path` | `WorkingTreeStatus` |
 | `commit` | `commitChanges` | `path`, `opts` | `void` |
+| `create_worktree` | `createWorktree` | `path`, `opts` | `string` |
+| `remove_worktree` | `removeWorktree` | `path`, `worktreePath`, `force` | `void` |
+| `lock_worktree` | `lockWorktree` | `path`, `worktreePath`, `reason` | `void` |
+| `unlock_worktree` | `unlockWorktree` | `path`, `worktreePath` | `void` |
+| `prune_worktrees` | `pruneWorktrees` | `path` | `void` |
 | `head_label` | `headLabel` | `path` | `string` |
 
 GIT-64 adds a lightweight summary model and three lazy diff paths. The UI opens

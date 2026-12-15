@@ -215,10 +215,45 @@ for (const [method, key] of [
   // GIT-69: discard keeps tracked restores and untracked deletions separate.
   ['discard_files', 'trackedPaths'],
   ['discard_files', 'untrackedPaths'],
+  // GIT-77: worktree lifecycle paths are flat camelCase params; only the
+  // create options are nested.
+  ['create_worktree', 'opts'],
+  ['remove_worktree', 'worktreePath'],
+  ['remove_worktree', 'force'],
+  ['lock_worktree', 'worktreePath'],
+  ['lock_worktree', 'reason'],
+  ['unlock_worktree', 'worktreePath'],
+  ['prune_worktrees', 'path'],
 ]) {
   if (!ui.get(method)?.params.has(key)) fail(`${method}: UI does not send camelCase key '${key}'`);
   if (!tauri.get(method)?.has(key)) fail(`${method}: Tauri does not accept camelCase key '${key}'`);
   if (!rpc.get(method)?.has(key)) fail(`${method}: git-rpc does not read camelCase key '${key}'`);
+}
+
+// GIT-77: worktree mutations must refresh WatcherState in BOTH hosts. Keep an
+// explicit guard so a future refactor cannot silently drop blocking_with_clean
+// from one side and let its next external-change poll report a false positive.
+for (const method of [
+  'create_worktree',
+  'remove_worktree',
+  'lock_worktree',
+  'unlock_worktree',
+  'prune_worktrees',
+]) {
+  const tauriPos = sources.tauri.indexOf(`pub async fn ${method}(`);
+  if (
+    tauriPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.tauri.slice(tauriPos, tauriPos + 900))
+  ) {
+    fail(`${method}: Tauri command must use blocking_with_clean (GIT-77)`);
+  }
+  const rpcPos = sources.rpc.indexOf(`"${method}" =>`);
+  if (
+    rpcPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.rpc.slice(rpcPos, rpcPos + 900))
+  ) {
+    fail(`${method}: git-rpc arm must use blocking_with_clean (GIT-77)`);
+  }
 }
 
 // Nested `opts` objects are deserialized by serde with camelCase fields. Both
@@ -246,6 +281,24 @@ for (const structName of ['BranchOptions', 'CommitOptions']) {
 const branchRs = block(sources.model, 'pub struct BranchOptions {');
 if (!/^\s*pub\s+start_point\s*:/m.test(branchRs)) {
   fail('BranchOptions (git-core/src/model.rs) is missing the start_point field');
+}
+
+// GIT-77: create_worktree's nested opts model must agree field-for-field. The
+// TS names are camelCase while the Rust struct uses snake_case + serde rename.
+requireFields(
+  sources.types,
+  'export interface CreateWorktreeOptions {',
+  ['targetPath', 'startPoint', 'newBranch', 'detach'],
+  'CreateWorktreeOptions (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct CreateWorktreeOptions {',
+  ['pub target_path', 'pub start_point', 'pub new_branch', 'pub detach'],
+  'CreateWorktreeOptions (git-core/src/model.rs)',
+);
+if (!hasCamelCaseSerde(sources.model, 'CreateWorktreeOptions')) {
+  fail('CreateWorktreeOptions (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]');
 }
 
 // GIT-61: paginated history is another shared surface. Both hosts take the

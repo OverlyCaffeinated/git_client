@@ -98,6 +98,11 @@ pub fn run() {
             commands::unstage_all,
             commands::commit,
             commands::head_label,
+            commands::create_worktree,
+            commands::remove_worktree,
+            commands::lock_worktree,
+            commands::unlock_worktree,
+            commands::prune_worktrees,
         ])
         .run(tauri::generate_context!())
         .expect("error while running the Git client application");

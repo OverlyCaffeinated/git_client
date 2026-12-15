@@ -9,7 +9,9 @@ import {
 import * as api from './api';
 import { host } from './host';
 import { useApp } from './store';
+import { rootKey } from './path';
 import type {
+  CreateWorktreeOptions,
   DiscardOptions,
   FileDiff,
   FileDiffSummary,
@@ -32,6 +34,7 @@ import { TabBar } from './components/TabBar';
 import { ErrorToasts } from './components/ErrorToasts';
 import { ShortcutsOverlay } from './components/ShortcutsOverlay';
 import { BranchNameDialog } from './components/BranchNameDialog';
+import { WorktreeCreateDialog } from './components/WorktreeCreateDialog';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { FullDiffModal, type FullDiffSource } from './components/FullDiffModal';
 import { useShortcuts } from './hooks/useShortcuts';
@@ -287,6 +290,15 @@ export default function App() {
   const [branchDialogOpen, setBranchDialogOpen] = useState(false);
   const [branchStartPoint, setBranchStartPoint] = useState<string | null | undefined>(undefined);
   const [deleteDialog, setDeleteDialog] = useState<DeleteDialogState | null>(null);
+  // Worktree lifecycle dialogs (GIT-77). A removal is always confirmed and
+  // records whether force is needed; locking takes an optional reason.
+  const [worktreeDialogOpen, setWorktreeDialogOpen] = useState(false);
+  const [lockDialog, setLockDialog] = useState<{ path: string; reason: string } | null>(null);
+  const [removeDialog, setRemoveDialog] = useState<{
+    path: string;
+    dirty: boolean;
+    locked: boolean;
+  } | null>(null);
   // Destructive discards are always confirmed; the two buckets are derived
   // from the displayed status before the dialog opens (GIT-69).
   const [discardDialog, setDiscardDialog] = useState<DiscardOptions | null>(null);
@@ -619,6 +631,111 @@ export default function App() {
       void openRepoInNewTab(path);
     },
     [openRepoInNewTab],
+  );
+
+  const handleNewWorktree = useCallback(() => {
+    setWorktreeDialogOpen(true);
+  }, []);
+
+  const handleCreateWorktree = useCallback(
+    (opts: CreateWorktreeOptions, openInNewTab: boolean) => {
+      setWorktreeDialogOpen(false);
+      if (!repoPath) return;
+      const originTabId = activeTabId;
+      const originPath = repoPath;
+      void (async () => {
+        try {
+          // The backend returns the canonical path so the new tab resolves to
+          // exactly the directory Git created (even via a symlinked TMPDIR).
+          const created = await api.createWorktree(originPath, opts);
+          await refreshTab(originTabId);
+          if (openInNewTab && created) void openRepoInNewTab(created);
+          pushToast('success', `Created worktree at ${created}.`);
+        } catch (error) {
+          pushToast('error', errorMessage(error), errorDetails(error));
+        }
+      })();
+    },
+    [repoPath, activeTabId, refreshTab, openRepoInNewTab, pushToast],
+  );
+
+  const handleLockWorktree = useCallback((path: string) => {
+    setLockDialog({ path, reason: '' });
+  }, []);
+
+  const handleConfirmLock = useCallback(() => {
+    const dialog = lockDialog;
+    setLockDialog(null);
+    if (!dialog) return;
+    void runMutation(
+      (path) => api.lockWorktree(path, dialog.path, dialog.reason.trim() || null),
+      'Worktree locked.',
+    );
+  }, [lockDialog, runMutation]);
+
+  const handleUnlockWorktree = useCallback(
+    (path: string) => {
+      void runMutation((repo) => api.unlockWorktree(repo, path), 'Worktree unlocked.');
+    },
+    [runMutation],
+  );
+
+  const handlePruneWorktrees = useCallback(() => {
+    void runMutation((path) => api.pruneWorktrees(path), 'Pruned missing worktrees.');
+  }, [runMutation]);
+
+  const handleRemoveWorktree = useCallback(
+    (path: string) => {
+      if (!repoPath) return;
+      const entry = snapshot?.worktrees?.find((wt) => rootKey(wt.path) === rootKey(path));
+      void (async () => {
+        let dirty = false;
+        try {
+          const status = await api.getStatus(path);
+          dirty =
+            status.staged.length > 0 ||
+            status.unstaged.length > 0 ||
+            status.untracked.length > 0;
+        } catch {
+          // A missing directory (prunable) still lets the user confirm.
+        }
+        setRemoveDialog({ path, dirty, locked: !!entry?.isLocked });
+      })();
+    },
+    [repoPath, snapshot?.worktrees],
+  );
+
+  const handleConfirmRemove = useCallback(
+    (force: boolean) => {
+      const dialog = removeDialog;
+      setRemoveDialog(null);
+      if (!dialog || !repoPath) return;
+      const originTabId = activeTabId;
+      const originPath = repoPath;
+      void (async () => {
+        try {
+          // Git refuses to remove a locked worktree even with --force, so an
+          // explicit force removal unlocks it first.
+          if (force && dialog.locked) {
+            await api.unlockWorktree(originPath, dialog.path);
+          }
+          await api.removeWorktree(originPath, dialog.path, force);
+          // Close any tabs that pointed at the removed directory. closeTab
+          // safely replaces the last tab with a fresh one.
+          const key = rootKey(dialog.path);
+          for (const tab of tabs) {
+            if (rootKey(tab.repoPath) === key || rootKey(tab.snapshot?.path) === key) {
+              closeTab(tab.id);
+            }
+          }
+          await refreshTab(originTabId);
+          pushToast('success', 'Removed worktree.');
+        } catch (error) {
+          pushToast('error', errorMessage(error), errorDetails(error));
+        }
+      })();
+    },
+    [removeDialog, repoPath, activeTabId, tabs, closeTab, refreshTab, pushToast],
   );
 
   const handleSelect = useCallback(
@@ -995,18 +1112,36 @@ export default function App() {
       setDiscardDialog(null);
     } else if (deleteDialog) {
       setDeleteDialog(null);
+    } else if (worktreeDialogOpen) {
+      setWorktreeDialogOpen(false);
+    } else if (lockDialog) {
+      setLockDialog(null);
+    } else if (removeDialog) {
+      setRemoveDialog(null);
     } else if (branchDialogOpen) {
       setBranchDialogOpen(false);
     } else {
       setShortcutsOpen(false);
     }
-  }, [fullDiff, closeFullDiff, discardDialog, deleteDialog, branchDialogOpen]);
+  }, [
+    fullDiff,
+    closeFullDiff,
+    discardDialog,
+    deleteDialog,
+    worktreeDialogOpen,
+    lockDialog,
+    removeDialog,
+    branchDialogOpen,
+  ]);
 
   // Background shortcuts must not fire behind an open modal or shortcuts overlay.
   // Esc stays active via handleEscape so the dialog can always be dismissed.
   const modalsOpen =
     shortcutsOpen ||
     branchDialogOpen ||
+    worktreeDialogOpen ||
+    lockDialog !== null ||
+    removeDialog !== null ||
     deleteDialog !== null ||
     discardDialog !== null ||
     fullDiff !== null;
@@ -1087,6 +1222,11 @@ export default function App() {
               onDelete={handleDelete}
               openWorktreePaths={openWorktreePaths}
               onOpenWorktree={handleOpenWorktree}
+              onNewWorktree={handleNewWorktree}
+              onPruneWorktrees={handlePruneWorktrees}
+              onLockWorktree={handleLockWorktree}
+              onUnlockWorktree={handleUnlockWorktree}
+              onRemoveWorktree={handleRemoveWorktree}
             />
           </aside>
 
@@ -1237,6 +1377,75 @@ export default function App() {
           onConfirm={handleCreateBranch}
           onCancel={() => setBranchDialogOpen(false)}
         />
+      )}
+
+      {worktreeDialogOpen && (
+        <WorktreeCreateDialog
+          open
+          branches={snapshot?.branches ?? []}
+          worktrees={snapshot?.worktrees ?? []}
+          onConfirm={handleCreateWorktree}
+          onCancel={() => setWorktreeDialogOpen(false)}
+        />
+      )}
+
+      {lockDialog && (
+        <ConfirmDialog
+          open
+          title="Lock worktree?"
+          confirmLabel="Lock"
+          onConfirm={handleConfirmLock}
+          onCancel={() => setLockDialog(null)}
+        >
+          <p>
+            Lock <strong>{lockDialog.path}</strong> so it cannot be moved or
+            removed accidentally?
+          </p>
+          <div className="modal-field">
+            <label htmlFor="worktree-lock-reason">Reason (optional)</label>
+            <input
+              id="worktree-lock-reason"
+              type="text"
+              value={lockDialog.reason}
+              onChange={(event) =>
+                setLockDialog({ ...lockDialog, reason: event.target.value })
+              }
+              placeholder="Keep for QA"
+            />
+          </div>
+        </ConfirmDialog>
+      )}
+
+      {removeDialog && (
+        <ConfirmDialog
+          open
+          danger
+          key={removeDialog.path}
+          title="Remove worktree?"
+          confirmLabel="Remove worktree"
+          extraAction={
+            removeDialog.dirty || removeDialog.locked
+              ? { label: 'Force remove', onClick: () => handleConfirmRemove(true) }
+              : undefined
+          }
+          onConfirm={() => handleConfirmRemove(false)}
+          onCancel={() => setRemoveDialog(null)}
+        >
+          <p>
+            Remove the linked worktree at <strong>{removeDialog.path}</strong> and
+            delete its working directory?
+          </p>
+          {removeDialog.locked && (
+            <p>This worktree is locked. Force remove unlocks it first.</p>
+          )}
+          {removeDialog.dirty && (
+            <p>
+              It has uncommitted changes. Force remove discards them; otherwise
+              Git will refuse to remove it.
+            </p>
+          )}
+          <p>This cannot be undone.</p>
+        </ConfirmDialog>
       )}
 
       {deleteDialog && (

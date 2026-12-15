@@ -23,8 +23,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use git_core::{
-    root_and_fingerprint, BranchOptions, CommitOptions, GitError, GitErrorKind, GitRepo,
-    HistoryOptions, RepoWatcher, Result, SnapshotOptions, WatcherState,
+    root_and_fingerprint, BranchOptions, CommitOptions, CreateWorktreeOptions, GitError,
+    GitErrorKind, GitRepo, HistoryOptions, RepoWatcher, Result, SnapshotOptions, WatcherState,
 };
 
 /// Removes an id from the in-flight set when a worker finishes (or panics), so
@@ -607,6 +607,60 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
                 repo.commit(&opts)?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        // GIT-77: worktree lifecycle. Every mutation refreshes the shared
+        // watcher through blocking_with_clean; the UI then issues one scoped
+        // snapshot refresh (and opens newly created worktrees in a new tab).
+        "create_worktree" => {
+            let path = param_string(params, "path")?;
+            let opts = param_value::<CreateWorktreeOptions>(params, "opts")?;
+            let created = blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let created = repo.create_worktree(&opts)?;
+                Ok((repo.root().to_path_buf(), created))
+            })?;
+            to_value(created)
+        }
+        "remove_worktree" => {
+            let path = param_string(params, "path")?;
+            let worktree_path = param_string(params, "worktreePath")?;
+            let force = param_bool(params, "force")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.remove_worktree(&worktree_path, force)?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        "lock_worktree" => {
+            let path = param_string(params, "path")?;
+            let worktree_path = param_string(params, "worktreePath")?;
+            let reason = param_opt_value::<String>(params, "reason")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.lock_worktree(&worktree_path, reason.as_deref())?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        "unlock_worktree" => {
+            let path = param_string(params, "path")?;
+            let worktree_path = param_string(params, "worktreePath")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.unlock_worktree(&worktree_path)?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        "prune_worktrees" => {
+            let path = param_string(params, "path")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.prune_worktrees()?;
                 Ok((repo.root().to_path_buf(), ()))
             })?;
             to_value(())

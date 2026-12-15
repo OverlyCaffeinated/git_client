@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use tauri::State;
 
 use git_core::{
-    BranchDeleteInfo, BranchOptions, CommitOptions, CommitSummary, FileDiff, FileDiffSummary,
-    root_and_fingerprint, GitError, GitErrorKind, GitRepo, HistoryOptions, HistoryPage,
-    RepoSnapshot, RepoValidation, RepoWatcher, Result, SnapshotOptions, WatcherState,
+    BranchDeleteInfo, BranchOptions, CommitOptions, CommitSummary, CreateWorktreeOptions, FileDiff,
+    FileDiffSummary, root_and_fingerprint, GitError, GitErrorKind, GitRepo, HistoryOptions,
+    HistoryPage, RepoSnapshot, RepoValidation, RepoWatcher, Result, SnapshotOptions, WatcherState,
     WorkingTreeStatus,
 };
 
@@ -354,6 +354,77 @@ pub async fn push_remote(path: String, state: State<'_, WatcherState>) -> Result
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
         r.push()?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+/// Worktree lifecycle (GIT-77). Each mutation runs on the blocking pool and
+/// refreshes the shared watcher baseline so the next poll does not report our
+/// own change as external; the UI performs one scoped refresh afterwards.
+#[tauri::command]
+pub async fn create_worktree(
+    path: String,
+    opts: CreateWorktreeOptions,
+    state: State<'_, WatcherState>,
+) -> Result<String> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        let created = r.create_worktree(&opts)?;
+        Ok((r.root().to_path_buf(), created))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn remove_worktree(
+    path: String,
+    worktree_path: String,
+    force: bool,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.remove_worktree(&worktree_path, force)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn lock_worktree(
+    path: String,
+    worktree_path: String,
+    reason: Option<String>,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.lock_worktree(&worktree_path, reason.as_deref())?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn unlock_worktree(
+    path: String,
+    worktree_path: String,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.unlock_worktree(&worktree_path)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn prune_worktrees(path: String, state: State<'_, WatcherState>) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.prune_worktrees()?;
         Ok((r.root().to_path_buf(), ()))
     })
     .await

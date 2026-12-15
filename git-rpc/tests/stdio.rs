@@ -486,6 +486,34 @@ fn eof_closes_the_daemon_cleanly() {
     assert!(status.success(), "git-rpc exited with {status}");
 }
 
+/// A unique sibling directory for a linked worktree of `repo`.
+fn worktree_path(repo: &TempRepo, name: &str) -> String {
+    let base = repo.path.parent().expect("temp repo has a parent directory");
+    let leaf = repo
+        .path
+        .file_name()
+        .expect("temp repo has a name")
+        .to_string_lossy();
+    base.join(format!("{leaf}-{name}"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn worktree_entry<'a>(snapshot: &'a Value, name: &str) -> Value {
+    snapshot["worktrees"]
+        .as_array()
+        .expect("worktrees array")
+        .iter()
+        .find(|entry| {
+            entry["path"]
+                .as_str()
+                .map(|path| path.ends_with(name))
+                .unwrap_or(false)
+        })
+        .unwrap_or_else(|| panic!("worktree {name} missing from {snapshot}"))
+        .clone()
+}
+
 fn commit_with_message(repo: &TempRepo, file: &str, message: &str) -> String {
     repo.write(file, "content\n");
     git(&repo.path, &["add", "-A"]);
@@ -811,4 +839,169 @@ fn discard_files_handles_odd_filenames_over_stdio() {
     for name in &untracked {
         assert!(!repo.path.join(name).exists(), "untracked {name:?} survives");
     }
+}
+
+/* ---------- GIT-77: worktree lifecycle over stdio ---------- */
+
+#[test]
+fn create_worktree_variants_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    let hash = commit_with_message(&repo, "base.txt", "base");
+    git(&repo.path, &["branch", "feature/existing"]);
+
+    let fresh = worktree_path(&repo, "new-branch");
+    let result = assert_ok(&client.send(
+        "create_worktree",
+        json!({
+            "path": path,
+            "opts": {
+                "targetPath": fresh,
+                "newBranch": "feature/fresh",
+                "startPoint": hash,
+                "detach": false,
+            },
+        }),
+    ));
+    let canonical = result.as_str().expect("canonical path result");
+    assert_eq!(
+        std::fs::canonicalize(canonical).expect("created directory"),
+        std::fs::canonicalize(&fresh).expect("requested directory"),
+    );
+    let snapshot = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
+    assert_eq!(
+        worktree_entry(&snapshot, "new-branch")["branch"],
+        "feature/fresh"
+    );
+
+    // Existing branch is carried as startPoint without newBranch.
+    let existing = worktree_path(&repo, "existing-branch");
+    assert_ok(&client.send(
+        "create_worktree",
+        json!({
+            "path": path,
+            "opts": { "targetPath": existing, "startPoint": "feature/existing" },
+        }),
+    ));
+    let snapshot = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
+    let entry = worktree_entry(&snapshot, "existing-branch");
+    assert_eq!(entry["branch"], "feature/existing");
+    assert_eq!(entry["isDetached"], false);
+    assert_eq!(entry["isCurrent"], false);
+
+    // Detached HEAD: no branch, explicit detach flag.
+    let detached = worktree_path(&repo, "detached");
+    assert_ok(&client.send(
+        "create_worktree",
+        json!({
+            "path": path,
+            "opts": { "targetPath": detached, "startPoint": hash, "detach": true },
+        }),
+    ));
+    let snapshot = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
+    let entry = worktree_entry(&snapshot, "detached");
+    assert_eq!(entry["isDetached"], true);
+    assert_eq!(entry["branch"], Value::Null);
+
+    // Validation errors keep the daemon usable.
+    let rejected = client.send(
+        "create_worktree",
+        json!({
+            "path": path,
+            "opts": { "targetPath": "-danger", "newBranch": "feature/bad" },
+        }),
+    );
+    assert_eq!(rejected["ok"], false);
+    assert_eq!(rejected["error"]["kind"], "invalidPath");
+    let missing = client.send(
+        "create_worktree",
+        json!({
+            "path": path,
+            "opts": { "targetPath": worktree_path(&repo, "no-ref"), "startPoint": "nope" },
+        }),
+    );
+    assert_eq!(missing["ok"], false);
+    assert_eq!(missing["error"]["kind"], "branchNotFound");
+    assert_ok(&client.send("head_label", json!({ "path": path })));
+
+    for target in [&fresh, &existing, &detached] {
+        let _ = std::fs::remove_dir_all(target);
+    }
+}
+
+#[test]
+fn lock_unlock_remove_and_prune_worktrees_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    commit_with_message(&repo, "base.txt", "base");
+
+    let linked = worktree_path(&repo, "lifecycle");
+    assert_ok(&client.send(
+        "create_worktree",
+        json!({
+            "path": path,
+            "opts": { "targetPath": linked, "newBranch": "feature/lifecycle" },
+        }),
+    ));
+
+    assert_ok(&client.send(
+        "lock_worktree",
+        json!({ "path": path, "worktreePath": linked, "reason": "keep for QA" }),
+    ));
+    let snapshot = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
+    assert_eq!(worktree_entry(&snapshot, "lifecycle")["isLocked"], true);
+
+    assert_ok(&client.send(
+        "unlock_worktree",
+        json!({ "path": path, "worktreePath": linked }),
+    ));
+    let snapshot = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
+    assert_eq!(worktree_entry(&snapshot, "lifecycle")["isLocked"], false);
+
+    // Dirty worktrees require --force; main and unregistered paths are rejected.
+    std::fs::write(Path::new(&linked).join("scratch.txt"), "dirty\n").expect("write scratch");
+    let refused = client.send(
+        "remove_worktree",
+        json!({ "path": path, "worktreePath": linked, "force": false }),
+    );
+    assert_eq!(refused["ok"], false);
+    assert_ok(&client.send(
+        "remove_worktree",
+        json!({ "path": path, "worktreePath": linked, "force": true }),
+    ));
+    assert!(!Path::new(&linked).exists());
+
+    let main = client.send(
+        "remove_worktree",
+        json!({ "path": path, "worktreePath": path, "force": true }),
+    );
+    assert_eq!(main["ok"], false);
+    let unregistered = client.send(
+        "lock_worktree",
+        json!({
+            "path": path,
+            "worktreePath": worktree_path(&repo, "never-created"),
+            "reason": null,
+        }),
+    );
+    assert_eq!(unregistered["ok"], false);
+    assert_eq!(unregistered["error"]["kind"], "invalidPath");
+
+    // A missing directory becomes prunable; prune clears the registry entry.
+    let stale = worktree_path(&repo, "stale");
+    assert_ok(&client.send(
+        "create_worktree",
+        json!({
+            "path": path,
+            "opts": { "targetPath": stale, "newBranch": "feature/stale" },
+        }),
+    ));
+    std::fs::remove_dir_all(&stale).expect("remove directory");
+    let snapshot = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
+    assert_eq!(worktree_entry(&snapshot, "stale")["isPrunable"], true);
+    assert_ok(&client.send("prune_worktrees", json!({ "path": path })));
+    let snapshot = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
+    assert_eq!(snapshot["worktrees"].as_array().map(Vec::len), Some(1));
 }
