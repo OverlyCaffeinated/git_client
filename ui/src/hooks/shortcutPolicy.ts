@@ -81,6 +81,8 @@ export function detectMacPlatform(): boolean {
 /** Small structural view of a keyboard event; plain objects work in tests. */
 export interface KeyState {
   key: string;
+  /** Physical key code; macOS Option+K emits `˚` rather than `k` as `key`. */
+  code?: string;
   metaKey?: boolean;
   ctrlKey?: boolean;
   shiftKey?: boolean;
@@ -90,7 +92,9 @@ export interface KeyState {
 /**
  * True for the command-palette chords the webview may claim:
  *  - Mod+K (primary; suppressed in VS Code so its chord still works)
- *  - Mod+Shift+P and Alt+K (fallbacks when the host eats Mod+K)
+ *  - Alt+K (working fallback in both hosts)
+ *  - Mod+Shift+P (Tauri only; VS Code's workbench claims it globally, so the
+ *    palette toolbar button is the fallback there)
  *
  * Plain `k` is intentionally NOT a palette chord — it already moves the
  * commit selection, and requiring a modifier keeps that navigation intact.
@@ -103,14 +107,18 @@ export function isPaletteShortcut(
   const mod = isMac ? !!event.metaKey : !!event.ctrlKey;
   const otherMod = isMac ? !!event.ctrlKey : !!event.metaKey;
   const key = event.key.toLowerCase();
+  // Option+K on macOS reports key `˚` (U+02DA); `code` is layout-independent.
+  const keyK = key === 'k' || event.code === 'KeyK';
 
-  if (mod && !otherMod && !event.shiftKey && !event.altKey && key === 'k') {
+  if (mod && !otherMod && !event.shiftKey && !event.altKey && keyK) {
     return isShortcutEnabled(hostKind, 'palette');
   }
   if (mod && !otherMod && !!event.shiftKey && !event.altKey && key === 'p') {
-    return isShortcutEnabled(hostKind, 'paletteFallback');
+    // The VS Code workbench intercepts Mod+Shift+P before the webview sees it;
+    // the toolbar button and Alt+K are the working fallbacks there.
+    return hostKind !== 'vscode' && isShortcutEnabled(hostKind, 'paletteFallback');
   }
-  return !mod && !otherMod && !event.shiftKey && !!event.altKey && key === 'k'
+  return !mod && !otherMod && !event.shiftKey && !!event.altKey && keyK
     ? isShortcutEnabled(hostKind, 'paletteFallback')
     : false;
 }

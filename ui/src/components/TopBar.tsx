@@ -263,7 +263,7 @@ export function TopBar({
             type="button"
             onClick={onPalette}
             aria-label="Command palette"
-            title="Command palette (Cmd/Ctrl+K, or Cmd/Ctrl+Shift+P / Alt+K in VS Code)"
+            title="Command palette (Cmd/Ctrl+K; in VS Code use Alt+K or this button)"
           >
             ⌕
           </button>

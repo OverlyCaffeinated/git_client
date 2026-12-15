@@ -50,10 +50,14 @@ function main(): void {
     'plain k must keep moving between commits');
   assert.equal(isPaletteShortcut({ key: 'k', ctrlKey: true }, 'vscode', false), false,
     'VS Code owns Cmd/Ctrl+K as a chord prefix');
-  assert.equal(isPaletteShortcut({ key: 'p', ctrlKey: true, shiftKey: true }, 'vscode', false), true,
-    'Mod+Shift+P fallback works in the webview');
+  assert.equal(isPaletteShortcut({ key: 'p', ctrlKey: true, shiftKey: true }, 'vscode', false), false,
+    'VS Code owns Mod+Shift+P; the toolbar button is the fallback there');
+  assert.equal(isPaletteShortcut({ key: 'p', ctrlKey: true, shiftKey: true }, 'tauri', false), true,
+    'Mod+Shift+P still works on the desktop host');
   assert.equal(isPaletteShortcut({ key: 'k', altKey: true }, 'vscode', false), true,
     'Alt+K fallback works in the webview');
+  assert.equal(isPaletteShortcut({ key: '˚', code: 'KeyK', altKey: true }, 'tauri', true), true,
+    'macOS Option+K reports key ˚ but code KeyK');
   assert.equal(isPaletteShortcut({ key: 'k', ctrlKey: true, shiftKey: true }, 'tauri', false), false,
     'modifier combinations must not open the palette accidentally');
 

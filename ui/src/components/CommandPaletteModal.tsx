@@ -90,7 +90,7 @@ export function CommandPalette({
 
   if (!open) return null;
 
-  const handleKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
       if (results.length === 0) return;
@@ -139,6 +139,9 @@ export function CommandPalette({
         role="dialog"
         aria-modal="true"
         aria-label="Command palette"
+        // Handle keys on the dialog, not only the input: clicking a static
+        // header/footer otherwise blurs the input and breaks arrow/Enter/Tab.
+        onKeyDown={handleKeyDown}
       >
         <div className="palette-search-row">
           <span className="palette-search-icon" aria-hidden="true">⌕</span>
@@ -159,7 +162,6 @@ export function CommandPalette({
               setQuery(event.target.value);
               setActiveIndex(0);
             }}
-            onKeyDown={handleKeyDown}
           />
           <kbd className="palette-kbd palette-esc" aria-hidden="true">Esc</kbd>
         </div>
@@ -204,7 +206,7 @@ export function CommandPalette({
           <span>Esc close</span>
           {hostKind === 'vscode' && (
             <span className="palette-footer-note">
-              In VS Code, {modLabel}+K is a workbench chord — use {modLabel}+Shift+P or Alt+K.
+              In VS Code, {modLabel}+K is a workbench chord — use Alt+K or the ⌕ toolbar button.
             </span>
           )}
         </div>

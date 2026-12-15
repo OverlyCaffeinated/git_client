@@ -7,10 +7,6 @@
     "skipLibCheck": true,
     "moduleResolution": "Bundler",
     "allowImportingTsExtensions": true,
-    /* macOS TypeScript cannot keep `commandPalette.ts` and `CommandPalette.tsx`
-       in one program as distinct modules; both public files re-export the same
-       API so either import spelling resolves to the same surface. */
-    "forceConsistentCasingInFileNames": false,
     "resolveJsonModule": true,
     "isolatedModules": true,
     "noEmit": true,

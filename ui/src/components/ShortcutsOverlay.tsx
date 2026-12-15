@@ -36,7 +36,17 @@ function groupsFor(mod: string, hostKind: ShortcutHostKind): ShortcutGroup[] {
       title: 'Command palette',
       items: [
         { id: 'palette', keys: [mod, 'K'], label: 'Open command palette' },
-        { id: 'paletteFallback', keys: [mod, 'Shift', 'P'], label: 'Open command palette (fallback)' },
+        // VS Code's workbench intercepts Mod+Shift+P globally, so advertising
+        // it there points users at a chord the webview never receives.
+        ...(hostKind === 'tauri'
+          ? [
+              {
+                id: 'paletteFallback' as const,
+                keys: [mod, 'Shift', 'P'],
+                label: 'Open command palette (fallback)',
+              },
+            ]
+          : []),
         { id: 'paletteFallback', keys: ['Alt', 'K'], label: 'Open command palette (Alt)' },
       ],
     },

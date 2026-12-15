@@ -7,7 +7,7 @@ import {
   MAX_RESULTS,
   searchCommands,
   type PaletteCommand,
-} from '../src/components/commandPalette';
+} from '../src/components/paletteCore';
 import type { BranchInfo, RepoSnapshot, WorktreeInfo } from '../src/types';
 
 function branch(name: string, isActive = false): BranchInfo {

@@ -87,6 +87,11 @@ const WORD_SUBSTRING_BONUS = 15;
 const LENGTH_PENALTY = 0.01;
 const NEGATIVE_INFINITY = -1e9;
 
+/** Scratch buffers reused by fuzzyScore across every command and keystroke. */
+let dpBuffer = new Float64Array(0);
+let nextBuffer = new Float64Array(0);
+let bestBuffer = new Float64Array(0);
+
 const SEPARATORS = '-_/\\.:,()[]{}|+#';
 
 function isBoundary(text: string, index: number): boolean {
@@ -122,27 +127,44 @@ export function fuzzyScore(text: string, query: string): number | null {
   const m = needle.length;
   if (m > n) return null;
 
-  // `dp[j]` holds the best score for matching needle[0..j-1] ending exactly at
-  // the previously processed text index. `best[j]` adds back that end index so
-  // gap costs can be folded into one number per state.
-  let dp: number[] = new Array<number>(m + 1).fill(NEGATIVE_INFINITY);
-  let best: number[] = new Array<number>(m + 1).fill(NEGATIVE_INFINITY);
+  // Cheap linear subsequence pre-check: the O(n*m) DP below cannot match when
+  // the needle is not a subsequence of the haystack. This rejects most fields
+  // of most commands without allocating or running the dynamic program.
+  let matched = 0;
+  for (let i = 0; i < n && matched < m; i += 1) {
+    if (haystack[i] === needle[matched]) matched += 1;
+  }
+  if (matched < m) return null;
+
+  // Reusable flat scratch buffers avoid allocating 1–2M arrays per keystroke.
+  // fuzzyScore is never re-entrant, so a module-level pair is safe to share.
+  if (dpBuffer.length < m + 1) {
+    const size = Math.max(m + 1, dpBuffer.length * 2, 64);
+    dpBuffer = new Float64Array(size);
+    nextBuffer = new Float64Array(size);
+    bestBuffer = new Float64Array(size);
+  }
+  let dp = dpBuffer;
+  let next = nextBuffer;
+  const last = m + 1;
+  dp.fill(NEGATIVE_INFINITY, 0, last);
+  bestBuffer.fill(NEGATIVE_INFINITY, 0, last);
   dp[0] = 0;
-  best[0] = 0;
+  bestBuffer[0] = 0;
   let result = NEGATIVE_INFINITY;
 
   for (let i = 1; i <= n; i += 1) {
     const character = haystack[i - 1];
     const boundary = isBoundary(source, i - 1);
     const bonus = MATCH_BASE + (boundary ? BOUNDARY_BONUS : 0);
-    const next: number[] = new Array<number>(m + 1).fill(NEGATIVE_INFINITY);
+    next.fill(NEGATIVE_INFINITY, 0, last);
     next[0] = 0;
 
     for (let j = Math.min(i, m); j >= 1; j -= 1) {
       if (character !== needle[j - 1]) continue;
       // Skipped characters cost one point each; `best[j-1]` already includes
       // the end index of its best previous match.
-      let score = best[j - 1] - i + bonus;
+      let score = bestBuffer[j - 1] - i + bonus;
       if (j > 1 && dp[j - 1] > NEGATIVE_INFINITY / 2) {
         // Adjacent matches avoid the gap cost and earn a continuity bonus.
         score = Math.max(score, dp[j - 1] + bonus + CONSECUTIVE_BONUS);
@@ -156,9 +178,13 @@ export function fuzzyScore(text: string, query: string): number | null {
     }
 
     for (let j = 0; j <= m; j += 1) {
-      if (next[j] > NEGATIVE_INFINITY / 2) best[j] = Math.max(best[j], next[j] + i);
+      if (next[j] > NEGATIVE_INFINITY / 2) {
+        bestBuffer[j] = Math.max(bestBuffer[j], next[j] + i);
+      }
     }
+    const swap = dp;
     dp = next;
+    next = swap;
   }
 
   if (result <= NEGATIVE_INFINITY / 2) return null;
@@ -177,8 +203,7 @@ function compareStrings(a: string, b: string): number {
   return 0;
 }
 
-function scoreCommand(command: PaletteCommand, query: string): number | null {
-  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+function scoreCommand(command: PaletteCommand, tokens: readonly string[]): number | null {
   if (tokens.length === 0) return 0;
 
   const detail = command.detail ?? '';
@@ -224,10 +249,13 @@ export function searchCommands(
 ): PaletteCommand[] {
   const cap = Math.min(MAX_RESULTS, Math.max(0, Math.floor(limit)));
   if (cap === 0) return [];
+  // Split once, not once per command: a 5,000-branch repo re-scores every
+  // command on each keystroke.
+  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const ranked: ScoredCommand[] = [];
   for (const command of commands) {
     if (command.disabled) continue;
-    const score = scoreCommand(command, query);
+    const score = scoreCommand(command, tokens);
     if (score === null) continue;
     ranked.push({ command, score });
   }
@@ -404,6 +432,7 @@ export function buildCommands(input: PaletteBuildInput): PaletteCommand[] {
     detail: 'Choose a repository folder',
     shortcut: hint('open', ['O'], hostKind, mod),
     keywords: ['folder', 'project'],
+    disabled: !!state.loading,
     action: { type: 'openRepo' },
   });
   push({
@@ -480,6 +509,7 @@ export function buildCommands(input: PaletteBuildInput): PaletteCommand[] {
             label: `Checkout ${branch.name}`,
             detail: branch.upstream ? `Local branch · ${branch.upstream}` : 'Local branch',
             keywords: [branch.name, 'branch', 'switch'],
+            disabled: busy,
             action: { type: 'checkout', branch: branch.name },
           },
     );
@@ -570,9 +600,13 @@ export function buildCommands(input: PaletteBuildInput): PaletteCommand[] {
   }
 
   /* ---------- Recent repositories ---------- */
+  const seenRecent = new Set<string>();
   for (const path of recentRepos) {
     const key = rootKey(path);
-    if (!key || openPaths.has(key)) continue;
+    // Dedupe spellings of the same root so the modal never gets two rows with
+    // the same `recent:${key}` React id.
+    if (!key || openPaths.has(key) || seenRecent.has(key)) continue;
+    seenRecent.add(key);
     push({
       id: `recent:${key}`,
       category: 'repo',

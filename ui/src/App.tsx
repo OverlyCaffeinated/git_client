@@ -144,7 +144,6 @@ const CENTER_MIN = 340;
 const HANDLE_WIDTH = 6;
 /* .workspace has four 1px gaps between its five tracks. */
 const GAP_TOTAL = 4;
-/** Recent repositories offered by the command palette (newest first). */
 /* Spare room for borders/rounding so the grid never overflows the viewport. */
 const LAYOUT_BUFFER = 24;
 /* Minimum space the three panes need: 200 + 6 + 340 + 6 + 300 + 4 = 856px. */
@@ -464,8 +463,11 @@ export default function App() {
   // Pure builder: guards are attached as `disabled` flags so the modal can
   // filter them with the same rules used by the visible buttons.
   const paletteCommands = useMemo(
-    () =>
-      buildCommands({
+    () => {
+      // A closed palette needs no commands: avoid rebuilding thousands of
+      // objects on every poll/loading/sync state change.
+      if (!paletteOpen) return [];
+      return buildCommands({
         snapshot,
         tabs: tabs.map((tab) => ({
           id: tab.id,
@@ -484,8 +486,10 @@ export default function App() {
           detached: !!snapshot?.head?.detached,
           historyScope,
         },
-      }),
+      });
+    },
     [
+      paletteOpen,
       snapshot,
       tabs,
       activeTabId,
@@ -1654,7 +1658,10 @@ export default function App() {
           selectTab(action.id);
           break;
         case 'openRecent':
-          void openRepoInNewTab(action.path);
+          // An empty tab would otherwise stay behind as a dangling tab; fill
+          // it instead, matching EmptyState's recent-repository behaviour.
+          if (repoPath) void openRepoInNewTab(action.path);
+          else void openRepo(action.path);
           break;
         // No backend command exists for these optional capabilities in this
         // build; the builder never emits them unless a host opts in.
@@ -1681,6 +1688,8 @@ export default function App() {
       handleOpenWorktree,
       selectTab,
       openRepoInNewTab,
+      openRepo,
+      repoPath,
     ],
   );
 
