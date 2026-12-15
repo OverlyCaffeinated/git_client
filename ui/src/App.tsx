@@ -1775,20 +1775,10 @@ export default function App() {
     mergeDialog !== null ||
     rebaseDialog !== null ||
     abortDialog ||
-    fullDiff !== null;
-    renameDialog !== null ||
-    mergeDialog !== null ||
-    rebaseDialog !== null ||
-    abortDialog ||
-    stashDropReference !== null ||
-    stashDialogOpen ||
-    tagDialogHash !== null ||
-    checkoutCommitHash !== null ||
-    resetDialogHash !== null ||
+    fullDiff !== null ||
     stashDropReference !== null ||
     stashDialogOpen ||
     patchDialog !== null ||
-    fullDiff !== null ||
     tagDialogHash !== null ||
     checkoutCommitHash !== null ||
     resetDialogHash !== null;
