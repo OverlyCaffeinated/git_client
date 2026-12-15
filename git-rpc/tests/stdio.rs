@@ -402,6 +402,158 @@ fn lazy_single_file_diff_commands_use_the_camel_case_params() {
 }
 
 #[test]
+fn compare_commands_support_two_dot_and_three_dot_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    repo.commit_file("shared.txt", "base\n");
+    let main = git(&repo.path, &["symbolic-ref", "--short", "HEAD"]);
+
+    git(&repo.path, &["checkout", "-q", "-b", "feature"]);
+    repo.commit_file("feature.txt", "feature only\n");
+    repo.write("shared.txt", "feature edit\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "feature edit"]);
+    let feature = git(&repo.path, &["rev-parse", "HEAD"]);
+
+    git(&repo.path, &["checkout", "-q", &main]);
+    repo.commit_file("main.txt", "main only\n");
+    let main_hash = git(&repo.path, &["rev-parse", "HEAD"]);
+
+    let two = assert_ok(&client.send(
+        "get_compare_files",
+        json!({ "path": path, "base": main_hash, "target": feature, "threeDot": false }),
+    ));
+    assert_eq!(two.as_array().map(Vec::len), Some(3));
+
+    let three = assert_ok(&client.send(
+        "get_compare_files",
+        json!({ "path": path, "base": main_hash, "target": feature, "threeDot": true }),
+    ));
+    assert_eq!(three.as_array().map(Vec::len), Some(2));
+    let paths: Vec<&str> = three
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|file| file["path"].as_str().expect("path"))
+        .collect();
+    assert!(paths.contains(&"feature.txt"));
+    assert!(!paths.contains(&"main.txt"));
+
+    let patch = assert_ok(&client.send(
+        "get_compare_file_diff",
+        json!({
+            "path": path,
+            "base": main_hash,
+            "target": feature,
+            "threeDot": true,
+            "filePath": "feature.txt",
+            "oldPath": null,
+        }),
+    ));
+    assert_eq!(patch["path"], "feature.txt");
+    assert_eq!(patch["status"], "added");
+
+    let all = assert_ok(&client.send(
+        "get_compare_diff",
+        json!({ "path": path, "base": main_hash, "target": feature, "threeDot": true }),
+    ));
+    assert_eq!(all.as_array().map(Vec::len), Some(2));
+}
+
+#[test]
+fn compare_renames_literal_paths_and_rejects_invalid_revisions_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    repo.write("old name.txt", "same\n");
+    repo.write("a*b.txt", "base\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "base"]);
+    let base = git(&repo.path, &["rev-parse", "HEAD"]);
+
+    std::fs::rename(repo.path.join("old name.txt"), repo.path.join("new name.txt"))
+        .expect("rename");
+    repo.write("a*b.txt", "changed\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "change"]);
+    let target = git(&repo.path, &["rev-parse", "HEAD"]);
+
+    let files = assert_ok(&client.send(
+        "get_compare_files",
+        json!({ "path": path, "base": base, "target": target, "threeDot": false }),
+    ));
+    let renamed = files
+        .as_array()
+        .expect("array")
+        .iter()
+        .find(|file| file["path"] == "new name.txt")
+        .expect("renamed file");
+    assert_eq!(renamed["status"], "renamed");
+    assert_eq!(renamed["oldPath"], "old name.txt");
+
+    let patch = assert_ok(&client.send(
+        "get_compare_file_diff",
+        json!({
+            "path": path,
+            "base": base,
+            "target": target,
+            "threeDot": false,
+            "filePath": "new name.txt",
+            "oldPath": "old name.txt",
+        }),
+    ));
+    assert_eq!(patch["path"], "new name.txt");
+    assert_eq!(patch["oldPath"], "old name.txt");
+    assert_eq!(patch["status"], "renamed");
+
+    // A glob-looking path is matched literally, not expanded as a pathspec.
+    let odd = assert_ok(&client.send(
+        "get_compare_file_diff",
+        json!({
+            "path": path,
+            "base": base,
+            "target": target,
+            "threeDot": true,
+            "filePath": "a*b.txt",
+            "oldPath": null,
+        }),
+    ));
+    assert_eq!(odd["path"], "a*b.txt");
+
+    // Invalid and injected revisions fail before reaching `git diff`.
+    let response = client.send(
+        "get_compare_files",
+        json!({ "path": path, "base": "--all", "target": target, "threeDot": false }),
+    );
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["error"]["kind"], "other");
+
+    let response = client.send(
+        "get_compare_diff",
+        json!({ "path": path, "base": base, "target": "no-such-revision", "threeDot": true }),
+    );
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["error"]["kind"], "branchNotFound");
+
+    // A revision with no matching path returns null rather than an error.
+    let missing = assert_ok(&client.send(
+        "get_compare_file_diff",
+        json!({
+            "path": path,
+            "base": base,
+            "target": target,
+            "threeDot": false,
+            "filePath": "not-there.txt",
+            "oldPath": null,
+        }),
+    ));
+    assert_eq!(missing, Value::Null);
+}
+
+#[test]
 fn pipelined_concurrent_requests_are_complete_and_correlated_by_id() {
     let repo = TempRepo::new();
     let mut client = RpcClient::spawn();

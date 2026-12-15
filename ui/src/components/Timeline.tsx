@@ -14,6 +14,20 @@ export interface TimelineProps {
   hasMoreCommits?: boolean;
   loadingMore?: boolean;
   onLoadMore?(): void;
+  /** GIT-75: compare two selected commits (base first, target second). */
+  onCompareCommits?(base: string, target: string, baseLabel: string, targetLabel: string): void;
+}
+
+interface ComparePick {
+  hash: string;
+  label: string;
+}
+
+interface CommitMenu {
+  x: number;
+  y: number;
+  hash: string;
+  label: string;
 }
 
 const OVERSCAN = 8;
@@ -53,11 +67,17 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
     hasMoreCommits = false,
     loadingMore = false,
     onLoadMore,
+    onCompareCommits,
   } = props;
 
   const scrollRef = React.useRef<HTMLDivElement | null>(null);
   const [scrollTop, setScrollTop] = React.useState(0);
   const [viewportHeight, setViewportHeight] = React.useState(600);
+  // GIT-75: an anchor and optional second commit, picked via the context menu
+  // ("Select for compare" / "Compare with <short>") or modifier-clicks.
+  const [compareAnchor, setCompareAnchor] = React.useState<ComparePick | null>(null);
+  const [compareTarget, setCompareTarget] = React.useState<ComparePick | null>(null);
+  const [menu, setMenu] = React.useState<CommitMenu | null>(null);
 
   const rows = React.useMemo(
     () => (layout && Array.isArray(layout.rows) ? layout.rows : []),
@@ -114,6 +134,54 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
     if (element) element.scrollTop = 0;
     setScrollTop(0);
   }, [repoKey]);
+
+  // A new repository discards any half-built comparison.
+  React.useEffect(() => {
+    setCompareAnchor(null);
+    setCompareTarget(null);
+    setMenu(null);
+  }, [repoKey]);
+
+  React.useEffect(() => {
+    if (!menu) return;
+    const close = () => setMenu(null);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMenu(null);
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('contextmenu', close);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('contextmenu', close);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [menu]);
+
+  const shortLabel = (hash: string): string =>
+    commitByHash.get(hash)?.shortHash ?? hash.slice(0, 7);
+
+  const launchCompare = (base: ComparePick, target: ComparePick): void => {
+    onCompareCommits?.(base.hash, target.hash, base.label, target.label);
+    clearCompare();
+  };
+
+  const pickForCompare = (hash: string): void => {
+    if (!onCompareCommits) return;
+    const pick = { hash, label: shortLabel(hash) };
+    if (!compareAnchor || compareAnchor.hash === hash) {
+      setCompareAnchor(pick);
+      setCompareTarget(null);
+      return;
+    }
+    setCompareTarget(pick);
+  };
+
+  const clearCompare = (): void => {
+    setCompareAnchor(null);
+    setCompareTarget(null);
+    setMenu(null);
+  };
 
   // Keep the selected row visible without relying on browser-level
   // scrollIntoView, which would also scroll ancestors of this pane. Only an
@@ -196,15 +264,35 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
           {visible.map((row, offset) => {
             const commit = commitByHash.get(row.hash);
             const selected = selectedHash === row.hash;
+            const isAnchor = compareAnchor?.hash === row.hash;
+            const isTarget = compareTarget?.hash === row.hash;
             return (
               <div
                 key={row.hash}
-                className={`timeline-row${selected ? ' timeline-row-selected' : ''}`}
+                className={`timeline-row${selected ? ' timeline-row-selected' : ''}${isAnchor ? ' timeline-row-compare-anchor' : ''}${isTarget ? ' timeline-row-compare-target' : ''}`}
                 role="button"
                 tabIndex={-1}
                 aria-selected={selected}
                 data-hash={row.hash}
-                onClick={() => onSelect(row.hash)}
+                onClick={(event) => {
+                  if (event.shiftKey || event.metaKey || event.ctrlKey) {
+                    event.preventDefault();
+                    pickForCompare(row.hash);
+                    return;
+                  }
+                  onSelect(row.hash);
+                }}
+                onContextMenu={(event) => {
+                  if (!onCompareCommits) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setMenu({
+                    x: event.clientX,
+                    y: event.clientY,
+                    hash: row.hash,
+                    label: shortLabel(row.hash),
+                  });
+                }}
                 style={{
                   position: 'absolute',
                   top: offset * ROW_HEIGHT,
@@ -218,7 +306,11 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
                   paddingLeft: graphWidth,
                   background: selected
                     ? 'var(--row-selected-bg, rgba(88, 166, 255, 0.14))'
-                    : undefined,
+                    : isAnchor
+                      ? 'rgba(88, 166, 255, 0.12)'
+                      : isTarget
+                        ? 'rgba(163, 113, 247, 0.14)'
+                        : undefined,
                   borderBottom: '1px solid var(--row-border, rgba(139, 148, 158, 0.1))',
                 }}
               >
@@ -315,6 +407,68 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
         </div>
       </div>
       </div>
+
+      {menu && (
+        <div
+          className="context-menu"
+          style={{
+            left: Math.max(0, Math.min(menu.x, (typeof window === 'undefined' ? 9999 : window.innerWidth) - 200)),
+            top: Math.max(0, Math.min(menu.y, (typeof window === 'undefined' ? 9999 : window.innerHeight) - 110)),
+            position: 'fixed',
+            zIndex: 50,
+          }}
+          onClick={(event) => event.stopPropagation()}
+        >
+          <div className="context-menu-title">{menu.label}</div>
+          <button
+            className="context-item"
+            type="button"
+            onClick={() => {
+              setCompareAnchor({ hash: menu.hash, label: menu.label });
+              setCompareTarget(null);
+              setMenu(null);
+            }}
+          >
+            Select for compare
+          </button>
+          {compareAnchor && compareAnchor.hash !== menu.hash && (
+            <button
+              className="context-item"
+              type="button"
+              onClick={() => launchCompare(compareAnchor, { hash: menu.hash, label: menu.label })}
+            >
+              Compare with {compareAnchor.label}
+            </button>
+          )}
+        </div>
+      )}
+
+      {compareAnchor && onCompareCommits && (
+        <div className="timeline-compare-bar">
+          <span>
+            {compareTarget
+              ? `Compare ${compareAnchor.label} → ${compareTarget.label}`
+              : `Selected ${compareAnchor.label} for compare — Shift/Cmd-click another commit`}
+          </span>
+          {compareTarget && (
+            <button
+              className="btn btn--ghost btn--small"
+              type="button"
+              onClick={() => launchCompare(compareAnchor, compareTarget)}
+            >
+              Compare 2 commits
+            </button>
+          )}
+          <button
+            className="btn btn--ghost btn--small"
+            type="button"
+            onClick={clearCompare}
+            title="Clear the comparison selection"
+          >
+            Clear
+          </button>
+        </div>
+      )}
 
       {hasMoreCommits && onLoadMore && (
         <div className="timeline-footer">

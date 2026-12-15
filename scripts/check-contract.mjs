@@ -210,6 +210,19 @@ for (const [method, key] of [
   ['get_commit_files', 'hash'],
   ['get_commit_file_diff', 'filePath'],
   ['get_commit_file_diff', 'oldPath'],
+  // GIT-75: both comparison revisions, the three-dot flag and the optional
+  // old path (for renames) must use identical camelCase keys on all hosts.
+  ['get_compare_files', 'base'],
+  ['get_compare_files', 'target'],
+  ['get_compare_files', 'threeDot'],
+  ['get_compare_file_diff', 'base'],
+  ['get_compare_file_diff', 'target'],
+  ['get_compare_file_diff', 'threeDot'],
+  ['get_compare_file_diff', 'filePath'],
+  ['get_compare_file_diff', 'oldPath'],
+  ['get_compare_diff', 'base'],
+  ['get_compare_diff', 'target'],
+  ['get_compare_diff', 'threeDot'],
   ['get_working_file_diff', 'filePath'],
   ['get_working_file_diff', 'oldPath'],
   // GIT-69: discard keeps tracked restores and untracked deletions separate.

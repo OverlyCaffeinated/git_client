@@ -74,6 +74,22 @@ impl GitRepo {
     /// Diff between two tree-ish expressions (e.g. "HEAD" vs "INDEX"/"WORKTREE",
     /// or "<parent>" vs "<commit>").
     pub fn diff_between(&self, from: &str, to: &str) -> Result<Vec<FileDiff>>;
+
+    /// GIT-75: lazy comparison of any two commits/branches. Both revisions are
+    /// resolved through `resolve_commit` (full OIDs, never raw user strings).
+    /// `three_dot = true` diffs `merge-base(base, target)..target` and falls
+    /// back to `base` when histories are unrelated; `false` diffs the trees
+    /// directly. The three methods mirror the GIT-64 commit-diff pattern:
+    pub fn get_compare_files(
+        &self, base: &str, target: &str, three_dot: bool
+    ) -> Result<Vec<FileDiffSummary>>;
+    pub fn get_compare_file_diff(
+        &self, base: &str, target: &str, three_dot: bool,
+        file_path: &str, old_path: Option<&str>
+    ) -> Result<Option<FileDiff>>;
+    pub fn get_compare_diff(
+        &self, base: &str, target: &str, three_dot: bool
+    ) -> Result<Vec<FileDiff>>;
 }
 ```
 Run `git diff --no-color --find-renames --full-index <from> <to>` with
@@ -180,6 +196,9 @@ history/ref/sync mutations return `void` and the UI performs a single scoped
 `get_commit_detail(path, hash)`, `get_branch_delete_info(path, name)`,
 `get_commit_diff(path, hash)`, `get_commit_files(path, hash)`,
 `get_commit_file_diff(path, hash, filePath, oldPath)`,
+`get_compare_files(path, base, target, threeDot)`,
+`get_compare_file_diff(path, base, target, threeDot, filePath, oldPath)`,
+`get_compare_diff(path, base, target, threeDot)`,
 `get_working_diff(path, staged)`,
 `get_working_file_diff(path, staged, filePath, oldPath)`,
 `checkout_branch(path, name)`, `create_branch(path, opts)`,
@@ -462,7 +481,7 @@ spec: no `jsonrpc` version field, no `error.code`/`error.message` object, no
 notifications, and no batch requests. See `docs/adr/0002-dual-host-vscode.md`
 for the decision and rationale.
 
-### Command registry (all 26, names and params from `ui/src/api.ts`)
+### Command registry (all 29, names and params from `ui/src/api.ts`)
 
 | `method` | JS export (`ui/src/api.ts`) | `params` keys (camelCase) | `result` |
 | --- | --- | --- | --- |
@@ -474,6 +493,9 @@ for the decision and rationale.
 | `get_commit_diff` | `getCommitDiff` | `path`, `hash` | `FileDiff[]` |
 | `get_commit_files` | `getCommitFiles` | `path`, `hash` | `FileDiffSummary[]` |
 | `get_commit_file_diff` | `getCommitFileDiff` | `path`, `hash`, `filePath`, `oldPath` | `FileDiff \| null` |
+| `get_compare_files` | `getCompareFiles` | `path`, `base`, `target`, `threeDot` | `FileDiffSummary[]` |
+| `get_compare_file_diff` | `getCompareFileDiff` | `path`, `base`, `target`, `threeDot`, `filePath`, `oldPath` | `FileDiff \| null` |
+| `get_compare_diff` | `getCompareDiff` | `path`, `base`, `target`, `threeDot` | `FileDiff[]` |
 | `get_working_diff` | `getWorkingDiff` | `path`, `staged` | `FileDiff[]` |
 | `get_working_file_diff` | `getWorkingFileDiff` | `path`, `staged`, `filePath`, `oldPath` | `FileDiff \| null` |
 | `get_history_page` | `getHistoryPage` | `path`, `opts` | `HistoryPage` |

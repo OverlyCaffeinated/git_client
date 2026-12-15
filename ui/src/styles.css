@@ -870,6 +870,20 @@ body.is-resizing * {
   color: var(--text-dim);
   font-size: 11px;
 }
+.timeline-compare-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  padding: 6px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-elevated, var(--bg-panel));
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.timeline-compare-bar span { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.timeline-row-compare-anchor { box-shadow: inset 2px 0 0 var(--accent, #58a6ff); }
+.timeline-row-compare-target { box-shadow: inset 2px 0 0 var(--purple, #a371f7); }
 .commit-row,
 .commit-item {
   display: flex;
@@ -1331,6 +1345,35 @@ body.is-resizing * {
   font-size: 10.5px;
   color: var(--text-dim);
 }
+.full-diff-compare-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-surface, rgba(255, 255, 255, 0.03));
+}
+.compare-mode,
+.compare-swap {
+  padding: 4px 9px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.compare-mode:hover,
+.compare-swap:hover { color: var(--text); background: var(--bg-row-hover); }
+.compare-mode.is-active {
+  border-color: var(--border-strong);
+  background: var(--accent-soft, rgba(88, 166, 255, 0.16));
+  color: var(--accent, #58a6ff);
+}
+.compare-swap { font-size: 14px; line-height: 1; }
 .full-diff-stats {
   display: flex;
   align-items: center;

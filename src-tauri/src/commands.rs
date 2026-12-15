@@ -171,6 +171,46 @@ pub async fn get_commit_file_diff(
     blocking(move || repo(&path)?.commit_file_diff(&hash, &file_path, old_path.as_deref())).await
 }
 
+// --- GIT-75: compare two commits/branches (same lazy pattern as GIT-64) -----
+
+/// Lightweight changed-file list for a comparison; no hunks are generated.
+#[tauri::command]
+pub async fn get_compare_files(
+    path: String,
+    base: String,
+    target: String,
+    three_dot: bool,
+) -> Result<Vec<FileDiffSummary>> {
+    blocking(move || repo(&path)?.get_compare_files(&base, &target, three_dot)).await
+}
+
+/// One file's patch from a comparison; `oldPath` is supplied for renames.
+#[tauri::command]
+pub async fn get_compare_file_diff(
+    path: String,
+    base: String,
+    target: String,
+    three_dot: bool,
+    file_path: String,
+    old_path: Option<String>,
+) -> Result<Option<FileDiff>> {
+    blocking(move || {
+        repo(&path)?.get_compare_file_diff(&base, &target, three_dot, &file_path, old_path.as_deref())
+    })
+    .await
+}
+
+/// Capped full diff for a comparison ("All files").
+#[tauri::command]
+pub async fn get_compare_diff(
+    path: String,
+    base: String,
+    target: String,
+    three_dot: bool,
+) -> Result<Vec<FileDiff>> {
+    blocking(move || repo(&path)?.get_compare_diff(&base, &target, three_dot)).await
+}
+
 #[tauri::command]
 pub async fn get_working_diff(path: String, staged: bool) -> Result<Vec<FileDiff>> {
     blocking(move || repo(&path)?.working_diff(staged)).await
