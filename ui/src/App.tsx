@@ -264,6 +264,9 @@ export default function App() {
     hasMoreCommits,
     loadingMore,
     loadMore,
+    searchFilter,
+    setSearchFilter,
+    clearSearchFilter,
     refresh,
     refreshTab,
     applyStatus,
@@ -293,6 +296,8 @@ export default function App() {
   );
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  /** Focus target for the commit-search shortcut (GIT-73). */
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const [focusCommitSummary, setFocusCommitSummary] = useState(false);
   const [branchDialogOpen, setBranchDialogOpen] = useState(false);
   const [branchStartPoint, setBranchStartPoint] = useState<string | null | undefined>(undefined);
@@ -1208,9 +1213,17 @@ export default function App() {
         : { kind: 'working', repoPath, staged: fullDiff.staged }
       : null;
 
+  const focusCommitSearch = useCallback(() => {
+    const input = searchInputRef.current;
+    if (!input) return;
+    input.focus();
+    input.select();
+  }, []);
+
   useShortcuts(
     {
       enabled: !modalsOpen,
+      onSearch: focusCommitSearch,
       onOpen: handleOpen,
       onRefresh: handleRefresh,
       onNewBranch: handleNewBranch,
@@ -1287,6 +1300,7 @@ export default function App() {
           {/* Timeline embeds GraphCanvas and owns its own scroll container. */}
           <main className="pane center-pane">
             <Timeline
+              key={activeTabId}
               snapshot={snapshot}
               layout={layout}
               selectedHash={selectedHash}
@@ -1296,6 +1310,18 @@ export default function App() {
               hasMoreCommits={hasMoreCommits}
               loadingMore={loadingMore}
               onLoadMore={handleLoadMore}
+              searchFilter={searchFilter}
+              onSearchFilterChange={setSearchFilter}
+              onClearSearch={clearSearchFilter}
+              searching={
+                loading &&
+                Boolean(
+                  searchFilter.query.trim() ||
+                    searchFilter.author.trim() ||
+                    searchFilter.path.trim(),
+                )
+              }
+              searchInputRef={searchInputRef}
             />
           </main>
 

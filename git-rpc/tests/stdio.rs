@@ -493,6 +493,39 @@ fn commit_with_message(repo: &TempRepo, file: &str, message: &str) -> String {
     git(&repo.path, &["rev-parse", "HEAD"])
 }
 
+/// Commit with a custom author identity for author-filter tests.
+fn commit_with_author(
+    repo: &TempRepo,
+    file: &str,
+    message: &str,
+    author: &str,
+    email: &str,
+) -> String {
+    repo.write(file, "content\n");
+    git(&repo.path, &["add", "-A"]);
+    let output = Command::new("git")
+        .current_dir(repo.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", author)
+        .env("GIT_AUTHOR_EMAIL", email)
+        .env("GIT_COMMITTER_NAME", "RPC Test")
+        .env("GIT_COMMITTER_EMAIL", "rpc@example.com")
+        .args(["commit", "-q", "-m", message])
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "commit failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    git(&repo.path, &["rev-parse", "HEAD"])
+}
+
+fn history_page(client: &mut RpcClient, path: &str, opts: Value) -> Value {
+    assert_ok(&client.send("get_history_page", json!({ "path": path, "opts": opts })))
+}
+
 #[test]
 fn history_page_scopes_and_paginates_over_stdio() {
     let repo = TempRepo::new();
@@ -811,6 +844,118 @@ fn discard_files_handles_odd_filenames_over_stdio() {
     for name in &untracked {
         assert!(!repo.path.join(name).exists(), "untracked {name:?} survives");
     }
+}
+
+#[test]
+fn history_search_message_author_and_sha_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    let first = commit_with_message(&repo, "a.txt", "Fix [GIT-60] performance");
+    let _ada = commit_with_author(
+        &repo,
+        "b.txt",
+        "Ada authored this",
+        "Ada Lovelace",
+        "ada@example.com",
+    );
+    commit_with_message(&repo, "c.txt", "unrelated work");
+
+    let grep = history_page(&mut client, path, json!({ "query": "[GIT-60]" }));
+    let commits = grep["commits"].as_array().expect("commits");
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0]["subject"], "Fix [GIT-60] performance");
+
+    // Fixed strings + ignore-case: the bracketed ticket id matches literally.
+    let lower = history_page(&mut client, path, json!({ "query": "fix [git-60]" }));
+    assert_eq!(lower["commits"].as_array().map(Vec::len), Some(1));
+
+    // Full hash and an abbreviated prefix both resolve to the exact commit.
+    for needle in [first.as_str(), &first[..8]] {
+        let page = history_page(&mut client, path, json!({ "query": needle }));
+        assert_eq!(page["commits"].as_array().map(Vec::len), Some(1), "{needle}");
+        assert_eq!(page["commits"][0]["hash"], first);
+        assert_eq!(page["hasMore"], false);
+    }
+
+    let author = history_page(&mut client, path, json!({ "author": "ADA" }));
+    assert_eq!(author["commits"].as_array().map(Vec::len), Some(1));
+    assert_eq!(author["commits"][0]["authorName"], "Ada Lovelace");
+
+    // Filters combine, and flag-shaped values stay plain text.
+    let both = history_page(
+        &mut client,
+        path,
+        json!({ "query": "Fix [GIT-60]", "author": "ada" }),
+    );
+    assert_eq!(both["commits"].as_array().map(Vec::len), Some(0));
+    let injected = history_page(&mut client, path, json!({ "query": "--all" }));
+    assert_eq!(injected["commits"].as_array().map(Vec::len), Some(0));
+    assert_eq!(injected["scope"], "currentBranch");
+}
+
+#[test]
+fn history_search_path_filter_and_pagination_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    commit_with_message(&repo, "a.txt", "first work");
+    commit_with_message(&repo, "src/main.rs", "second work");
+    commit_with_message(&repo, "--odd.txt", "third work");
+    commit_with_message(&repo, "*.txt", "fourth work");
+    commit_with_message(&repo, "z.txt", "unrelated");
+
+    let src = history_page(&mut client, path, json!({ "pathFilter": "src" }));
+    assert_eq!(src["commits"].as_array().map(Vec::len), Some(1));
+    assert_eq!(src["commits"][0]["subject"], "second work");
+
+    let dashed = history_page(&mut client, path, json!({ "pathFilter": "--odd.txt" }));
+    assert_eq!(dashed["commits"].as_array().map(Vec::len), Some(1));
+    assert_eq!(dashed["commits"][0]["subject"], "third work");
+
+    let glob = history_page(&mut client, path, json!({ "pathFilter": "*.txt" }));
+    assert_eq!(glob["commits"].as_array().map(Vec::len), Some(1));
+    assert_eq!(glob["commits"][0]["subject"], "fourth work");
+
+    let first_page = history_page(
+        &mut client,
+        path,
+        json!({ "query": "work", "limit": 2 }),
+    );
+    assert_eq!(first_page["commits"].as_array().map(Vec::len), Some(2));
+    assert_eq!(first_page["hasMore"], true);
+    assert_eq!(first_page["anchor"].is_string(), true);
+
+    let last_page = history_page(
+        &mut client,
+        path,
+        json!({ "query": "work", "limit": 2, "skip": 2 }),
+    );
+    assert_eq!(last_page["commits"].as_array().map(Vec::len), Some(2));
+    assert_eq!(last_page["hasMore"], false);
+
+    // Snapshots carry the filter too: the UI's first search page is a snapshot,
+    // and switching scopes must re-run the same query.
+    let snapshot = assert_ok(&client.send(
+        "get_snapshot",
+        json!({
+            "path": path,
+            "opts": { "query": "work", "includeStatus": false }
+        }),
+    ));
+    assert_eq!(snapshot["commits"].as_array().map(Vec::len), Some(4));
+    assert_eq!(snapshot["status"], Value::Null);
+
+    let all = history_page(
+        &mut client,
+        path,
+        json!({ "query": "work", "scope": "allRefs" }),
+    );
+    assert_eq!(all["commits"].as_array().map(Vec::len), Some(4));
+    assert_eq!(all["scope"], "allRefs");
+    assert_eq!(all["anchor"], Value::Null);
 }
 
 #[test]

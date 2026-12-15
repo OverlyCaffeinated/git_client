@@ -6,7 +6,8 @@
 //! line-based format.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
 use crate::error::Result;
 use crate::model::{CommitSummary, Decoration, HistoryOptions, HistoryPage, HistoryScope};
@@ -22,6 +23,93 @@ const LOG_FORMAT: &str = "--format=%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%cn%x1f%
 /// the UI as a bogus commit.
 fn looks_like_hash(value: &str) -> bool {
     value.len() >= 7 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Git accepts abbreviated object names from four hex digits up to a full OID.
+fn looks_like_hex_rev(value: &str) -> bool {
+    (4..=40).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A query must be at least this long before it is treated as an exact SHA
+/// lookup. Shorter all-hex words (`dead`, `added`, `cafe`, `facade`, ...) are
+/// far more likely to be message text and must keep grepping messages (GIT-73).
+/// Short SHAs shown by `git log --oneline`, the Timeline and the UI's Copy
+/// Short SHA action are 7 characters, so accept that as the minimum exact
+/// lookup length (4–6 char hex words stay literal message greps).
+const MIN_SHA_QUERY_LEN: usize = 7;
+
+/// Filter values are always appended as a single `--<opt>=<value>` argument (or
+/// after a `--` separator for paths). Trimming whitespace and stripping control
+/// characters keeps an empty/whitespace input from adding a meaningless option
+/// while still honouring text pasted with newlines or tabs (GIT-73).
+fn clean_filter(value: Option<&String>) -> Option<String> {
+    let cleaned: String = value?
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect();
+    let cleaned = cleaned.trim().to_string();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Whether a path filter is lexically inside the repository. A path typed
+/// mid-keystroke can be absolute (`/tmp/file`) or escape via `..` (`../foo`);
+/// git rejects those with exit 128. Treat them as "no matches" so a debounced
+/// keystroke does not surface an error toast (GIT-73).
+fn path_filter_in_repo(root: &Path, value: &str) -> bool {
+    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let candidate = Path::new(value);
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        canonical_root.join(candidate)
+    };
+    // Lexically normalize `.`/`..` without touching the filesystem, keeping the
+    // root component so the result stays absolute and comparable with `root`.
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::RootDir | Component::Prefix(_) => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized.starts_with(&canonical_root)
+}
+
+/// Whether a resolved SHA is reachable in the active scope. An exact lookup
+/// must never surface a commit outside the scope (a dangling commit under
+/// all-refs, or an off-branch commit), and must never hide literal message
+/// matches for a hex-looking word (GIT-73).
+fn sha_in_scope(root: &Path, hash: &str, scope: HistoryScope, tip: Option<&str>) -> Result<bool> {
+    match scope {
+        HistoryScope::CurrentBranch => Ok(run_git_checked(
+            root,
+            ["merge-base", "--is-ancestor", hash, tip.unwrap_or("HEAD")],
+        )?
+        .status
+        .success()),
+        HistoryScope::AllRefs => {
+            let contains = format!("--contains={hash}");
+            let refs = run_git_checked(
+                root,
+                ["for-each-ref", contains.as_str(), "--format=%(refname)"],
+            )?;
+            if refs.status.success()
+                && String::from_utf8_lossy(&refs.stdout).lines().next().is_some()
+            {
+                return Ok(true);
+            }
+            // `--all` also includes HEAD, which may be detached and unlabelled.
+            Ok(
+                run_git_checked(root, ["merge-base", "--is-ancestor", hash, "HEAD"])?
+                    .status
+                    .success(),
+            )
+        }
+    }
 }
 
 /// Resolve any rev (full hash, ref name, `HEAD`) to a commit OID without
@@ -193,28 +281,87 @@ impl GitRepo {
             HistoryScope::AllRefs => None,
         };
 
-        let output = match scope {
-            HistoryScope::AllRefs => run_git(
-                root,
-                [
-                    "log",
-                    "--all",
-                    count_arg.as_str(),
-                    skip_arg.as_str(),
-                    LOG_FORMAT,
-                ],
-            )?,
-            HistoryScope::CurrentBranch => run_git(
-                root,
-                [
-                    "log",
-                    anchor.as_deref().unwrap_or("HEAD"),
-                    count_arg.as_str(),
-                    skip_arg.as_str(),
-                    LOG_FORMAT,
-                ],
-            )?,
-        };
+        // GIT-73: a hex query that resolves to a real commit is an exact lookup
+        // rather than a message grep. Everything else is a literal,
+        // case-insensitive message pattern; both forms are passed with `=` so a
+        // value beginning with `-` can never be parsed as another git option.
+        let query = clean_filter(opts.query.as_ref());
+        let author = clean_filter(opts.author.as_ref());
+        let path_filter = clean_filter(opts.path_filter.as_ref());
+
+        // A path outside the repository is a normal intermediate keystroke, not
+        // a git failure: report no matches instead of an error toast.
+        if path_filter
+            .as_deref()
+            .is_some_and(|value| !path_filter_in_repo(root, value))
+        {
+            return Ok((Vec::new(), false, anchor, Some(head_hash)));
+        }
+
+        // Only a long enough hex prefix is an exact SHA lookup; short hex words
+        // stay literal, case-insensitive message patterns.
+        let mut sha_match = query
+            .as_deref()
+            .filter(|value| value.len() >= MIN_SHA_QUERY_LEN && looks_like_hex_rev(value))
+            .and_then(|value| resolve_commit(root, value));
+
+        // An exact hash still respects the active scope. If the resolved commit
+        // is not reachable here, fall back to `--grep` so message matches for
+        // the hex word are not hidden (off-branch, dangling or all-refs cases).
+        if let Some(hash) = sha_match.as_deref() {
+            if !sha_in_scope(root, hash, scope, anchor.as_deref())? {
+                sha_match = None;
+            }
+        }
+
+        // An exact hash resolves to at most one commit, so `skip` beyond the
+        // first item is an empty page. Handled here because `--max-count` makes
+        // some git versions ignore `--no-walk` and walk the ancestors instead.
+        if sha_match.is_some() && skip > 0 {
+            return Ok((Vec::new(), false, anchor, Some(head_hash)));
+        }
+
+        // `--literal-pathspecs` is a global option, so it must precede `log`.
+        // All other options precede the `--` separator; the path comes after it
+        // so leading dashes and glob characters stay literal.
+        let mut args: Vec<String> = Vec::with_capacity(12);
+        if path_filter.is_some() {
+            args.push("--literal-pathspecs".to_string());
+        }
+        args.push("log".to_string());
+        if let Some(hash) = sha_match.as_deref() {
+            // With no `--max-count`, `--no-walk` emits exactly the one commit.
+            args.push("--no-walk".to_string());
+            args.push(hash.to_string());
+        } else {
+            match scope {
+                HistoryScope::AllRefs => args.push("--all".to_string()),
+                HistoryScope::CurrentBranch => {
+                    args.push(anchor.as_deref().unwrap_or("HEAD").to_string());
+                }
+            }
+            args.push(count_arg);
+            args.push(skip_arg);
+        }
+        if (query.is_some() && sha_match.is_none()) || author.is_some() {
+            args.push("--fixed-strings".to_string());
+            args.push("--regexp-ignore-case".to_string());
+        }
+        if sha_match.is_none() {
+            if let Some(value) = query {
+                args.push(format!("--grep={value}"));
+            }
+        }
+        if let Some(value) = author {
+            args.push(format!("--author={value}"));
+        }
+        args.push(LOG_FORMAT.to_string());
+        if let Some(value) = path_filter {
+            args.push("--".to_string());
+            args.push(value.to_string());
+        }
+
+        let output = run_git(root, &args)?;
 
         let mut commits = parse_log_records(&output.stdout);
         let has_more = commits.len() > limit;
@@ -272,6 +419,7 @@ impl GitRepo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::SnapshotOptions;
     use crate::util::short_hash;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -360,6 +508,32 @@ mod tests {
 
     fn commit_file(repo: &Path, file: &str, message: &str) -> String {
         commit_with(repo, file, &["-m", message])
+    }
+
+    /// Like `commit_file`, but with a custom identity for author-filter tests.
+    fn commit_as(repo: &Path, file: &str, message: &str, name: &str, email: &str) -> String {
+        fs::write(repo.join(file), format!("{file}\n")).expect("failed to write file");
+        git_ok(repo, &["add", "--", file]);
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["commit", "-q", "-m", message])
+            .env("GIT_AUTHOR_NAME", name)
+            .env("GIT_AUTHOR_EMAIL", email)
+            .env("GIT_COMMITTER_NAME", "Test Committer")
+            .env("GIT_COMMITTER_EMAIL", "committer@example.com")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .output()
+            .expect("failed to launch git");
+        assert!(
+            output.status.success(),
+            "commit failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        git_ok(repo, &["rev-parse", "HEAD"])
     }
 
     #[test]
@@ -911,5 +1085,423 @@ mod tests {
                 "full for-each-ref restricted to {prefix}: {full_pass:?}"
             );
         }
+    }
+
+    // GIT-73: message search is a literal, case-insensitive grep. Regex
+    // metacharacters (e.g. `[GIT-60]`) must match themselves, and a value that
+    // looks like a flag must be treated as text rather than parsed as an option.
+    #[test]
+    fn walk_history_page_query_grep_is_literal_and_case_insensitive() {
+        let repo = init("grep");
+        commit_file(&repo.path, "a.txt", "Fix [GIT-60] performance");
+        let other = commit_file(&repo.path, "b.txt", "unrelated change");
+        let git_repo = repo.git_repo();
+
+        let exact = git_repo
+            .walk_history_page(&HistoryOptions {
+                query: Some("[GIT-60]".into()),
+                ..Default::default()
+            })
+            .expect("literal grep");
+        assert_eq!(exact.commits.len(), 1);
+        assert_eq!(exact.commits[0].subject, "Fix [GIT-60] performance");
+
+        let insensitive = git_repo
+            .walk_history_page(&HistoryOptions {
+                query: Some("fix [git-60]".into()),
+                ..Default::default()
+            })
+            .expect("case-insensitive grep");
+        assert_eq!(insensitive.commits.len(), 1);
+        assert_eq!(insensitive.commits[0].subject, "Fix [GIT-60] performance");
+
+        // `--grep=--all` is one argument; git cannot interpret it as `--all`.
+        let injected = git_repo
+            .walk_history_page(&HistoryOptions {
+                query: Some("--all".into()),
+                ..Default::default()
+            })
+            .expect("flag-shaped query must not error");
+        assert!(injected.commits.is_empty());
+        assert_eq!(injected.scope, HistoryScope::CurrentBranch);
+
+        // An unresolvable hex-looking query is just a literal message pattern.
+        let hex_text = git_repo
+            .walk_history_page(&HistoryOptions {
+                query: Some("deadbeef".into()),
+                ..Default::default()
+            })
+            .expect("hex-like text grep");
+        assert!(hex_text.commits.is_empty());
+        assert_eq!(
+            git_repo
+                .walk_history_page(&HistoryOptions::default())
+                .expect("unfiltered")
+                .commits[0]
+                .hash,
+            other,
+            "unfiltered search still returns the newest commit"
+        );
+    }
+
+    #[test]
+    fn walk_history_page_query_lookup_by_commit_hash() {
+        let repo = init("sha-search");
+        let first = commit_file(&repo.path, "a.txt", "first");
+        let second = commit_file(&repo.path, "b.txt", "second");
+        git_ok(&repo.path, &["checkout", "-q", "-b", "side"]);
+        let side = commit_file(&repo.path, "side.txt", "side only");
+        git_ok(&repo.path, &["checkout", "-q", "main"]);
+        let git_repo = repo.git_repo();
+
+        for needle in [second.as_str(), &second[..8], &second[..7]] {
+            let page = git_repo
+                .walk_history_page(&HistoryOptions {
+                    query: Some(needle.to_string()),
+                    ..Default::default()
+                })
+                .expect("sha lookup");
+            assert_eq!(page.commits.len(), 1, "query {needle}");
+            assert_eq!(page.commits[0].hash, second);
+            assert!(!page.has_more);
+        }
+
+        // A commit off HEAD is invisible on the current branch, findable with
+        // the all-refs scope, and the returned anchor/scope stay consistent.
+        let current = git_repo
+            .walk_history_page(&HistoryOptions {
+                query: Some(side[..8].to_string()),
+                ..Default::default()
+            })
+            .expect("off-branch sha on current branch");
+        assert!(current.commits.is_empty());
+
+        let all = git_repo
+            .walk_history_page(&HistoryOptions {
+                query: Some(side[..8].to_string()),
+                scope: Some(HistoryScope::AllRefs),
+                ..Default::default()
+            })
+            .expect("off-branch sha across refs");
+        assert_eq!(all.commits.len(), 1);
+        assert_eq!(all.commits[0].hash, side);
+        assert_eq!(all.scope, HistoryScope::AllRefs);
+        assert_eq!(all.anchor, None);
+
+        // Skipping past the one exact match yields an empty page, not an error.
+        let skipped = git_repo
+            .walk_history_page(&HistoryOptions {
+                query: Some(first[..8].to_string()),
+                skip: Some(1),
+                ..Default::default()
+            })
+            .expect("sha lookup with skip");
+        assert!(skipped.commits.is_empty());
+        assert!(!skipped.has_more);
+    }
+
+    #[test]
+    fn walk_history_page_short_hex_words_stay_message_greps() {
+        let repo = init("hex-words");
+        commit_file(&repo.path, "a.txt", "Remove dead code");
+        commit_file(&repo.path, "b.txt", "refactor the facade pattern");
+        let git_repo = repo.git_repo();
+
+        // `dead` (4) and `facade` (6) are ordinary English words that happen to
+        // be valid hex. They must never be treated as commit hash lookups.
+        let dead = git_repo
+            .walk_history_page(&HistoryOptions {
+                query: Some("dead".into()),
+                ..Default::default()
+            })
+            .expect("short hex word grep");
+        assert_eq!(dead.commits.len(), 1);
+        assert_eq!(dead.commits[0].subject, "Remove dead code");
+
+        let facade = git_repo
+            .walk_history_page(&HistoryOptions {
+                query: Some("facade".into()),
+                ..Default::default()
+            })
+            .expect("six-char hex word grep");
+        assert_eq!(facade.commits.len(), 1);
+        assert_eq!(facade.commits[0].subject, "refactor the facade pattern");
+    }
+
+    #[test]
+    fn walk_history_page_hex_query_out_of_scope_falls_back_to_grep() {
+        let repo = init("hex-fallback");
+        commit_file(&repo.path, "a.txt", "base");
+        git_ok(&repo.path, &["checkout", "-q", "-b", "side"]);
+        let side = commit_file(&repo.path, "side.txt", "side only");
+        git_ok(&repo.path, &["checkout", "-q", "main"]);
+        let prefix = &side[..8];
+        let expected = format!("reference {prefix} in the message");
+        let head = commit_file(&repo.path, "b.txt", &expected);
+        let git_repo = repo.git_repo();
+
+        // The SHA resolves, but it is off HEAD: the exact lookup is discarded
+        // and the query greps messages instead of returning zero results.
+        let current = git_repo
+            .walk_history_page(&HistoryOptions {
+                query: Some(prefix.to_string()),
+                ..Default::default()
+            })
+            .expect("off-scope hex query");
+        assert_eq!(current.commits.len(), 1);
+        assert_eq!(current.commits[0].hash, head);
+        assert_eq!(current.commits[0].subject, expected);
+
+        // Across refs the commit is in scope, so the exact SHA still wins.
+        let all = git_repo
+            .walk_history_page(&HistoryOptions {
+                query: Some(prefix.to_string()),
+                scope: Some(HistoryScope::AllRefs),
+                ..Default::default()
+            })
+            .expect("hex query across refs");
+        assert!(all.commits.iter().any(|commit| commit.hash == side));
+    }
+
+    #[test]
+    fn walk_history_page_outside_repo_path_filter_is_empty_not_error() {
+        let repo = init("outside-path");
+        commit_file(&repo.path, "a.txt", "a commit");
+        let git_repo = repo.git_repo();
+
+        // Every one of these makes `git log -- <path>` exit 128; while typing,
+        // they must read as "no matches" rather than surface an error toast.
+        for value in ["../outside", "/tmp/definitely-not-in-repo", "a.txt/../.."] {
+            let page = git_repo
+                .walk_history_page(&HistoryOptions {
+                    path_filter: Some(value.into()),
+                    ..Default::default()
+                })
+                .expect("outside path must not error");
+            assert!(page.commits.is_empty(), "path {value}");
+        }
+
+        let inside = git_repo
+            .walk_history_page(&HistoryOptions {
+                path_filter: Some("a.txt".into()),
+                ..Default::default()
+            })
+            .expect("in-repo path");
+        assert_eq!(inside.commits.len(), 1);
+    }
+
+    #[test]
+    fn walk_history_page_filters_trim_and_keep_pasted_text() {
+        let repo = init("filter-clean");
+        commit_file(&repo.path, "a.txt", "Fix the parser");
+        let git_repo = repo.git_repo();
+
+        // Whitespace-only input is no filter at all, so the full history shows.
+        for value in ["   ", "\t\n", " \u{000b} "] {
+            let page = git_repo
+                .walk_history_page(&HistoryOptions {
+                    query: Some(value.into()),
+                    ..Default::default()
+                })
+                .expect("whitespace-only query");
+            assert_eq!(page.commits.len(), 1, "query {value:?}");
+        }
+
+        // A pasted value ending in a newline still matches the intended word.
+        let pasted = git_repo
+            .walk_history_page(&HistoryOptions {
+                query: Some("parser\n".into()),
+                ..Default::default()
+            })
+            .expect("pasted query");
+        assert_eq!(pasted.commits.len(), 1);
+    }
+
+    #[test]
+    fn walk_history_page_author_filter_is_literal_and_case_insensitive() {
+        let repo = init("author");
+        commit_as(
+            &repo.path,
+            "a.txt",
+            "from ada",
+            "Ada Lovelace",
+            "ada@example.com",
+        );
+        commit_as(
+            &repo.path,
+            "b.txt",
+            "from grace",
+            "Grace Hopper",
+            "grace@example.com",
+        );
+        let git_repo = repo.git_repo();
+
+        let ada = git_repo
+            .walk_history_page(&HistoryOptions {
+                author: Some("ADA".into()),
+                ..Default::default()
+            })
+            .expect("author filter");
+        assert_eq!(ada.commits.len(), 1);
+        assert_eq!(ada.commits[0].author_name, "Ada Lovelace");
+
+        let combined = git_repo
+            .walk_history_page(&HistoryOptions {
+                author: Some("grace".into()),
+                query: Some("from ada".into()),
+                ..Default::default()
+            })
+            .expect("author + query");
+        assert!(combined.commits.is_empty(), "filters must be ANDed");
+
+        let injected = git_repo
+            .walk_history_page(&HistoryOptions {
+                author: Some("--all".into()),
+                ..Default::default()
+            })
+            .expect("flag-shaped author must not error");
+        assert!(injected.commits.is_empty());
+    }
+
+    #[test]
+    fn walk_history_page_path_filter_is_literal_and_handles_dashes_and_globs() {
+        let repo = init("paths");
+        fs::create_dir_all(repo.path.join("src")).expect("create src dir");
+        fs::create_dir_all(repo.path.join("feature")).expect("create feature dir");
+        let src = commit_file(&repo.path, "src/main.rs", "src work");
+        let dashed = commit_file(&repo.path, "-leading-dash.txt", "dash work");
+        let bracket = commit_file(&repo.path, "feature/[x].txt", "bracket work");
+        let star = commit_file(&repo.path, "*.txt", "star work");
+        let notes = commit_file(&repo.path, "notes.txt", "notes work");
+        let git_repo = repo.git_repo();
+
+        let expect_only = |opts: HistoryOptions, expected: &str| {
+            let page = git_repo.walk_history_page(&opts).expect("path filter");
+            assert_eq!(
+                page.commits.len(),
+                1,
+                "expected one match for {:?}: {:?}",
+                opts.path_filter,
+                page.commits
+            );
+            assert_eq!(page.commits[0].hash, expected);
+        };
+
+        expect_only(
+            HistoryOptions {
+                path_filter: Some("src".into()),
+                ..Default::default()
+            },
+            &src,
+        );
+        expect_only(
+            HistoryOptions {
+                path_filter: Some("-leading-dash.txt".into()),
+                ..Default::default()
+            },
+            &dashed,
+        );
+        expect_only(
+            HistoryOptions {
+                path_filter: Some("feature/[x].txt".into()),
+                ..Default::default()
+            },
+            &bracket,
+        );
+        expect_only(
+            HistoryOptions {
+                path_filter: Some("*.txt".into()),
+                ..Default::default()
+            },
+            &star,
+        );
+        expect_only(
+            HistoryOptions {
+                path_filter: Some("notes.txt".into()),
+                ..Default::default()
+            },
+            &notes,
+        );
+
+        // A blank/flag-shaped path is ignored rather than passed to git.
+        let blank = git_repo
+            .walk_history_page(&HistoryOptions {
+                path_filter: Some("   ".into()),
+                ..Default::default()
+            })
+            .expect("blank path filter");
+        assert_eq!(blank.commits.len(), 5);
+    }
+
+    #[test]
+    fn walk_history_page_filters_paginate_and_keep_paging_metadata() {
+        let repo = init("filter-pages");
+        commit_file(&repo.path, "a.txt", "ticket-42 one");
+        commit_file(&repo.path, "b.txt", "other");
+        commit_file(&repo.path, "c.txt", "ticket-42 two");
+        commit_file(&repo.path, "d.txt", "ticket-42 three");
+        let tip = commit_file(&repo.path, "e.txt", "ticket-42 four");
+        let git_repo = repo.git_repo();
+
+        let first = git_repo
+            .walk_history_page(&HistoryOptions {
+                query: Some("ticket-42".into()),
+                limit: Some(2),
+                ..Default::default()
+            })
+            .expect("filtered first page");
+        assert_eq!(first.commits.len(), 2);
+        assert_eq!(first.commits[0].subject, "ticket-42 four");
+        assert_eq!(first.commits[1].subject, "ticket-42 three");
+        assert!(first.has_more, "three matches remain after a two-item page");
+        assert_eq!(first.scope, HistoryScope::CurrentBranch);
+        assert_eq!(first.anchor.as_deref(), Some(tip.as_str()));
+
+        let second = git_repo
+            .walk_history_page(&HistoryOptions {
+                query: Some("ticket-42".into()),
+                limit: Some(2),
+                skip: Some(2),
+                ..Default::default()
+            })
+            .expect("filtered second page");
+        assert_eq!(second.commits.len(), 2);
+        assert_eq!(second.commits[0].subject, "ticket-42 two");
+        assert_eq!(second.commits[1].subject, "ticket-42 one");
+        assert!(!second.has_more);
+        assert_eq!(second.anchor.as_deref(), Some(tip.as_str()));
+
+        // The same filter works under the all-refs scope and the path filter
+        // composes with pagination instead of resetting it.
+        let all = git_repo
+            .walk_history_page(&HistoryOptions {
+                query: Some("ticket-42".into()),
+                path_filter: Some("d.txt".into()),
+                scope: Some(HistoryScope::AllRefs),
+                ..Default::default()
+            })
+            .expect("filtered all-refs page");
+        assert_eq!(all.commits.len(), 1);
+        assert_eq!(all.commits[0].subject, "ticket-42 three");
+        assert_eq!(all.scope, HistoryScope::AllRefs);
+        assert_eq!(all.anchor, None);
+    }
+
+    #[test]
+    fn snapshot_options_propagate_search_filters() {
+        let repo = init("snapshot-filters");
+        commit_file(&repo.path, "a.txt", "needle one");
+        commit_file(&repo.path, "b.txt", "haystack");
+        let repo = repo.git_repo();
+
+        let snapshot = repo
+            .snapshot_with_options(&SnapshotOptions {
+                query: Some("needle".into()),
+                ..Default::default()
+            })
+            .expect("filtered snapshot");
+        assert_eq!(snapshot.commits.len(), 1);
+        assert_eq!(snapshot.commits[0].subject, "needle one");
+        assert!(snapshot.decorations.values().all(|decorations| !decorations.is_empty()));
     }
 }

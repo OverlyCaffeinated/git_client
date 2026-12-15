@@ -161,6 +161,7 @@ fn large_multi_branch_repo_stays_responsive_and_paginated() {
             skip: Some(1000),
             scope: Some(HistoryScope::CurrentBranch),
             anchor_hash: snapshot.history_anchor.clone(),
+            ..Default::default()
         })
         .expect("second history page");
     assert_eq!(page.commits.len(), 1000);

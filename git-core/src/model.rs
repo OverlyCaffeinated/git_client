@@ -164,6 +164,13 @@ pub struct HistoryOptions {
     /// Tip to walk from on `current_branch` (drift-free paging). Falls back to
     /// HEAD when it no longer resolves to a commit.
     pub anchor_hash: Option<String>,
+    /// Case-insensitive literal match against the commit message (`--grep`), or
+    /// an exact/abbreviated commit hash (GIT-73).
+    pub query: Option<String>,
+    /// Case-insensitive literal author filter (`--author`, GIT-73).
+    pub author: Option<String>,
+    /// Literal file/directory path filter (`-- <path>`, GIT-73).
+    pub path_filter: Option<String>,
 }
 
 impl HistoryOptions {
@@ -195,6 +202,11 @@ pub struct SnapshotOptions {
     pub skip: Option<usize>,
     pub scope: Option<HistoryScope>,
     pub anchor_hash: Option<String>,
+    /// Commit filters (GIT-73) travel on snapshots too: the UI's first search
+    /// page is a `get_snapshot`, while `Load more` uses `get_history_page`.
+    pub query: Option<String>,
+    pub author: Option<String>,
+    pub path_filter: Option<String>,
     pub include_status: Option<bool>,
 }
 
@@ -205,6 +217,9 @@ impl SnapshotOptions {
             skip: self.skip,
             scope: self.scope,
             anchor_hash: self.anchor_hash.clone(),
+            query: self.query.clone(),
+            author: self.author.clone(),
+            path_filter: self.path_filter.clone(),
         }
     }
 

@@ -22,6 +22,7 @@ export type ShortcutId =
   | 'commit'
   | 'navigateUp'
   | 'navigateDown'
+  | 'search'
   | 'toggleShortcuts'
   | 'escape';
 
@@ -36,6 +37,7 @@ export const SHORTCUT_IDS: readonly ShortcutId[] = [
   'commit',
   'navigateUp',
   'navigateDown',
+  'search',
   'toggleShortcuts',
   'escape',
 ];

@@ -3,6 +3,14 @@ import type { CommitSummary, GraphLayout, HistoryScope, RepoSnapshot } from '../
 import { GraphCanvas, GRAPH_ROW_HEIGHT, graphContentWidth } from './GraphCanvas';
 import { computeWindowBounds } from './graphWindow';
 
+/** Structural mirror of the store's per-tab filter; kept local to avoid a
+ * component -> store import cycle. */
+export interface CommitFilterValue {
+  query: string;
+  author: string;
+  path: string;
+}
+
 export interface TimelineProps {
   snapshot: RepoSnapshot;
   layout: GraphLayout;
@@ -14,6 +22,14 @@ export interface TimelineProps {
   hasMoreCommits?: boolean;
   loadingMore?: boolean;
   onLoadMore?(): void;
+  /** Commit search filters (GIT-73), owned by the active tab. */
+  searchFilter?: CommitFilterValue;
+  onSearchFilterChange?(patch: Partial<CommitFilterValue>): void;
+  onClearSearch?(): void;
+  /** True while a filtered reload is in flight. */
+  searching?: boolean;
+  /** Focus target for Mod+F / `/` (supplied by App). */
+  searchInputRef?: React.RefObject<HTMLInputElement>;
 }
 
 const OVERSCAN = 8;
@@ -38,6 +54,157 @@ function relativeTime(value: unknown): string {
   );
 }
 
+interface CommitSearchBarProps {
+  filter: CommitFilterValue;
+  onChange(patch: Partial<CommitFilterValue>): void;
+  onClear(): void;
+  searching: boolean;
+  matchCount: number;
+  hasMore: boolean;
+  inputRef?: React.RefObject<HTMLInputElement>;
+}
+
+/** Compact, inline commit search. Author/path inputs stay hidden by default so
+ * the bar is one line until the user asks for the extra filters (GIT-73). */
+const CommitSearchBar = ({
+  filter,
+  onChange,
+  onClear,
+  searching,
+  matchCount,
+  hasMore,
+  inputRef,
+}: CommitSearchBarProps): React.ReactElement => {
+  const [expanded, setExpanded] = React.useState(false);
+  // Whitespace-only input is not a filter: the backend trims it too, so do not
+  // show the "Filtered · N matches" badge or a clear button for spaces.
+  const active = Boolean(filter.query.trim() || filter.author.trim() || filter.path.trim());
+  const advancedActive = Boolean(filter.author.trim() || filter.path.trim());
+  const fieldStyle: React.CSSProperties = {
+    flex: '1 1 auto',
+    minWidth: 0,
+    height: 26,
+    boxSizing: 'border-box',
+    padding: '0 8px',
+    color: 'var(--text, #c9d1d9)',
+    background: 'var(--bg-input, rgba(255,255,255,0.04))',
+    border: '1px solid var(--border, rgba(139,148,158,0.3))',
+    borderRadius: 4,
+    fontSize: 12,
+    outlineOffset: 1,
+  };
+  const buttonStyle: React.CSSProperties = {
+    height: 26,
+    padding: '0 8px',
+    color: 'var(--text-muted, #8b949e)',
+    background: 'transparent',
+    border: '1px solid var(--border, rgba(139,148,158,0.3))',
+    borderRadius: 4,
+    cursor: 'pointer',
+    fontSize: 11,
+    whiteSpace: 'nowrap',
+  };
+
+  return (
+    <div
+      className="timeline-search"
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        gap: expanded ? 5 : 0,
+        padding: '6px 8px',
+        borderBottom: '1px solid var(--row-border, rgba(139,148,158,0.1))',
+        flex: '0 0 auto',
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <span aria-hidden="true" style={{ color: 'var(--text-faint, #6e7681)', fontSize: 13 }}>
+          ⌕
+        </span>
+        <input
+          ref={inputRef}
+          type="text"
+          className="timeline-search-input"
+          value={filter.query}
+          placeholder="Search commits (message or SHA)…"
+          aria-label="Search commits by message or SHA"
+          onChange={(event) => onChange({ query: event.target.value })}
+          style={fieldStyle}
+        />
+        <button
+          type="button"
+          className="timeline-search-toggle"
+          aria-expanded={expanded}
+          title="Filter by author or file path"
+          onClick={() => setExpanded((value) => !value)}
+          style={{
+            ...buttonStyle,
+            color: advancedActive ? 'var(--accent, #58a6ff)' : buttonStyle.color,
+          }}
+        >
+          Filters{advancedActive ? ' •' : ''}
+        </button>
+        {active && (
+          <button
+            type="button"
+            className="timeline-search-clear"
+            title="Clear search filters"
+            aria-label="Clear search filters"
+            onClick={onClear}
+            style={{ ...buttonStyle, fontSize: 14, lineHeight: '24px', padding: '0 7px' }}
+          >
+            ×
+          </button>
+        )}
+        {active && (
+          <span
+            className="timeline-search-status"
+            role="status"
+            aria-live="polite"
+            style={{
+              flex: '0 0 auto',
+              fontSize: 10,
+              color: 'var(--text-muted, #8b949e)',
+              background: 'var(--bg-row-hover, rgba(139,148,158,0.08))',
+              borderRadius: 999,
+              padding: '2px 7px',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {searching
+              ? 'Searching…'
+              : matchCount === 0
+                ? 'No matching commits'
+                : `Filtered · ${matchCount.toLocaleString()} matches${hasMore ? '+' : ''}`}
+          </span>
+        )}
+      </div>
+      {expanded && (
+        <div style={{ display: 'flex', gap: 6 }}>
+          <input
+            type="text"
+            className="timeline-search-author"
+            value={filter.author}
+            placeholder="Author"
+            aria-label="Filter commits by author"
+            onChange={(event) => onChange({ author: event.target.value })}
+            style={fieldStyle}
+          />
+          <input
+            type="text"
+            className="timeline-search-path"
+            value={filter.path}
+            placeholder="File path"
+            aria-label="Filter commits by file path"
+            onChange={(event) => onChange({ path: event.target.value })}
+            style={fieldStyle}
+          />
+        </div>
+      )}
+    </div>
+  );
+};
+
 /**
  * Virtualized commit timeline. Only the visible window (plus overscan) is
  * mounted, so repositories with 10,000+ commits stay responsive.
@@ -53,6 +220,11 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
     hasMoreCommits = false,
     loadingMore = false,
     onLoadMore,
+    searchFilter = { query: '', author: '', path: '' },
+    onSearchFilterChange,
+    onClearSearch,
+    searching = false,
+    searchInputRef,
   } = props;
 
   const scrollRef = React.useRef<HTMLDivElement | null>(null);
@@ -108,12 +280,31 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
     return () => window.removeEventListener('resize', measure);
   }, [total, repoKey]);
 
-  // A different repository starts at the top of its history.
+  // A different repository, filter or scope starts at the top of page 1. The
+  // key is derived from trimmed values so clearing a filter (including typing
+  // whitespace only) also discards a stale scroll position from the old list.
+  const filterKey = [
+    searchFilter.query.trim(),
+    searchFilter.author.trim(),
+    searchFilter.path.trim(),
+    historyScope,
+  ].join('\u0000');
   React.useEffect(() => {
     const element = scrollRef.current;
     if (element) element.scrollTop = 0;
     setScrollTop(0);
-  }, [repoKey]);
+  }, [repoKey, filterKey]);
+
+  // A filter that shrinks the result (down to zero, which unmounts the scroll
+  // container) leaves `scrollTop` far past the content. Without a reset the
+  // remounted window would render an empty slice that the user cannot scroll
+  // back out of, because a short list has no scrollbar.
+  React.useEffect(() => {
+    if (total !== 0 && scrollTop <= total * ROW_HEIGHT) return;
+    const element = scrollRef.current;
+    if (element) element.scrollTop = 0;
+    if (scrollTop !== 0) setScrollTop(0);
+  }, [total, scrollTop]);
 
   // Keep the selected row visible without relying on browser-level
   // scrollIntoView, which would also scroll ancestors of this pane. Only an
@@ -138,17 +329,11 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
     }
   }, [selectedHash, indexByHash]);
 
-  if (total === 0) {
-    return (
-      <div
-        className="timeline timeline-empty"
-        style={{ padding: 24, color: 'var(--text-muted, #8b949e)', fontSize: 13 }}
-      >
-        No commits to show yet. Make a commit to start the timeline.
-      </div>
-    );
-  }
-
+  const hasFilter = Boolean(
+    searchFilter.query.trim() || searchFilter.author.trim() || searchFilter.path.trim(),
+  );
+  // `computeWindowBounds` handles an empty layout, so the search bar stays
+  // mounted even when a filter matches nothing (the user must be able to clear).
   const { start, end } = computeWindowBounds(
     total,
     scrollTop,
@@ -168,171 +353,198 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
       className="timeline-shell"
       style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}
     >
-      <div
-        className="timeline"
-        ref={scrollRef}
-        onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
-        style={{
-          overflowY: 'auto',
-          overflowX: 'auto',
-          position: 'relative',
-          flex: '1 1 auto',
-          minHeight: 0,
-        }}
-      >
-        <style>{`.timeline-row:hover { background: var(--bg-row-hover, rgba(139, 148, 158, 0.08)); }`}</style>
-      <div
-        className="timeline-spacer"
-        style={{
-          height: total * ROW_HEIGHT,
-          minWidth: graphWidth + 420,
-          position: 'relative',
-        }}
-      >
+      <CommitSearchBar
+        filter={searchFilter}
+        onChange={(patch) => onSearchFilterChange?.(patch)}
+        onClear={() => onClearSearch?.()}
+        searching={searching}
+        matchCount={loadedCount}
+        hasMore={hasMoreCommits}
+        inputRef={searchInputRef}
+      />
+      {total === 0 ? (
         <div
-          className="timeline-window"
-          style={{ position: 'absolute', top: start * ROW_HEIGHT, left: 0, right: 0 }}
+          className="timeline timeline-empty"
+          style={{
+            flex: '1 1 auto',
+            padding: 24,
+            color: 'var(--text-muted, #8b949e)',
+            fontSize: 13,
+          }}
         >
-          {visible.map((row, offset) => {
-            const commit = commitByHash.get(row.hash);
-            const selected = selectedHash === row.hash;
-            return (
-              <div
-                key={row.hash}
-                className={`timeline-row${selected ? ' timeline-row-selected' : ''}`}
-                role="button"
-                tabIndex={-1}
-                aria-selected={selected}
-                data-hash={row.hash}
-                onClick={() => onSelect(row.hash)}
-                style={{
-                  position: 'absolute',
-                  top: offset * ROW_HEIGHT,
-                  left: 0,
-                  right: 0,
-                  height: ROW_HEIGHT,
-                  display: 'flex',
-                  alignItems: 'center',
-                  boxSizing: 'border-box',
-                  cursor: 'pointer',
-                  paddingLeft: graphWidth,
-                  background: selected
-                    ? 'var(--row-selected-bg, rgba(88, 166, 255, 0.14))'
-                    : undefined,
-                  borderBottom: '1px solid var(--row-border, rgba(139, 148, 158, 0.1))',
-                }}
-              >
-                <div
-                  className="timeline-meta"
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 10,
-                    flex: '1 1 auto',
-                    minWidth: 0,
-                    paddingRight: 12,
-                  }}
-                >
-                  <span
-                    aria-hidden="true"
-                    style={{
-                      flex: '0 0 3px',
-                      width: 3,
-                      alignSelf: 'stretch',
-                      background: selected ? 'var(--accent, #58a6ff)' : 'transparent',
-                    }}
-                  />
-                  <span
-                    className="timeline-subject"
-                    title={commit?.subject ?? row.hash}
-                    style={{
-                      color: 'var(--text, #c9d1d9)',
-                      fontWeight: selected ? 600 : 400,
-                      fontSize: 12,
-                      whiteSpace: 'nowrap',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      maxWidth: 520,
-                    }}
-                  >
-                    {commit?.subject ?? '(no subject)'}
-                  </span>
-                  <span
-                    className="timeline-author"
-                    style={{ color: 'var(--text-muted, #8b949e)', fontSize: 11, whiteSpace: 'nowrap' }}
-                  >
-                    {commit?.authorName ?? 'Unknown'}
-                  </span>
-                  <span
-                    className="timeline-time"
-                    style={{ color: 'var(--text-faint, #6e7681)', fontSize: 11, whiteSpace: 'nowrap' }}
-                  >
-                    {relativeTime(commit?.authorTime)}
-                  </span>
-                  <span
-                    className="timeline-hash"
-                    style={{
-                      marginLeft: 'auto',
-                      color: 'var(--text-faint, #6e7681)',
-                      fontFamily: 'var(--font-mono, ui-monospace, Menlo, monospace)',
-                      fontSize: 11,
-                      whiteSpace: 'nowrap',
-                    }}
-                  >
-                    {commit?.shortHash ?? row.hash.slice(0, 7)}
-                  </span>
-                </div>
-              </div>
-            );
-          })}
-
-          {/* ONE graph over the whole window: parent indices and pass-through
-           * rails stay correct across rows. Rows remain clickable through the
-           * SVG; ref pills opt back in so their `<title>` tooltips work. */}
+          {hasFilter
+            ? 'No commits match the current filters.'
+            : 'No commits to show yet. Make a commit to start the timeline.'}
+        </div>
+      ) : (
+        <>
           <div
-            className="timeline-graph"
+            className="timeline"
+            ref={scrollRef}
+            onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
             style={{
-              position: 'absolute',
-              top: 0,
-              left: 0,
-              width: graphWidth,
-              height: windowHeight,
-              pointerEvents: 'none',
-              zIndex: 1,
+              overflowY: 'auto',
+              overflowX: 'auto',
+              position: 'relative',
+              flex: '1 1 auto',
+              minHeight: 0,
             }}
           >
-            <GraphCanvas
-              layout={layout}
-              commits={snapshot.commits}
-              decorations={snapshot.decorations}
-              selectedHash={selectedHash}
-              maxLane={graphMaxLane}
-              startIndex={start}
-              endIndex={end}
-              onSelect={onSelect}
-            />
-          </div>
-        </div>
-      </div>
-      </div>
-
-      {hasMoreCommits && onLoadMore && (
-        <div className="timeline-footer">
-          <span>
-            Showing {loadedCount.toLocaleString()} commits · Load{' '}
-            {historyLimit.toLocaleString()} more ({scopeLabel})
-          </span>
-          <button
-            className="btn btn--ghost btn--small"
-            type="button"
-            disabled={loadingMore}
-            aria-busy={loadingMore}
-            onClick={onLoadMore}
-            title="Append the next page of commit history"
+            <style>{`.timeline-row:hover { background: var(--bg-row-hover, rgba(139, 148, 158, 0.08)); }`}</style>
+          <div
+            className="timeline-spacer"
+            style={{
+              height: total * ROW_HEIGHT,
+              minWidth: graphWidth + 420,
+              position: 'relative',
+            }}
           >
-            {loadingMore ? 'Loading…' : 'Load more commits'}
-          </button>
-        </div>
+            <div
+              className="timeline-window"
+              style={{ position: 'absolute', top: start * ROW_HEIGHT, left: 0, right: 0 }}
+            >
+              {visible.map((row, offset) => {
+                const commit = commitByHash.get(row.hash);
+                const selected = selectedHash === row.hash;
+                return (
+                  <div
+                    key={row.hash}
+                    className={`timeline-row${selected ? ' timeline-row-selected' : ''}`}
+                    role="button"
+                    tabIndex={-1}
+                    aria-selected={selected}
+                    data-hash={row.hash}
+                    onClick={() => onSelect(row.hash)}
+                    style={{
+                      position: 'absolute',
+                      top: offset * ROW_HEIGHT,
+                      left: 0,
+                      right: 0,
+                      height: ROW_HEIGHT,
+                      display: 'flex',
+                      alignItems: 'center',
+                      boxSizing: 'border-box',
+                      cursor: 'pointer',
+                      paddingLeft: graphWidth,
+                      background: selected
+                        ? 'var(--row-selected-bg, rgba(88, 166, 255, 0.14))'
+                        : undefined,
+                      borderBottom: '1px solid var(--row-border, rgba(139, 148, 158, 0.1))',
+                    }}
+                  >
+                    <div
+                      className="timeline-meta"
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 10,
+                        flex: '1 1 auto',
+                        minWidth: 0,
+                        paddingRight: 12,
+                      }}
+                    >
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          flex: '0 0 3px',
+                          width: 3,
+                          alignSelf: 'stretch',
+                          background: selected ? 'var(--accent, #58a6ff)' : 'transparent',
+                        }}
+                      />
+                      <span
+                        className="timeline-subject"
+                        title={commit?.subject ?? row.hash}
+                        style={{
+                          color: 'var(--text, #c9d1d9)',
+                          fontWeight: selected ? 600 : 400,
+                          fontSize: 12,
+                          whiteSpace: 'nowrap',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          maxWidth: 520,
+                        }}
+                      >
+                        {commit?.subject ?? '(no subject)'}
+                      </span>
+                      <span
+                        className="timeline-author"
+                        style={{ color: 'var(--text-muted, #8b949e)', fontSize: 11, whiteSpace: 'nowrap' }}
+                      >
+                        {commit?.authorName ?? 'Unknown'}
+                      </span>
+                      <span
+                        className="timeline-time"
+                        style={{ color: 'var(--text-faint, #6e7681)', fontSize: 11, whiteSpace: 'nowrap' }}
+                      >
+                        {relativeTime(commit?.authorTime)}
+                      </span>
+                      <span
+                        className="timeline-hash"
+                        style={{
+                          marginLeft: 'auto',
+                          color: 'var(--text-faint, #6e7681)',
+                          fontFamily: 'var(--font-mono, ui-monospace, Menlo, monospace)',
+                          fontSize: 11,
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {commit?.shortHash ?? row.hash.slice(0, 7)}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+
+              {/* ONE graph over the whole window: parent indices and pass-through
+               * rails stay correct across rows. Rows remain clickable through the
+               * SVG; ref pills opt back in so their `<title>` tooltips work. */}
+              <div
+                className="timeline-graph"
+                style={{
+                  position: 'absolute',
+                  top: 0,
+                  left: 0,
+                  width: graphWidth,
+                  height: windowHeight,
+                  pointerEvents: 'none',
+                  zIndex: 1,
+                }}
+              >
+                <GraphCanvas
+                  layout={layout}
+                  commits={snapshot.commits}
+                  decorations={snapshot.decorations}
+                  selectedHash={selectedHash}
+                  maxLane={graphMaxLane}
+                  startIndex={start}
+                  endIndex={end}
+                  onSelect={onSelect}
+                />
+              </div>
+            </div>
+          </div>
+          </div>
+
+          {hasMoreCommits && onLoadMore && (
+            <div className="timeline-footer">
+              <span>
+                Showing {loadedCount.toLocaleString()} commits · Load{' '}
+                {historyLimit.toLocaleString()} more ({scopeLabel})
+              </span>
+              <button
+                className="btn btn--ghost btn--small"
+                type="button"
+                disabled={loadingMore}
+                aria-busy={loadingMore}
+                onClick={onLoadMore}
+                title="Append the next page of commit history"
+              >
+                {loadingMore ? 'Loading…' : 'Load more commits'}
+              </button>
+            </div>
+          )}
+        </>
       )}
     </div>
   );
