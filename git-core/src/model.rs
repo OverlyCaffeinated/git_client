@@ -236,6 +236,38 @@ pub struct BranchDeleteInfo {
     pub has_remote: bool,
 }
 
+/// One entry from `git worktree list --porcelain` (GIT-68).
+///
+/// Mirrored field-for-field in `ui/src/types.ts`; both hosts receive it on
+/// `RepoSnapshot` without a dedicated RPC command.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeInfo {
+    /// Absolute filesystem path of the worktree root.
+    pub path: String,
+    /// Directory basename used as the concise display label.
+    pub name: String,
+    /// Short local branch name (e.g. `main`, `feature/auth`), or `None` when
+    /// detached/bare.
+    pub branch: Option<String>,
+    /// Full HEAD commit OID, or `None` for unborn HEAD (all-zero OID) or bare
+    /// entries.
+    pub head_hash: Option<String>,
+    /// True for the worktree currently open in this `GitRepo` snapshot.
+    pub is_current: bool,
+    /// True for the primary/main worktree (first stanza of `git worktree list`).
+    pub is_main: bool,
+    /// True when HEAD is detached.
+    pub is_detached: bool,
+    /// True when the entry is bare.
+    pub is_bare: bool,
+    /// True when the worktree is locked (`locked` attribute).
+    pub is_locked: bool,
+    /// True when the worktree directory is missing on disk (`prunable`
+    /// attribute).
+    pub is_prunable: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoSnapshot {
@@ -248,6 +280,8 @@ pub struct RepoSnapshot {
     pub branches: Vec<BranchInfo>,
     pub remote_branches: Vec<RemoteBranchInfo>,
     pub tags: Vec<TagInfo>,
+    /// Linked worktrees of this repository, main worktree first (GIT-68).
+    pub worktrees: Vec<WorktreeInfo>,
     /// `None` when the snapshot skipped the working-tree scan (`includeStatus:
     /// false`); the UI then loads it asynchronously via `get_status`.
     pub status: Option<WorkingTreeStatus>,

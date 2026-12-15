@@ -322,6 +322,61 @@ requireFields(
   'RepoSnapshot (git-core/src/model.rs)',
 );
 
+// GIT-68: worktrees travel on RepoSnapshot, so no RPC command is added. The
+// model must still agree field-for-field across the Rust and TypeScript mirrors.
+requireFields(
+  sources.types,
+  'export interface WorktreeInfo {',
+  [
+    'path',
+    'name',
+    'branch',
+    'headHash',
+    'isCurrent',
+    'isMain',
+    'isDetached',
+    'isBare',
+    'isLocked',
+    'isPrunable',
+  ],
+  'WorktreeInfo (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct WorktreeInfo {',
+  [
+    'pub path',
+    'pub name',
+    'pub branch',
+    'pub head_hash',
+    'pub is_current',
+    'pub is_main',
+    'pub is_detached',
+    'pub is_bare',
+    'pub is_locked',
+    'pub is_prunable',
+  ],
+  'WorktreeInfo (git-core/src/model.rs)',
+);
+if (!hasCamelCaseSerde(sources.model, 'WorktreeInfo')) {
+  fail('WorktreeInfo (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]');
+}
+requireFields(
+  sources.types,
+  'export interface RepoSnapshot {',
+  ['worktrees'],
+  'RepoSnapshot (ui/src/types.ts) worktrees',
+);
+requireFields(
+  sources.model,
+  'pub struct RepoSnapshot {',
+  ['pub worktrees'],
+  'RepoSnapshot (git-core/src/model.rs) worktrees',
+);
+if (!/WorktreeInfo/.test(sources.doc) || !/RepoSnapshot\.worktrees/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document WorktreeInfo and RepoSnapshot.worktrees (GIT-68)');
+}
+
 if (problems.length > 0) {
   console.error('Contract parity FAILED:');
   for (const problem of problems) console.error(`  - ${problem}`);

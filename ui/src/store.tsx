@@ -10,6 +10,7 @@ import {
 } from 'react';
 import * as api from './api';
 import { host } from './host';
+import { rootKey } from './path';
 import type {
   Decoration,
   HistoryScope,
@@ -152,6 +153,12 @@ export interface AppState {
   loadMore(id: string): Promise<void>;
   /** `tabId` targets a specific tab (used by host-sent workspace folders). */
   openRepo(path: string, tabId?: string): Promise<void>;
+  /**
+   * Open a worktree in its own tab (GIT-68). Focus an existing tab for the same
+   * normalized root first; otherwise create a tab and let `openRepo` handle
+   * backend-canonicalized duplicate detection.
+   */
+  openRepoInNewTab(path: string): Promise<void>;
   newTab(): string;
   closeTab(id: string): void;
   selectTab(id: string): void;
@@ -878,6 +885,29 @@ export function AppProvider({ children }: { children: ReactNode }) {
     ],
   );
 
+  const openRepoInNewTab = useCallback(
+    async (path: string) => {
+      const target = path.trim();
+      if (!target) return;
+      const key = rootKey(target);
+      // The sidebar can show a worktree already open in another tab. Focus it
+      // instead of spawning a duplicate; `openRepo` still covers roots whose
+      // canonical spelling differs from the path shown in the worktree list.
+      const existing = key
+        ? tabsRef.current.find(
+            (tab) => rootKey(tab.repoPath) === key || rootKey(tab.snapshot?.path) === key,
+          )
+        : undefined;
+      if (existing) {
+        selectTab(existing.id);
+        return;
+      }
+      const tabId = newTab();
+      await openRepo(target, tabId);
+    },
+    [newTab, openRepo, selectTab],
+  );
+
   // Poll ONLY the active tab, and only while both the window/document and (in
   // VS Code) the webview panel are visible. A zero interval or an auto-refresh
   // toggle disables polling entirely (GIT-65).
@@ -912,14 +942,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!host.subscribeHostEvents) return;
     let disposed = false;
-
-    /** Normalize a repo root so trailing separators and Windows casing don't duplicate tabs. */
-    const rootKey = (value: string | null | undefined): string => {
-      const trimmed = (value ?? '').trim().replace(/[\\/]+$/, '');
-      if (!trimmed) return '';
-      const windows = /^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.startsWith('\\\\');
-      return windows ? trimmed.toLowerCase() : trimmed;
-    };
 
     const unsubscribe = host.subscribeHostEvents((event) => {
       if (disposed) return;
@@ -1065,6 +1087,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setHistoryScope,
       loadMore,
       openRepo,
+      openRepoInNewTab,
       newTab,
       closeTab,
       selectTab,
@@ -1089,6 +1112,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setHistoryScope,
       loadMore,
       openRepo,
+      openRepoInNewTab,
       newTab,
       closeTab,
       selectTab,

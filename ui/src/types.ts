@@ -169,6 +169,30 @@ export interface WorkingTreeStatus {
   hasConflicts: boolean;
 }
 
+/** One entry from `git worktree list --porcelain` (GIT-68). */
+export interface WorktreeInfo {
+  /** Absolute filesystem path of the worktree root. */
+  path: string;
+  /** Directory basename used as the concise display label. */
+  name: string;
+  /** Short local branch name, or null when detached/bare. */
+  branch: string | null;
+  /** Full HEAD OID, or null for unborn HEAD or bare entries. */
+  headHash: string | null;
+  /** True for the worktree open in this snapshot. */
+  isCurrent: boolean;
+  /** True for the primary/main worktree. */
+  isMain: boolean;
+  /** True when HEAD is detached. */
+  isDetached: boolean;
+  /** True when the entry is bare. */
+  isBare: boolean;
+  /** True when the worktree is locked. */
+  isLocked: boolean;
+  /** True when the worktree directory is missing on disk. */
+  isPrunable: boolean;
+}
+
 export interface RepoSnapshot {
   path: string;
   root: string;
@@ -179,6 +203,8 @@ export interface RepoSnapshot {
   branches: BranchInfo[];
   remoteBranches: RemoteBranchInfo[];
   tags: TagInfo[];
+  /** Linked worktrees, main first; travels on every snapshot (GIT-68). */
+  worktrees: WorktreeInfo[];
   /** Null when the snapshot skipped the scan (`includeStatus: false`); it is
    * filled in right after paint by `getStatus`. */
   status: WorkingTreeStatus | null;
