@@ -246,6 +246,10 @@ impl GitError {
             GitErrorKind::Conflict => {
                 if self.message.contains("diverged") {
                     Some("Choose rebase or merge in your Git settings, then pull again.")
+                } else if self.message.to_lowercase().contains("stash conflicts") {
+                    // The stash message already explains how to recover; avoid
+                    // appending a conflicting "commit or stash first" hint.
+                    Some("Resolve them in the Changes panel, then retry.")
                 } else if self.message.to_lowercase().contains("pull") {
                     Some("Resolve the conflicting files, then commit or continue the rebase.")
                 } else {
@@ -253,7 +257,13 @@ impl GitError {
                 }
             }
             GitErrorKind::Network => Some("Verify credentials and connectivity."),
-            GitErrorKind::NothingToCommit => Some("Stage files in the Working Changes panel."),
+            GitErrorKind::NothingToCommit => {
+                if self.message.to_lowercase().contains("untracked") {
+                    Some("Enable 'Include untracked files' or stage them first.")
+                } else {
+                    Some("Stage files in the Working Changes panel.")
+                }
+            }
             _ => None,
         }
     }

@@ -378,6 +378,19 @@ pub struct DiffLine {
     pub old_number: Option<usize>,
     pub new_number: Option<usize>,
     pub content: String,
+    /// True when Git emitted `\ No newline at end of file` after this line.
+    /// The UI needs it to rebuild a patch that still applies (GIT-70).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_newline: bool,
+}
+
+/// Where `apply_working_patch` writes a patch (GIT-70). Serialized as
+/// `'index'` / `'worktree'` so both hosts and the UI share one wire value.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PatchTarget {
+    Index,
+    Worktree,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -427,6 +440,10 @@ pub struct FileDiff {
 pub struct CommitOptions {
     pub summary: String,
     pub description: String,
+    /// Rewrite HEAD instead of creating a new commit. Defaults to false so
+    /// older callers that omit the field keep creating regular commits.
+    #[serde(default)]
+    pub amend: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

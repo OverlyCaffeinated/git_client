@@ -15,7 +15,11 @@ export function computeWindowBounds(
   rowHeight: number,
 ): WindowBounds {
   if (total <= 0 || rowHeight <= 0) return { start: 0, end: 0 };
-  const start = Math.max(0, Math.floor(scrollTop / rowHeight) - overscan);
+  // Clamp the window to the layout: a stale scrollTop from a larger (pre-filter)
+  // list must never push `start` past the end of the current rows. Timeline also
+  // resets scrollTop in that case, but the bounds stay valid even if it has not
+  // re-rendered yet.
+  const start = Math.min(total, Math.max(0, Math.floor(scrollTop / rowHeight) - overscan));
   const end = Math.min(total, Math.ceil((scrollTop + viewportHeight) / rowHeight) + overscan);
   return { start, end: Math.max(start, end) };
 }

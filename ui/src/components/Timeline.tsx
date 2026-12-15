@@ -93,8 +93,10 @@ const CommitSearchBar = ({
   inputRef,
 }: CommitSearchBarProps): React.ReactElement => {
   const [expanded, setExpanded] = React.useState(false);
-  const active = Boolean(filter.query || filter.author || filter.path);
-  const advancedActive = Boolean(filter.author || filter.path);
+  // Whitespace-only input is not a filter: the backend trims it too, so do not
+  // show the "Filtered · N matches" badge or a clear button for spaces.
+  const active = Boolean(filter.query.trim() || filter.author.trim() || filter.path.trim());
+  const advancedActive = Boolean(filter.author.trim() || filter.path.trim());
   const fieldStyle: React.CSSProperties = {
     flex: '1 1 auto',
     minWidth: 0,
@@ -320,12 +322,31 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
     return () => window.removeEventListener('resize', measure);
   }, [total, repoKey]);
 
-  // A different repository starts at the top of its history.
+  // A different repository, filter or scope starts at the top of page 1. The
+  // key is derived from trimmed values so clearing a filter (including typing
+  // whitespace only) also discards a stale scroll position from the old list.
+  const filterKey = [
+    searchFilter.query.trim(),
+    searchFilter.author.trim(),
+    searchFilter.path.trim(),
+    historyScope,
+  ].join('\u0000');
   React.useEffect(() => {
     const element = scrollRef.current;
     if (element) element.scrollTop = 0;
     setScrollTop(0);
-  }, [repoKey]);
+  }, [repoKey, filterKey]);
+
+  // A filter that shrinks the result (down to zero, which unmounts the scroll
+  // container) leaves `scrollTop` far past the content. Without a reset the
+  // remounted window would render an empty slice that the user cannot scroll
+  // back out of, because a short list has no scrollbar.
+  React.useEffect(() => {
+    if (total !== 0 && scrollTop <= total * ROW_HEIGHT) return;
+    const element = scrollRef.current;
+    if (element) element.scrollTop = 0;
+    if (scrollTop !== 0) setScrollTop(0);
+  }, [total, scrollTop]);
 
   // Keep the selected row visible without relying on browser-level
   // scrollIntoView, which would also scroll ancestors of this pane. Only an
@@ -350,7 +371,9 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
     }
   }, [selectedHash, indexByHash]);
 
-  const hasFilter = Boolean(searchFilter.query || searchFilter.author || searchFilter.path);
+  const hasFilter = Boolean(
+    searchFilter.query.trim() || searchFilter.author.trim() || searchFilter.path.trim(),
+  );
   // `computeWindowBounds` handles an empty layout, so the search bar stays
   // mounted even when a filter matches nothing (the user must be able to clear).
   const { start, end } = computeWindowBounds(
