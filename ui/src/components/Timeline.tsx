@@ -450,7 +450,12 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
           <div
             className="timeline"
             ref={scrollRef}
-            onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
+            onScroll={(event) => {
+              // A fixed-position menu would otherwise float over unrelated
+              // commits after the timeline scrolls (GIT-74).
+              setMenu(null);
+              setScrollTop(event.currentTarget.scrollTop);
+            }}
             style={{
               overflowY: 'auto',
               overflowX: 'auto',

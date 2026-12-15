@@ -226,9 +226,22 @@ fn mutation_error(args: &[&str], output: &Output, operation: &str) -> GitError {
             ),
             base.details.unwrap_or_default(),
         )
-    } else if base.kind == GitErrorKind::Conflict
-        || combined.contains("could not apply")
-        || combined.contains("conflict")
+    } else if combined.contains("previous cherry-pick is now empty") {
+        // An empty cherry-pick is not a merge conflict; the user needs --skip.
+        GitError::with_details(
+            GitErrorKind::NothingToCommit,
+            "The cherry-pick is empty: those changes are already in HEAD. Use 'git cherry-pick --skip' or '--abort' in a terminal.",
+            base.details.unwrap_or_default(),
+        )
+    } else if combined.contains("would be overwritten by")
+        || combined.contains("local changes to the following files")
+    {
+        // Git refused before starting: there is no sequence to continue/abort.
+        base
+    } else if combined.contains("could not apply")
+        || combined.contains("conflict (")
+        || combined.contains("merge conflict")
+        || combined.contains("after resolving the conflicts")
     {
         GitError::with_details(
             GitErrorKind::Conflict,
@@ -647,6 +660,38 @@ mod tests {
         assert!(c.repo.worktree_status().expect("status").has_conflicts);
         c.git(&["cherry-pick", "--abort"]);
         assert!(!c.repo.worktree_status().expect("status").has_conflicts);
+    }
+
+    #[test]
+    fn cherry_pick_refusal_and_empty_pick_are_not_conflicts_to_abort() {
+        let t = TestRepo::new();
+        t.write("a.txt", b"a\n");
+        t.repo.stage_all().expect("stage");
+        t.repo.commit(&TestRepo::options("a", "")).expect("a");
+        let original = t.default_branch();
+        let tip = t.git(&["rev-parse", "HEAD"]);
+
+        // Re-picking the current tip is empty, not a merge conflict.
+        let empty = t.repo.cherry_pick(&tip).expect_err("empty cherry-pick");
+        assert_eq!(empty.kind, GitErrorKind::NothingToCommit);
+        assert!(empty.message.to_lowercase().contains("empty"), "{empty:?}");
+        assert!(!empty.message.contains("stopped because of conflicts"), "{empty:?}");
+
+        // A second branch edits the same file while main stays dirty: git
+        // refuses before starting, so there is no sequence to --abort.
+        t.git(&["checkout", "-q", "-b", "other"]);
+        t.write("a.txt", b"other\n");
+        t.git(&["commit", "-qam", "other"]);
+        let other = t.git(&["rev-parse", "HEAD"]);
+        t.git(&["checkout", "-q", &original]);
+        t.write("a.txt", b"dirty\n");
+        let dirty = t.repo.cherry_pick(&other).expect_err("dirty worktree");
+        assert!(!dirty.message.contains("--abort"), "{dirty:?}");
+        assert!(
+            dirty.message.to_lowercase().contains("uncommitted")
+                || dirty.message.to_lowercase().contains("overwritten"),
+            "{dirty:?}"
+        );
     }
 
     #[test]
