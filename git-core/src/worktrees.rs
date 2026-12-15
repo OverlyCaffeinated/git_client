@@ -1,4 +1,4 @@
-//! Linked worktree discovery (GIT-68).
+//! Linked worktree discovery (GIT-68) and lifecycle (GIT-68/77).
 //!
 //! `git worktree list --porcelain` is a metadata-only read of the worktree
 //! registry: it does no commit walk and does not scan any working tree, so it is
@@ -19,11 +19,12 @@
 //! The main worktree is always emitted first; linked worktrees are emitted in a
 //! deterministic (path-sorted) order by Git, and that order is preserved here.
 
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::error::Result;
-use crate::model::WorktreeInfo;
-use crate::util::run_git_text;
+use crate::error::{GitError, GitErrorKind, Result};
+use crate::model::{CreateWorktreeOptions, WorktreeInfo};
+use crate::util::{run_git, run_git_checked, run_git_text};
 use crate::GitRepo;
 
 impl GitRepo {
@@ -47,6 +48,196 @@ impl GitRepo {
             worktree.is_current = same_path(Path::new(&worktree.path), self.root());
         }
         Ok(worktrees)
+    }
+
+    /// Create a linked worktree at `opts.target_path` and return its canonical
+    /// path so the UI can immediately open it in a new tab (GIT-77).
+    ///
+    /// `git worktree add [--detach | -b <new_branch>] -- <target_path>
+    /// [<start_point>]` is used verbatim: `--` keeps the destination from ever
+    /// being parsed as an option, and both the branch name and start point are
+    /// validated before they reach Git.
+    pub fn create_worktree(&self, opts: &CreateWorktreeOptions) -> Result<String> {
+        let target = Path::new(&opts.target_path);
+        if opts.target_path.trim().is_empty() || opts.target_path.starts_with('-') {
+            return Err(GitError::new(
+                GitErrorKind::InvalidPath,
+                "Enter a destination path that does not start with a dash.",
+            ));
+        }
+        match fs::symlink_metadata(target) {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    return Err(GitError::new(
+                        GitErrorKind::InvalidPath,
+                        "The destination already exists and is not a directory.",
+                    ));
+                }
+                // Git accepts an existing *empty* directory as a destination;
+                // never overwrite an existing working tree.
+                let mut entries = fs::read_dir(target).map_err(GitError::io)?;
+                if entries.next().is_some() {
+                    return Err(GitError::new(
+                        GitErrorKind::InvalidPath,
+                        "The destination directory is not empty. Choose a different path.",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(GitError::io(err)),
+        }
+
+        if let Some(name) = &opts.new_branch {
+            validate_new_branch(self.root(), name)?;
+        }
+        if let Some(start) = &opts.start_point {
+            validate_start_point(self.root(), start)?;
+        }
+
+        let mut args: Vec<String> = vec!["worktree".into(), "add".into()];
+        if opts.new_branch.is_none() && opts.detach {
+            args.push("--detach".into());
+        }
+        if let Some(name) = &opts.new_branch {
+            args.push("-b".into());
+            args.push(name.clone());
+        }
+        args.push("--".into());
+        args.push(opts.target_path.clone());
+        if let Some(start) = &opts.start_point {
+            args.push(start.clone());
+        }
+        run_git(self.root(), &args)?;
+
+        // `git worktree add` writes a `.git` file into the destination, so the
+        // directory now exists. Canonicalize it (macOS /var vs /private/var)
+        // and fall back to the requested spelling only in a race.
+        let canonical = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        Ok(canonical.to_string_lossy().into_owned())
+    }
+
+    /// Remove a registered, linked (non-main, non-current) worktree. Rejecting
+    /// arbitrary paths keeps this from becoming a general-purpose directory
+    /// deletion command (GIT-77).
+    pub fn remove_worktree(&self, worktree_path: &str, force: bool) -> Result<()> {
+        require_linked(self, worktree_path, true)?;
+        let mut args: Vec<String> = vec!["worktree".into(), "remove".into()];
+        if force {
+            args.push("--force".into());
+        }
+        args.push("--".into());
+        args.push(worktree_path.to_string());
+        run_git(self.root(), &args)?;
+        Ok(())
+    }
+
+    /// Lock a registered linked worktree, with an optional human-readable
+    /// reason that Git shows in `worktree list --porcelain` (GIT-77).
+    pub fn lock_worktree(&self, worktree_path: &str, reason: Option<&str>) -> Result<()> {
+        require_linked(self, worktree_path, false)?;
+        let mut args: Vec<String> = vec!["worktree".into(), "lock".into()];
+        let trimmed = reason.map(str::trim).unwrap_or_default();
+        if !trimmed.is_empty() {
+            args.push("--reason".into());
+            args.push(trimmed.to_string());
+        }
+        args.push("--".into());
+        args.push(worktree_path.to_string());
+        run_git(self.root(), &args)?;
+        Ok(())
+    }
+
+    /// Unlock a registered linked worktree (GIT-77).
+    pub fn unlock_worktree(&self, worktree_path: &str) -> Result<()> {
+        require_linked(self, worktree_path, false)?;
+        run_git(
+            self.root(),
+            ["worktree", "unlock", "--", worktree_path],
+        )?;
+        Ok(())
+    }
+
+    /// Prune stale worktree registry entries whose directories are gone
+    /// (GIT-77). Never touches a live worktree's files.
+    pub fn prune_worktrees(&self) -> Result<()> {
+        run_git(self.root(), ["worktree", "prune"])?;
+        Ok(())
+    }
+}
+
+/// Resolve a path against the registry and reject the main or (when asked) the
+/// current worktree. Paths are compared canonically so a symlink or `/var`
+/// spelling cannot smuggle an unregistered directory past the check.
+fn require_linked(repo: &GitRepo, worktree_path: &str, reject_current: bool) -> Result<WorktreeInfo> {
+    let target = Path::new(worktree_path);
+    let entry = repo
+        .list_worktrees()?
+        .into_iter()
+        .find(|worktree| same_path(Path::new(&worktree.path), target))
+        .ok_or_else(|| {
+            GitError::new(
+                GitErrorKind::InvalidPath,
+                "This folder is not a registered worktree of this repository.",
+            )
+        })?;
+    if entry.is_main {
+        return Err(GitError::new(
+            GitErrorKind::Other,
+            "The main worktree cannot be removed, locked or unlocked.",
+        ));
+    }
+    if reject_current && entry.is_current {
+        return Err(GitError::new(
+            GitErrorKind::Other,
+            "The currently open worktree cannot be removed. Open another worktree first.",
+        ));
+    }
+    Ok(entry)
+}
+
+/// Reject blank names, leading dashes (option injection) and anything Git's
+/// own ref-format validator refuses.
+fn validate_new_branch(root: &Path, name: &str) -> Result<()> {
+    if name.trim().is_empty() || name.starts_with('-') {
+        return Err(GitError::new(
+            GitErrorKind::Other,
+            "Enter a branch name that does not start with a dash.",
+        ));
+    }
+    let full = format!("refs/heads/{name}");
+    let outcome = run_git_checked(root, ["check-ref-format", full.as_str()])?;
+    if outcome.status.success() {
+        Ok(())
+    } else {
+        Err(GitError::with_details(
+            GitErrorKind::Other,
+            "That branch name is not valid. Avoid spaces, '..', '~', '^', ':', '?' and '*'.",
+            String::from_utf8_lossy(&outcome.stderr).trim().to_string(),
+        ))
+    }
+}
+
+/// A start point must resolve to a real commit; `--end-of-options` keeps a
+/// hostile value from being read as another `rev-parse` flag.
+fn validate_start_point(root: &Path, start: &str) -> Result<()> {
+    if start.trim().is_empty() || start.starts_with('-') {
+        return Err(GitError::new(
+            GitErrorKind::BranchNotFound,
+            "Enter a branch, tag or commit that does not start with a dash.",
+        ));
+    }
+    let spec = format!("{start}^{{commit}}");
+    let outcome = run_git_checked(
+        root,
+        ["rev-parse", "--verify", "--quiet", "--end-of-options", spec.as_str()],
+    )?;
+    if outcome.status.success() {
+        Ok(())
+    } else {
+        Err(GitError::new(
+            GitErrorKind::BranchNotFound,
+            "The branch, tag or commit to start from could not be found.",
+        ))
     }
 }
 

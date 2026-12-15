@@ -2,17 +2,34 @@ import * as React from 'react';
 import {
   getCommitDiff,
   getCommitFileDiff,
+  getCompareDiff,
+  getCompareFileDiff,
   getWorkingDiff,
   getWorkingFileDiff,
 } from '../api';
 import { OpenFileButton } from '../OpenFileButton';
+import { swapCompare, withThreeDot, type CompareRequest } from '../compare';
 import type { FileDiff, FileDiffSummary } from '../types';
-import { DiffView, statusBadge } from './DiffView';
+import {
+  DiffView,
+  DiffViewModeToggle,
+  statusBadge,
+  useDiffViewMode,
+} from './DiffView';
 
-/** Where lazily requested patches come from (GIT-64). */
+/** Where lazily requested patches come from (GIT-64, compare in GIT-75). */
 export type FullDiffSource =
   | { kind: 'commit'; repoPath: string; hash: string }
-  | { kind: 'working'; repoPath: string; staged: boolean };
+  | { kind: 'working'; repoPath: string; staged: boolean }
+  | {
+      kind: 'compare';
+      repoPath: string;
+      base: string;
+      target: string;
+      baseLabel: string;
+      targetLabel: string;
+      threeDot: boolean;
+    };
 
 export interface FullDiffModalProps {
   open: boolean;
@@ -29,6 +46,14 @@ export interface FullDiffModalProps {
   initialPath?: string | null;
   /** When set, sidebar clicks fetch only that file's patch from this source. */
   source?: FullDiffSource | null;
+  /** Re-open a comparison after toggling three-dot mode or swapping sides. */
+  onCompareChange?(
+    base: string,
+    target: string,
+    baseLabel: string,
+    targetLabel: string,
+    threeDot: boolean,
+  ): void;
   onClose(): void;
 }
 
@@ -86,7 +111,8 @@ function placeholderFile(summary: FileDiffSummary): FileDiff {
  * The explicit "All files" action still uses the capped full-diff endpoints.
  */
 export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | null {
-  const { open, title, subtitle, files, loading, repoPath, initialPath, source, onClose } = props;
+  const { open, title, subtitle, files, loading, repoPath, initialPath, source, onCompareChange, onClose } =
+    props;
   const [filter, setFilter] = React.useState('');
   const [selectedPath, setSelectedPath] = React.useState<string | null>(null);
   const [collapsed, setCollapsed] = React.useState<ReadonlySet<string>>(new Set());
@@ -96,6 +122,9 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
   const [allPatches, setAllPatches] = React.useState<FileDiff[] | null>(null);
   const [allLoading, setAllLoading] = React.useState(false);
   const [allError, setAllError] = React.useState<string | null>(null);
+  // GIT-78: persisted through HostBridge, so a split preference survives
+  // closing the modal and works identically in Tauri and VS Code webviews.
+  const [viewMode, setViewMode] = useDiffViewMode();
 
   const modalRef = React.useRef<HTMLDivElement | null>(null);
   const closeRef = React.useRef<HTMLButtonElement | null>(null);
@@ -142,12 +171,21 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
         const patch =
           source.kind === 'commit'
             ? await getCommitFileDiff(source.repoPath, source.hash, summary.path, summary.oldPath)
-            : await getWorkingFileDiff(
-                source.repoPath,
-                source.staged,
-                summary.path,
-                summary.oldPath,
-              );
+            : source.kind === 'compare'
+              ? await getCompareFileDiff(
+                  source.repoPath,
+                  source.base,
+                  source.target,
+                  source.threeDot,
+                  summary.path,
+                  summary.oldPath,
+                )
+              : await getWorkingFileDiff(
+                  source.repoPath,
+                  source.staged,
+                  summary.path,
+                  summary.oldPath,
+                );
         if (requestId !== pathRequestRef.current.get(summary.path)) return;
         setPatches((previous) => ({
           ...previous,
@@ -196,7 +234,9 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
       const all =
         source.kind === 'commit'
           ? await getCommitDiff(source.repoPath, source.hash)
-          : await getWorkingDiff(source.repoPath, source.staged);
+          : source.kind === 'compare'
+            ? await getCompareDiff(source.repoPath, source.base, source.target, source.threeDot)
+            : await getWorkingDiff(source.repoPath, source.staged);
       if (requestId === allRequestRef.current) setAllPatches(all ?? []);
     } catch (reason) {
       if (requestId === allRequestRef.current) setAllError(formatError(reason));
@@ -206,6 +246,27 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
   }, [source, allPatches, allLoading]);
   const loadAllRef = React.useRef(loadAll);
   loadAllRef.current = loadAll;
+
+  // Switching comparison direction or mode invalidates every cached patch:
+  // the same path can have a completely different diff on the new side.
+  const resetPatches = React.useCallback(() => {
+    pathRequestRef.current.clear();
+    allRequestRef.current += 1;
+    initialAppliedRef.current = false;
+    setSelectedPath(null);
+    setPatches({});
+    setLoadingPaths(new Set());
+    setErrors({});
+    setAllPatches(null);
+    setAllLoading(false);
+    setAllError(null);
+  }, []);
+
+  const changeCompare = (next: CompareRequest): void => {
+    if (!onCompareChange) return;
+    resetPatches();
+    onCompareChange(next.base, next.target, next.baseLabel, next.targetLabel, next.threeDot);
+  };
 
   const matchingFiles = React.useMemo(() => {
     const needle = filter.trim().toLowerCase();
@@ -253,6 +314,7 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
     (selectedPath !== null && loadingPaths.has(selectedPath)) ||
     (selectedPath === null && !allPatches && allLoading);
   const patchError = selectedPath ? errors[selectedPath] : null;
+  const compare = source?.kind === 'compare' ? source : null;
 
   // Scroll the right pane to the file selected in the left pane.
   React.useEffect(() => {
@@ -329,9 +391,41 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
             <div className="full-diff-title" title={title}>{title}</div>
             {subtitle && <div className="full-diff-subtitle">{subtitle}</div>}
           </div>
+          {compare && (
+            <div className="full-diff-compare-controls" role="group" aria-label="Comparison mode">
+              <button
+                type="button"
+                className={`compare-mode${compare.threeDot ? ' is-active' : ''}`}
+                aria-pressed={compare.threeDot}
+                title="Diff against the merge base (PR-style, ...)"
+                onClick={() => changeCompare(withThreeDot(compare, true))}
+              >
+                Branch changes (…)
+              </button>
+              <button
+                type="button"
+                className={`compare-mode${!compare.threeDot ? ' is-active' : ''}`}
+                aria-pressed={!compare.threeDot}
+                title="Direct tree diff (..)"
+                onClick={() => changeCompare(withThreeDot(compare, false))}
+              >
+                Direct diff (..)
+              </button>
+              <button
+                type="button"
+                className="compare-swap"
+                title="Swap comparison direction"
+                aria-label="Swap comparison direction"
+                onClick={() => changeCompare(swapCompare(compare))}
+              >
+                ⇄
+              </button>
+            </div>
+          )}
           {selectedPath && (
             <OpenFileButton repoPath={repoPath} relativePath={selectedPath} />
           )}
+          <DiffViewModeToggle mode={viewMode} onChange={setViewMode} />
           <div className="full-diff-stats" aria-label="Diff summary">
             <span title="Changed files">
               {safeFiles.length} {safeFiles.length === 1 ? 'file' : 'files'}
@@ -431,6 +525,7 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
                 fileId={(_file, index) => fileId(index)}
                 collapsedPaths={collapsed}
                 onToggleCollapse={toggleCollapse}
+                viewMode={viewMode}
               />
             )}
           </main>

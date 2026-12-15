@@ -10,18 +10,32 @@ export interface BranchNameDialogProps {
   open: boolean;
   onConfirm(name: string): void;
   onCancel(): void;
+  /** Pre-fill the field (GIT-76 reuses this dialog to rename a branch). */
+  initialName?: string;
+  title?: string;
+  description?: string;
+  confirmLabel?: string;
 }
 
-/** Small in-app replacement for `window.prompt` when creating a branch. */
-export function BranchNameDialog({ open, onConfirm, onCancel }: BranchNameDialogProps) {
-  const [name, setName] = useState('');
+/** Small in-app replacement for `window.prompt` for branch name entry. */
+export function BranchNameDialog({
+  open,
+  onConfirm,
+  onCancel,
+  initialName = '',
+  title = 'New branch',
+  description = 'Creates the branch from the currently selected commit and checks it out.',
+  confirmLabel = 'Create branch',
+}: BranchNameDialogProps) {
+  const [name, setName] = useState(initialName);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!open) return;
+    setName(initialName);
     inputRef.current?.focus();
     inputRef.current?.select();
-  }, [open]);
+  }, [open, initialName]);
 
   if (!open) return null;
 
@@ -47,7 +61,7 @@ export function BranchNameDialog({ open, onConfirm, onCancel }: BranchNameDialog
         aria-modal="true"
         aria-labelledby="new-branch-title"
       >
-        <h2 id="new-branch-title" className="modal-title">New branch</h2>
+        <h2 id="new-branch-title" className="modal-title">{title}</h2>
         <form onSubmit={handleSubmit}>
           <div className="modal-field">
             <label htmlFor="new-branch-name">Branch name</label>
@@ -62,13 +76,11 @@ export function BranchNameDialog({ open, onConfirm, onCancel }: BranchNameDialog
               spellCheck={false}
             />
           </div>
-          <p className="modal-message">
-            Creates the branch from the currently selected commit and checks it out.
-          </p>
+          <p className="modal-message">{description}</p>
           <div className="modal-actions">
             <button type="button" className="btn" onClick={onCancel}>Cancel</button>
-            <button type="submit" className="btn btn--primary" disabled={!trimmed}>
-              Create branch
+            <button type="submit" className="btn btn--primary" disabled={!trimmed || trimmed === initialName}>
+              {confirmLabel}
             </button>
           </div>
         </form>

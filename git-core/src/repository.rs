@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{GitError, GitErrorKind, Result};
 use crate::history::filter_decorations;
-use crate::model::{HeadInfo, RepoSnapshot, RepoValidation, SnapshotOptions};
+use crate::model::{HeadInfo, RepoOperation, RepoSnapshot, RepoValidation, SnapshotOptions};
 use crate::util::{is_git_repo, repo_root, run_git_checked, run_git_text, short_hash};
 use crate::GitRepo;
 
@@ -118,6 +118,25 @@ impl GitRepo {
         })
     }
 
+    /// Path to this worktree's **private** git directory (GIT-76).
+    ///
+    /// `git rev-parse --git-dir` reports `.git` in the main worktree and an
+    /// absolute `<common>/.git/worktrees/<name>` path in a linked worktree.
+    /// Reading state files here — never in `--git-common-dir` — is what makes
+    /// operation detection accurate for each worktree independently.
+    pub(crate) fn private_git_dir(root: &Path) -> Result<PathBuf> {
+        let raw = run_git_text(root, ["rev-parse", "--git-dir"])?;
+        let dir = PathBuf::from(raw.trim());
+        Ok(if dir.is_absolute() { dir } else { root.join(dir) })
+    }
+
+    /// The operation currently in progress in this worktree, if any. Cheap
+    /// filesystem probes only: no extra git subprocess beyond resolving the
+    /// private git dir, which is one `rev-parse` per snapshot.
+    pub fn current_operation(&self) -> Result<Option<RepoOperation>> {
+        Ok(detect_operation(&Self::private_git_dir(self.root())?))
+    }
+
     /// A complete point-in-time view consumed by the UI refresh loop, using
     /// the default history window (current branch, 1000 commits).
     pub fn snapshot(&self) -> Result<RepoSnapshot> {
@@ -170,6 +189,8 @@ impl GitRepo {
             remote_branches: refs.remote_branches,
             tags: refs.tags,
             worktrees: self.list_worktrees()?,
+            operation: self.current_operation()?,
+            stashes: self.list_stashes()?,
             status,
             ahead,
             behind,
@@ -212,8 +233,23 @@ impl GitRepo {
     }
 }
 
-#[allow(dead_code)]
-fn _unused_path_type(_: &PathBuf) {}
+/// Map standard git state files to an in-progress operation. Ordered so that
+/// the most specific state wins: a rebase's sequencer directory can coexist
+/// with `CHERRY_PICK_HEAD`/`REVERT_HEAD` while applying a patch, but it is
+/// still a rebase from the user's point of view.
+fn detect_operation(git_dir: &Path) -> Option<RepoOperation> {
+    if git_dir.join("MERGE_HEAD").exists() {
+        Some(RepoOperation::Merge)
+    } else if git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists() {
+        Some(RepoOperation::Rebase)
+    } else if git_dir.join("CHERRY_PICK_HEAD").exists() {
+        Some(RepoOperation::CherryPick)
+    } else if git_dir.join("REVERT_HEAD").exists() {
+        Some(RepoOperation::Revert)
+    } else {
+        None
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -279,6 +315,25 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
             String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+
+        /// Like `git` but tolerates a non-zero exit (conflicting operations).
+        fn git_allow_fail(&self, args: &[&str]) -> String {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&self.dir)
+                .env("GIT_AUTHOR_NAME", "Test User")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test User")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .env("GIT_EDITOR", "true")
+                .env("GIT_MERGE_AUTOEDIT", "no")
+                .env("GIT_CONFIG_GLOBAL", &self.config_file)
+                .env("GIT_CONFIG_SYSTEM", &self.config_file)
+                .args(args)
+                .output()
+                .expect("run git");
+            String::from_utf8_lossy(&output.stdout).to_string()
         }
 
         fn default_branch(&self) -> String {
@@ -395,5 +450,147 @@ mod tests {
         assert!(paged.decorations.contains_key(&second));
         // Ref lists are always complete, independent of the history window.
         assert!(paged.tags.iter().any(|tag| tag.name == "v1"));
+    }
+
+    #[test]
+    fn detect_operation_reads_private_state_files_in_priority_order() {
+        let base = std::env::temp_dir().join(format!(
+            "gitcore-operation-state-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let git_dir = base.join(".git");
+        fs::create_dir_all(&git_dir).expect("create fake git dir");
+        assert_eq!(detect_operation(&git_dir), None);
+
+        fs::write(git_dir.join("REVERT_HEAD"), b"abc").unwrap();
+        assert_eq!(detect_operation(&git_dir), Some(RepoOperation::Revert));
+        fs::write(git_dir.join("CHERRY_PICK_HEAD"), b"abc").unwrap();
+        assert_eq!(detect_operation(&git_dir), Some(RepoOperation::CherryPick));
+        fs::create_dir(git_dir.join("rebase-apply")).unwrap();
+        assert_eq!(detect_operation(&git_dir), Some(RepoOperation::Rebase));
+        fs::create_dir(git_dir.join("rebase-merge")).unwrap();
+        assert_eq!(detect_operation(&git_dir), Some(RepoOperation::Rebase));
+        fs::write(git_dir.join("MERGE_HEAD"), b"abc").unwrap();
+        // A merge wins even if lower-priority state files also exist.
+        assert_eq!(detect_operation(&git_dir), Some(RepoOperation::Merge));
+
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn snapshot_detects_merge_cherry_pick_and_revert_operations() {
+        // --- merge conflict ---
+        let merge = TestRepo::new();
+        merge.write("file.txt", b"base\n");
+        merge.git(&["add", "-A"]);
+        merge.git(&["commit", "-q", "-m", "base"]);
+        merge.git(&["checkout", "-q", "-b", "feature"]);
+        merge.write("file.txt", b"theirs\n");
+        merge.git(&["commit", "-qam", "theirs"]);
+        merge.git(&["checkout", "-q", "main"]);
+        merge.write("file.txt", b"ours\n");
+        merge.git(&["commit", "-qam", "ours"]);
+        assert_eq!(merge.repo.current_operation().expect("operation"), None);
+        merge.git_allow_fail(&["merge", "--no-edit", "--", "feature"]);
+        assert_eq!(
+            merge.repo.snapshot().expect("snapshot").operation,
+            Some(RepoOperation::Merge)
+        );
+        merge.git(&["merge", "--abort"]);
+        assert_eq!(merge.repo.current_operation().expect("operation"), None);
+
+        // --- cherry-pick conflict ---
+        let pick = TestRepo::new();
+        pick.write("file.txt", b"base\n");
+        pick.git(&["add", "-A"]);
+        pick.git(&["commit", "-q", "-m", "base"]);
+        pick.git(&["checkout", "-q", "-b", "feature"]);
+        pick.write("file.txt", b"theirs\n");
+        pick.git(&["commit", "-qam", "theirs"]);
+        pick.git(&["checkout", "-q", "main"]);
+        pick.write("file.txt", b"ours\n");
+        pick.git(&["commit", "-qam", "ours"]);
+        pick.git_allow_fail(&["cherry-pick", "feature"]);
+        assert_eq!(
+            pick.repo.current_operation().expect("operation"),
+            Some(RepoOperation::CherryPick)
+        );
+        pick.git(&["cherry-pick", "--abort"]);
+
+        // --- revert conflict ---
+        let revert = TestRepo::new();
+        revert.write("file.txt", b"one\n");
+        revert.git(&["add", "-A"]);
+        revert.git(&["commit", "-q", "-m", "one"]);
+        revert.write("file.txt", b"two\n");
+        revert.git(&["commit", "-qam", "two"]);
+        let target = revert.git(&["rev-parse", "HEAD"]);
+        revert.write("file.txt", b"three\n");
+        revert.git(&["commit", "-qam", "three"]);
+        revert.git_allow_fail(&["revert", "--no-edit", &target]);
+        assert_eq!(
+            revert.repo.current_operation().expect("operation"),
+            Some(RepoOperation::Revert)
+        );
+        revert.git(&["revert", "--abort"]);
+    }
+
+    #[test]
+    fn operation_state_is_private_to_each_linked_worktree() {
+        let t = TestRepo::new();
+        t.write("file.txt", b"base\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "base"]);
+        t.git(&["checkout", "-q", "-b", "feature"]);
+        t.write("file.txt", b"theirs\n");
+        t.git(&["commit", "-qam", "theirs"]);
+        t.git(&["checkout", "-q", "main"]);
+        t.write("file.txt", b"ours\n");
+        t.git(&["commit", "-qam", "ours"]);
+
+        // A linked worktree under the main worktree keeps cleanup simple; its
+        // private state lives in .git/worktrees/<name>, never in the main .git.
+        let linked = t.dir.join("linked");
+        t.git(&["worktree", "add", "-q", linked.to_str().unwrap()]);
+
+        // Conflict only in the linked worktree.
+        let linked_repo = GitRepo::open(&linked).expect("open linked worktree");
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&linked)
+            .env("GIT_EDITOR", "true")
+            .args(["merge", "--no-edit", "--", "feature"])
+            .output()
+            .expect("merge in linked worktree");
+        assert!(!out.status.success(), "merge should conflict");
+
+        assert_eq!(
+            t.repo.snapshot().expect("main snapshot").operation,
+            None,
+            "the main worktree must not report another worktree's merge"
+        );
+        assert_eq!(
+            linked_repo.snapshot().expect("linked snapshot").operation,
+            Some(RepoOperation::Merge)
+        );
+        assert!(
+            linked_repo
+                .snapshot()
+                .expect("linked snapshot")
+                .status
+                .expect("status")
+                .has_conflicts
+        );
+
+        // Aborting in the linked worktree clears only its state.
+        Command::new("git")
+            .arg("-C")
+            .arg(&linked)
+            .args(["merge", "--abort"])
+            .output()
+            .expect("abort linked merge");
+        assert_eq!(linked_repo.current_operation().expect("operation"), None);
+        assert_eq!(t.repo.current_operation().expect("operation"), None);
     }
 }
