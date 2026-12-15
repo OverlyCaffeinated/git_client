@@ -41,18 +41,44 @@ function prefix(kind: Kind): string {
   return kind === 'add' ? '+' : kind === 'del' ? '-' : ' ';
 }
 
-function isAdded(file: FileDiff, hunk: DiffHunk): boolean {
-  if (String(file.status ?? '').toLowerCase() === 'added') return true;
-  return hunk.oldLines === 0 && hunk.oldStart === 0 && !file.oldPath;
+function status(file: FileDiff): string {
+  return String(file.status ?? '').toLowerCase();
 }
 
-function isDeleted(file: FileDiff, hunk: DiffHunk): boolean {
-  if (String(file.status ?? '').toLowerCase() === 'deleted') return true;
-  return hunk.newLines === 0 && hunk.newStart === 0;
+/**
+ * An added/untracked file. The status alone decides this: inferring it from a
+ * `-0,0` hunk misclassifies a modified file that only gains lines at EOF.
+ */
+function isAdded(file: FileDiff): boolean {
+  const value = status(file);
+  return value === 'added' || value === 'a' || value === 'untracked' || value === 'u';
+}
+
+/** A deleted file. A tracked file emptied to zero bytes is *modified*, not deleted. */
+function isDeleted(file: FileDiff): boolean {
+  const value = status(file);
+  return value === 'deleted' || value === 'd';
 }
 
 function oldPath(file: FileDiff): string {
   return file.oldPath || file.path;
+}
+
+/** Git C-quotes a path only when it contains characters that would be ambiguous. */
+function quotePath(path: string): string {
+  if (!/["\\\t\n\r]/.test(path) && !path.startsWith(' ') && !path.endsWith(' ')) {
+    return path;
+  }
+  return `"${path
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\t/g, '\\t')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')}"`;
+}
+
+function headerPath(prefixValue: string, path: string): string {
+  return quotePath(`${prefixValue}${path}`);
 }
 
 interface Emitted {
@@ -75,8 +101,10 @@ function emitLines(
   wholeHunk: boolean,
 ): Emitted[] {
   const out: Emitted[] = [];
-  let oldCursor = hunk.oldStart;
-  let newCursor = hunk.newStart;
+  // A side that starts at 0 (an added or deleted file) has no original lines;
+  // if a conversion introduces lines on it they must be numbered from 1.
+  let oldCursor = hunk.oldStart || 1;
+  let newCursor = hunk.newStart || 1;
 
   hunk.lines.forEach((line, index) => {
     const kind = kindOf(line);
@@ -90,19 +118,24 @@ function emitLines(
       output = reverse && kind === 'add' ? 'ctx' : !reverse && kind === 'del' ? 'ctx' : 'drop';
     }
     if (output === 'drop') {
-      // Dropped lines still occupied their own side of the original hunk.
-      if (kind === 'del') oldCursor += 1;
-      else newCursor += 1;
+      // The line is absent from both sides of the rebuilt patch. Advancing a
+      // cursor here would shift the start of any later first-surviving line,
+      // so leave the counters untouched: subsequent lines are renumbered as
+      // though the dropped line never existed.
       return;
     }
 
+    const converted = output === 'ctx' && kind !== 'ctx';
     const oldNumber = kind === 'add' ? (output === 'ctx' ? oldCursor : null) : oldCursor;
     const newNumber = kind === 'del' ? (output === 'ctx' ? newCursor : null) : newCursor;
     out.push({
       text: `${prefix(output)}${line.content}`,
       oldNumber,
       newNumber,
-      noNewline: Boolean(line.noNewline),
+      // A change converted to context cannot carry the end-of-file marker in
+      // the middle of a hunk; `\ No newline...` is only valid for the final
+      // line on a side, which `assemble` decides.
+      noNewline: Boolean(line.noNewline) && !converted,
     });
 
     if (kind === 'ctx') {
@@ -121,12 +154,6 @@ function emitLines(
 }
 
 function assemble(file: FileDiff, hunk: DiffHunk, lines: Emitted[]): string {
-  const added = isAdded(file, hunk);
-  const deleted = isDeleted(file, hunk);
-  const path = file.path || oldPath(file);
-  const oldFile = added ? '/dev/null' : `a/${oldPath(file) || path}`;
-  const newFile = deleted ? '/dev/null' : `b/${path || oldPath(file)}`;
-
   let oldCount = 0;
   let newCount = 0;
   let oldStart = hunk.oldStart;
@@ -160,20 +187,37 @@ function assemble(file: FileDiff, hunk: DiffHunk, lines: Emitted[]): string {
   const marker = hunk.header?.lastIndexOf('@@') ?? -1;
   const section = marker >= 0 && hunk.header ? hunk.header.slice(marker + 2) : '';
 
+  // `/dev/null` and a `new`/`deleted file mode` line are only correct when the
+  // *rebuilt* side is completely empty and the source file is genuinely added
+  // or deleted. A partial selection on an added/deleted file produces an
+  // ordinary modification patch instead.
+  const newFile = isAdded(file) && oldCount === 0;
+  const deletedFile = isDeleted(file) && newCount === 0;
+
+  const from = oldPath(file) || file.path || '';
+  const to = file.path || from;
   const header = [
-    `diff --git a/${oldPath(file) || path} b/${path || oldPath(file)}`,
-    ...(added ? ['new file mode 100644'] : []),
-    ...(deleted ? ['deleted file mode 100644'] : []),
-    `--- ${oldFile}`,
-    `+++ ${newFile}`,
+    `diff --git ${headerPath('a/', from)} ${headerPath('b/', to)}`,
+    ...(newFile ? ['new file mode 100644'] : []),
+    ...(deletedFile ? ['deleted file mode 100644'] : []),
+    `--- ${newFile ? '/dev/null' : headerPath('a/', from)}`,
+    `+++ ${deletedFile ? '/dev/null' : headerPath('b/', to)}`,
     `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@${section}`,
   ];
 
+  // `\ No newline at end of file` is only valid on the final line of a side.
+  let lastOld = -1;
+  let lastNew = -1;
+  lines.forEach((line, index) => {
+    const marker = line.text.charAt(0);
+    if (marker === '-' || marker === ' ') lastOld = index;
+    if (marker === '+' || marker === ' ') lastNew = index;
+  });
   const body: string[] = [];
-  for (const line of lines) {
+  lines.forEach((line, index) => {
     body.push(line.text);
-    if (line.noNewline) body.push(NO_NEWLINE);
-  }
+    if (line.noNewline && (index === lastOld || index === lastNew)) body.push(NO_NEWLINE);
+  });
   return [...header, ...body].join('\n') + '\n';
 }
 

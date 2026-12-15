@@ -312,7 +312,7 @@ export default function App() {
   const [showAllWorkingFiles, setShowAllWorkingFiles] = useState(false);
 
   // Full-size changed-files diff modal (GIT-47), scoped to the active tab.
-  type FullDiffTarget = { kind: 'commit'; hash: string } | { kind: 'working' };
+  type FullDiffTarget = { kind: 'commit'; hash: string } | { kind: 'working'; staged: boolean };
   const [fullDiff, setFullDiff] = useState<FullDiffTarget | null>(null);
   const [fullDiffFiles, setFullDiffFiles] = useState<FileDiffSummary[]>([]);
   const [fullDiffLoading, setFullDiffLoading] = useState(false);
@@ -361,12 +361,6 @@ export default function App() {
   const statusLoading = !!snapshot && status === null;
   const stagedSignature =
     status?.staged.map((file) => `${file.path}:${file.status}`).join('\u0000') ?? '';
-  // "All files" can mix staged and unstaged patches: each hunk gets the
-  // matching action from the status the user actually saw.
-  const stagedPaths = useMemo(
-    () => new Set((status?.staged ?? []).map((file) => file.path)),
-    [status],
-  );
 
   // A selection only makes sense while its file is still in the section it was
   // picked from. Deriving this instead of trusting the raw state keeps the diff
@@ -1004,11 +998,19 @@ export default function App() {
   const openWorkingDiff = useCallback(() => {
     if (!repoPath || !status) return;
     fullDiffRequestRef.current += 1;
-    // Build the summary list from the status snapshot already in memory.
-    // The modal fetches only the patches the user asks for; eagerly calling
-    // getWorkingDiff here would compute every hunk only to throw it away.
-    const changes = workingStaged ? status.staged : [...status.unstaged, ...status.untracked];
-    setFullDiff({ kind: 'working' });
+    // Freeze the side the user opened. Staging the last hunk of an unstaged
+    // file must not silently remount the modal into the staged view with a
+    // stale file list; the modal stays on the side it was opened from.
+    setFullDiff({ kind: 'working', staged: workingStaged });
+    setFullDiffInitialPath(effectiveSelection?.path ?? null);
+    setFullDiffLoading(false);
+  }, [repoPath, workingStaged, effectiveSelection?.path]);
+
+  // Keep the modal's sidebar in sync with status changes (patches land, files
+  // move between sections) while it stays open on the same side.
+  useEffect(() => {
+    if (!fullDiff || fullDiff.kind !== 'working' || !status) return;
+    const changes = fullDiff.staged ? status.staged : [...status.unstaged, ...status.untracked];
     setFullDiffFiles(
       changes.map((file) => ({
         path: file.path,
@@ -1019,9 +1021,7 @@ export default function App() {
         isBinary: false,
       })),
     );
-    setFullDiffInitialPath(effectiveSelection?.path ?? null);
-    setFullDiffLoading(false);
-  }, [repoPath, status, workingStaged, effectiveSelection?.path]);
+  }, [fullDiff, status]);
 
   const closeFullDiff = useCallback(() => {
     fullDiffRequestRef.current += 1;
@@ -1102,7 +1102,7 @@ export default function App() {
     fullDiff && repoPath
       ? fullDiff.kind === 'commit'
         ? { kind: 'commit', repoPath, hash: fullDiff.hash }
-        : { kind: 'working', repoPath, staged: workingStaged }
+        : { kind: 'working', repoPath, staged: fullDiff.staged }
       : null;
 
   useShortcuts(
@@ -1286,7 +1286,6 @@ export default function App() {
                     repoPath={repoPath}
                     mode="working"
                     staged={workingStaged}
-                    stagedPaths={stagedPaths}
                     onApplyPatch={handleApplyPatch}
                   />
                 </div>
@@ -1304,7 +1303,7 @@ export default function App() {
       <ShortcutsOverlay open={shortcutsOpen} onClose={closeShortcuts} hostKind={host.kind} />
       {fullDiff && (
         <FullDiffModal
-          key={`${fullDiff.kind}:${fullDiff.kind === 'commit' ? fullDiff.hash : workingStaged}`}
+          key={`${fullDiff.kind}:${fullDiff.kind === 'commit' ? fullDiff.hash : fullDiff.staged}`}
           open
           title={fullDiffTitle}
           subtitle={fullDiffSubtitle}

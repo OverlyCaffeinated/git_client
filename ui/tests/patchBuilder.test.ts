@@ -260,7 +260,7 @@ const NO_NEWLINE = '\\ No newline at end of file';
       'new file mode 100644',
       '--- /dev/null',
       '+++ b/new.txt',
-      '@@ -0,0 +2,1 @@',
+      '@@ -0,0 +1,1 @@',
       '+world',
     ]),
   );
@@ -315,6 +315,139 @@ const NO_NEWLINE = '\\ No newline at end of file';
       '@@ -1,1 +0,0 @@',
       '-old',
       NO_NEWLINE,
+    ]),
+  );
+}
+
+// Regression: a tracked file emptied to zero bytes is modified, not deleted,
+// so it must keep a regular header instead of deleting itself from the index.
+{
+  const f = file('emptied.txt', 'modified', [
+    hunk('@@ -1,2 +0,0 @@', [
+      line('deletion', 'one', 1),
+      line('deletion', 'two', 2),
+    ]),
+  ]);
+  assert.equal(
+    buildHunkPatch(f, f.hunks[0]),
+    patchText([
+      'diff --git a/emptied.txt b/emptied.txt',
+      '--- a/emptied.txt',
+      '+++ b/emptied.txt',
+      '@@ -1,2 +0,0 @@',
+      '-one',
+      '-two',
+    ]),
+  );
+}
+
+// Regression: partial unstage of an added file turns the remaining `+` lines
+// into context, which requires a regular patch, not a new-file patch.
+{
+  const added = file('new.txt', 'added', [
+    hunk('@@ -0,0 +1,2 @@', [
+      line('addition', 'hello', null, 1),
+      line('addition', 'world', null, 2),
+    ]),
+  ]);
+  assert.equal(
+    buildLineSelectionPatch(added, added.hunks[0], new Set([1]), true),
+    patchText([
+      'diff --git a/new.txt b/new.txt',
+      '--- a/new.txt',
+      '+++ b/new.txt',
+      '@@ -1,1 +1,2 @@',
+      ' hello',
+      '+world',
+    ]),
+  );
+}
+
+// Regression: partial stage of a deleted file keeps the unselected deletions
+// as context, so the rebuilt patch is a regular modification.
+{
+  const deleted = file('gone.txt', 'deleted', [
+    hunk('@@ -1,2 +0,0 @@', [
+      line('deletion', 'one', 1),
+      line('deletion', 'two', 2),
+    ]),
+  ]);
+  assert.equal(
+    buildLineSelectionPatch(deleted, deleted.hunks[0], new Set([0]), false),
+    patchText([
+      'diff --git a/gone.txt b/gone.txt',
+      '--- a/gone.txt',
+      '+++ b/gone.txt',
+      '@@ -1,2 +1,1 @@',
+      '-one',
+      ' two',
+    ]),
+  );
+}
+
+// Regression: dropping leading `+` lines must not shift newStart off 1.
+{
+  const f = file('a.txt', 'modified', [
+    hunk('@@ -1,1 +1,3 @@', [
+      line('addition', 'a', null, 1),
+      line('addition', 'b', null, 2),
+      line('context', 'tail', 1, 3),
+    ]),
+  ]);
+  assert.equal(
+    buildLineSelectionPatch(f, f.hunks[0], new Set([1]), false),
+    patchText([
+      'diff --git a/a.txt b/a.txt',
+      '--- a/a.txt',
+      '+++ b/a.txt',
+      '@@ -1,1 +1,2 @@',
+      '+b',
+      ' tail',
+    ]),
+  );
+}
+
+// Regression: converting a no-newline deletion into context must not leave a
+// `\ No newline...` marker in the middle of the rebuilt hunk.
+{
+  const f = file('tail.txt', 'modified', [
+    hunk('@@ -1,1 +1,3 @@', [
+      line('deletion', 'old', 1, null, true),
+      line('addition', 'old2', null, 1),
+      line('addition', 'new', null, 2),
+    ]),
+  ]);
+  assert.equal(
+    buildLineSelectionPatch(f, f.hunks[0], new Set([2]), false),
+    patchText([
+      'diff --git a/tail.txt b/tail.txt',
+      '--- a/tail.txt',
+      '+++ b/tail.txt',
+      '@@ -1,1 +1,2 @@',
+      ' old',
+      '+new',
+    ]),
+  );
+}
+
+// Regression: paths with characters that are ambiguous in a patch header are
+// C-quoted on both the diff --git and ---/+++ lines.
+{
+  const f = file('quo"te.txt', 'modified', [
+    hunk('@@ -1,1 +1,2 @@', [
+      line('context', 'x', 1, 1),
+      line('addition', 'y', null, 2),
+    ]),
+  ]);
+  assert.equal(
+    buildHunkPatch(f, f.hunks[0]),
+    patchText([
+      'diff --git "a/quo\\"te.txt" "b/quo\\"te.txt"',
+      '--- "a/quo\\"te.txt"',
+      '+++ "b/quo\\"te.txt"',
+      '@@ -1,1 +1,2 @@',
+      ' x',
+      '+y',
     ]),
   );
 }

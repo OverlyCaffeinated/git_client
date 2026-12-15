@@ -140,8 +140,8 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
 
   // Latest values for the reload effect: that effect intentionally depends on
   // `reloadToken` alone, so selecting a different file cannot refetch patches.
-  const latestRef = React.useRef({ open, source, selectedPath, initialPath, safeFiles });
-  latestRef.current = { open, source, selectedPath, initialPath, safeFiles };
+  const latestRef = React.useRef({ open, source, selectedPath, initialPath, safeFiles, allPatches });
+  latestRef.current = { open, source, selectedPath, initialPath, safeFiles, allPatches };
   const firstReloadRef = React.useRef(true);
 
   const loadPatch = React.useCallback(
@@ -208,21 +208,39 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
       firstReloadRef.current = false;
       return;
     }
-    const { open: isOpen, source: activeSource, selectedPath: selected, initialPath: initial, safeFiles: summaries } = latestRef.current;
+    const {
+      open: isOpen,
+      source: activeSource,
+      selectedPath: selected,
+      initialPath: initial,
+      safeFiles: summaries,
+      allPatches: hadAll,
+    } = latestRef.current;
     if (!isOpen || !activeSource) return;
     pathRequestRef.current.clear();
     allRequestRef.current += 1;
     setPatches({});
     setErrors({});
     setAllPatches(null);
+    // Clearing the request ids invalidates in-flight loads, whose `finally`
+    // can no longer clear their own spinner. Reset both explicitly or the
+    // affected rows stay stuck in the loading state forever.
+    setLoadingPaths(new Set());
+    setAllLoading(false);
     setCollapsed(new Set());
+    if (selected === null && hadAll) {
+      // The "All files" view was active: refetch the whole diff, otherwise
+      // every file except the first would disappear from the sidebar.
+      void loadAllRef.current(true);
+      return;
+    }
     const target = selected ?? initial ?? summaries[0]?.path ?? null;
     const summary = summaries.find((candidate) => candidate.path === target);
     if (summary) void loadPatchRef.current(summary, true);
   }, [reloadToken]);
 
-  const loadAll = React.useCallback(async (): Promise<void> => {
-    if (!source || allPatches || allLoading) return;
+  const loadAll = React.useCallback(async (force = false): Promise<void> => {
+    if (!source || (!force && (allPatches || allLoading))) return;
     const requestId = ++allRequestRef.current;
     setAllLoading(true);
     setAllError(null);
@@ -238,7 +256,7 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
       if (requestId === allRequestRef.current) setAllLoading(false);
     }
   }, [source, allPatches, allLoading]);
-  const loadAllRef = React.useRef(loadAll);
+  const loadAllRef = React.useRef<(force?: boolean) => Promise<void>>(loadAll);
   loadAllRef.current = loadAll;
 
   const matchingFiles = React.useMemo(() => {

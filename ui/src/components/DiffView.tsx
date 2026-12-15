@@ -25,8 +25,6 @@ export interface DiffViewProps {
   mode?: 'working' | 'commit';
   /** True for the staged (HEAD→index) side of the working tree. */
   staged?: boolean;
-  /** Per-file override for the "All files" view, which can mix both sides. */
-  stagedPaths?: ReadonlySet<string>;
   /** Receives a ready-to-send patch; App owns the RPC and confirmation. */
   onApplyPatch?: (request: PatchRequest) => void;
 }
@@ -165,7 +163,14 @@ export const canMutateFile = (file: FileDiff): boolean => {
   const status = String(file.status ?? '').toLowerCase();
   if (file.isBinary || file.truncated || file.path.endsWith('/')) return false;
   // Untracked previews are synthetic; renames/copies need extra mode headers.
-  if (['untracked', 'u', 'renamed', 'r', 'copied', 'c'].includes(status)) return false;
+  // Type changes need old/new mode lines and conflicts cannot be patched at all.
+  if (
+    ['untracked', 'u', 'renamed', 'r', 'copied', 'c', 'typechanged', 't', 'conflict', 'x'].includes(
+      status,
+    )
+  ) {
+    return false;
+  }
   return (file.hunks ?? []).some((hunk) => (hunk.lines ?? []).length > 0);
 };
 
@@ -365,7 +370,6 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
     onToggleCollapse,
     mode = 'commit',
     staged = false,
-    stagedPaths,
     onApplyPatch,
   } = props;
 
@@ -373,14 +377,37 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
   const [selectedLines, setSelectedLines] = React.useState<Record<string, ReadonlySet<number>>>({});
   const lastClickRef = React.useRef<{ key: string; index: number } | null>(null);
 
+  // Line indices belong to the exact diff they were picked from. Clear them
+  // when the files, the staged/unstaged side, or the repository changes so a
+  // refresh or a branch switch cannot carry stale indices onto a different
+  // hunk (including an equal-length edit).
+  const filesSignature = (files ?? [])
+    .map((file) =>
+      [
+        file.path,
+        file.status,
+        (file.hunks ?? [])
+          .map((hunk) => `${hunk.header}:${hunk.lines?.length ?? 0}`)
+          .join('|'),
+      ].join(':'),
+    )
+    .join('\u0000');
+  React.useEffect(() => {
+    setSelectedLines({});
+    lastClickRef.current = null;
+  }, [filesSignature, staged, repoPath]);
+
   const toggleLine = React.useCallback(
     (key: string, index: number, shift: boolean, hunk: DiffHunk): void => {
       if (!isChangeLine(hunk.lines?.[index]?.origin)) return;
+      // Capture the anchor before mutating it: state updaters run later, and
+      // reading the ref inside the updater would see this click's index.
+      const anchor = lastClickRef.current;
       setSelectedLines((previous) => {
         const next = new Set(previous[key] ?? []);
-        if (shift && lastClickRef.current?.key === key) {
-          const from = Math.min(lastClickRef.current.index, index);
-          const to = Math.max(lastClickRef.current.index, index);
+        if (shift && anchor?.key === key) {
+          const from = Math.min(anchor.index, index);
+          const to = Math.max(anchor.index, index);
           for (let i = from; i <= to; i += 1) {
             if (isChangeLine(hunk.lines?.[i]?.origin)) next.add(i);
           }
@@ -398,9 +425,13 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
 
   const handleApply = React.useCallback(
     (request: PatchRequest): void => {
-      // A patch invalidates the hunk indices it was built from.
-      setSelectedLines({});
-      lastClickRef.current = null;
+      // A discard opens a confirmation dialog that may be cancelled, so keep
+      // the selection until the refresh proves the patch was applied. Applied
+      // patches immediately change the diff and invalidate their hunk indices.
+      if (request.action !== 'discard') {
+        setSelectedLines({});
+        lastClickRef.current = null;
+      }
       onApplyPatch?.(request);
     },
     [onApplyPatch],
@@ -527,14 +558,16 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
             {!collapsedPaths?.has(file.path) &&
               (file.hunks ?? []).map((hunk, hunkIndex) => {
                 const canMutate = mode === 'working' && Boolean(onApplyPatch) && canMutateFile(file);
-                const key = `${file.path}:${fileIndex}:${hunkIndex}:${hunk.header}:${hunk.lines?.length ?? 0}`;
+                // Include the side and repo so stale indices from the staged
+                // view or a previous repository can never match this hunk.
+                const key = `${repoPath ?? ''}:${String(staged)}:${file.path}:${fileIndex}:${hunkIndex}:${hunk.header}:${hunk.lines?.length ?? 0}`;
                 return (
                   <HunkView
                     key={hunkIndex}
                     hunk={hunk}
                     file={canMutate ? file : undefined}
                     canMutate={canMutate}
-                    staged={stagedPaths ? stagedPaths.has(file.path) : staged}
+                    staged={staged}
                     selected={selectedLines[key]}
                     onApplyPatch={canMutate ? handleApply : undefined}
                     onToggleLine={canMutate ? (index, shift) => toggleLine(key, index, shift, hunk) : undefined}

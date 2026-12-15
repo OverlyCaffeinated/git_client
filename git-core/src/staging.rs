@@ -113,10 +113,12 @@ impl GitRepo {
     /// temporary file or shell is involved. `--cached` targets the index,
     /// `--reverse` turns a forward patch into an unstage/discard operation, and
     /// `--whitespace=nowarn` keeps harmless trailing whitespace from blocking
-    /// an otherwise valid hunk. Failures carry Git's stderr on the structured
-    /// `GitError`, so the UI can show an actionable message with raw details.
+    /// an otherwise valid hunk. `--unidiff-zero` allows the 0-context hunks a
+    /// partial line selection can produce without weakening normal context
+    /// checks. Failures carry Git's stderr on the structured `GitError`, so the
+    /// UI can show an actionable message with raw details.
     pub fn apply_patch(&self, patch: &str, target: PatchTarget, reverse: bool) -> Result<()> {
-        let mut args: Vec<&str> = vec!["apply", "--whitespace=nowarn"];
+        let mut args: Vec<&str> = vec!["apply", "--whitespace=nowarn", "--unidiff-zero"];
         if target == PatchTarget::Index {
             args.push("--cached");
         }
