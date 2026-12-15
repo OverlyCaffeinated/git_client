@@ -737,7 +737,8 @@ body.is-resizing * {
   align-items: center;
   gap: 7px;
   width: 100%;
-  padding: 7px 12px;
+  /* The toggle button inside carries the vertical/left padding. */
+  padding: 0 8px 0 0;
   border: 0;
   background: transparent;
   color: var(--text-muted);
@@ -918,6 +919,9 @@ body.is-resizing * {
   position: fixed;
   z-index: 1500;
   min-width: 190px;
+  /* The title is nowrap; without a max-width the menu grows to fit long commit
+   * subjects and its right edge is clipped off-screen (GIT-74). */
+  max-width: 230px;
   padding: 5px;
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);

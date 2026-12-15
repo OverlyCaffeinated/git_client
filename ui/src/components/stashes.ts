@@ -18,9 +18,10 @@ export function filterStashes(stashes: StashEntry[], filter: string): StashEntry
   );
 }
 
-/** Auto-expand a useful, bounded list; collapse empty and very large ones. */
+/** Auto-expand a useful, bounded list; collapse only very large ones.
+ *  Zero stashes still expands: the next stash created appears immediately. */
 export function defaultStashesExpanded(count: number, autoCollapseAbove: number): boolean {
-  return count > 0 && count <= autoCollapseAbove;
+  return count <= autoCollapseAbove;
 }
 
 /** Show the user's message, not Git's `On <branch>: ...` reflog wrapper. */

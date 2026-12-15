@@ -29,6 +29,9 @@ function row(hash: string, lane: number, parents: Array<[string, number]>): Grap
 assert.deepEqual(computeWindowBounds(100, 28 * 10, 56, 2, 28), { start: 8, end: 14 });
 assert.deepEqual(computeWindowBounds(3, 0, 1000, 8, 28), { start: 0, end: 3 });
 assert.deepEqual(computeWindowBounds(0, 0, 600, 8, 28), { start: 0, end: 0 });
+// A scrollTop left over from a larger (pre-filter) list is clamped to the
+// current layout so the window never starts past the last row.
+assert.deepEqual(computeWindowBounds(3, 14_000, 600, 8, 28), { start: 3, end: 3 });
 
 // Row geometry is window-relative but never clamped: rows outside the window
 // get positions above 0 or past its height so rails can be drawn through it.

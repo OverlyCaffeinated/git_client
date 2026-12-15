@@ -6,7 +6,8 @@
 //! line-based format.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
 use crate::error::Result;
 use crate::model::{CommitSummary, Decoration, HistoryOptions, HistoryPage, HistoryScope};
@@ -29,16 +30,83 @@ fn looks_like_hex_rev(value: &str) -> bool {
     (4..=40).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// A query must be at least this long before it is treated as an exact SHA
+/// lookup. Shorter all-hex words (`dead`, `added`, `cafe`, `facade`, ...) are
+/// far more likely to be message text and must keep grepping messages (GIT-73).
+const MIN_SHA_QUERY_LEN: usize = 8;
+
 /// Filter values are always appended as a single `--<opt>=<value>` argument (or
-/// after a `--` separator for paths). Trimming and rejecting control characters
-/// keeps an empty/whitespace input from adding a meaningless option and stops a
-/// malformed value from ever reaching `Command::arg` (GIT-73).
-fn clean_filter(value: Option<&String>) -> Option<&str> {
-    let value = value?.trim();
-    if value.is_empty() || value.chars().any(char::is_control) {
-        return None;
+/// after a `--` separator for paths). Trimming whitespace and stripping control
+/// characters keeps an empty/whitespace input from adding a meaningless option
+/// while still honouring text pasted with newlines or tabs (GIT-73).
+fn clean_filter(value: Option<&String>) -> Option<String> {
+    let cleaned: String = value?
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect();
+    let cleaned = cleaned.trim().to_string();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Whether a path filter is lexically inside the repository. A path typed
+/// mid-keystroke can be absolute (`/tmp/file`) or escape via `..` (`../foo`);
+/// git rejects those with exit 128. Treat them as "no matches" so a debounced
+/// keystroke does not surface an error toast (GIT-73).
+fn path_filter_in_repo(root: &Path, value: &str) -> bool {
+    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let candidate = Path::new(value);
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        canonical_root.join(candidate)
+    };
+    // Lexically normalize `.`/`..` without touching the filesystem, keeping the
+    // root component so the result stays absolute and comparable with `root`.
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::RootDir | Component::Prefix(_) => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
     }
-    Some(value)
+    normalized.starts_with(&canonical_root)
+}
+
+/// Whether a resolved SHA is reachable in the active scope. An exact lookup
+/// must never surface a commit outside the scope (a dangling commit under
+/// all-refs, or an off-branch commit), and must never hide literal message
+/// matches for a hex-looking word (GIT-73).
+fn sha_in_scope(root: &Path, hash: &str, scope: HistoryScope, tip: Option<&str>) -> Result<bool> {
+    match scope {
+        HistoryScope::CurrentBranch => Ok(run_git_checked(
+            root,
+            ["merge-base", "--is-ancestor", hash, tip.unwrap_or("HEAD")],
+        )?
+        .status
+        .success()),
+        HistoryScope::AllRefs => {
+            let contains = format!("--contains={hash}");
+            let refs = run_git_checked(
+                root,
+                ["for-each-ref", contains.as_str(), "--format=%(refname)"],
+            )?;
+            if refs.status.success()
+                && String::from_utf8_lossy(&refs.stdout).lines().next().is_some()
+            {
+                return Ok(true);
+            }
+            // `--all` also includes HEAD, which may be detached and unlabelled.
+            Ok(
+                run_git_checked(root, ["merge-base", "--is-ancestor", hash, "HEAD"])?
+                    .status
+                    .success(),
+            )
+        }
+    }
 }
 
 /// Resolve any rev (full hash, ref name, `HEAD`) to a commit OID without
@@ -217,25 +285,37 @@ impl GitRepo {
         let query = clean_filter(opts.query.as_ref());
         let author = clean_filter(opts.author.as_ref());
         let path_filter = clean_filter(opts.path_filter.as_ref());
-        let sha_match = query
-            .filter(|value| looks_like_hex_rev(value))
+
+        // A path outside the repository is a normal intermediate keystroke, not
+        // a git failure: report no matches instead of an error toast.
+        if path_filter
+            .as_deref()
+            .is_some_and(|value| !path_filter_in_repo(root, value))
+        {
+            return Ok((Vec::new(), false, anchor, Some(head_hash)));
+        }
+
+        // Only a long enough hex prefix is an exact SHA lookup; short hex words
+        // stay literal, case-insensitive message patterns.
+        let mut sha_match = query
+            .as_deref()
+            .filter(|value| value.len() >= MIN_SHA_QUERY_LEN && looks_like_hex_rev(value))
             .and_then(|value| resolve_commit(root, value));
+
+        // An exact hash still respects the active scope. If the resolved commit
+        // is not reachable here, fall back to `--grep` so message matches for
+        // the hex word are not hidden (off-branch, dangling or all-refs cases).
+        if let Some(hash) = sha_match.as_deref() {
+            if !sha_in_scope(root, hash, scope, anchor.as_deref())? {
+                sha_match = None;
+            }
+        }
 
         // An exact hash resolves to at most one commit, so `skip` beyond the
         // first item is an empty page. Handled here because `--max-count` makes
         // some git versions ignore `--no-walk` and walk the ancestors instead.
         if sha_match.is_some() && skip > 0 {
             return Ok((Vec::new(), false, anchor, Some(head_hash)));
-        }
-
-        // An exact hash still respects the active scope: on the current branch
-        // it must be reachable from the pinned/HEAD tip we are paging through.
-        if let (Some(hash), HistoryScope::CurrentBranch) = (sha_match.as_deref(), scope) {
-            let tip = anchor.as_deref().unwrap_or("HEAD");
-            let reachable = run_git_checked(root, ["merge-base", "--is-ancestor", hash, tip])?;
-            if !reachable.status.success() {
-                return Ok((Vec::new(), false, anchor, Some(head_hash)));
-            }
         }
 
         // `--literal-pathspecs` is a global option, so it must precede `log`.
@@ -1115,6 +1195,123 @@ mod tests {
             .expect("sha lookup with skip");
         assert!(skipped.commits.is_empty());
         assert!(!skipped.has_more);
+    }
+
+    #[test]
+    fn walk_history_page_short_hex_words_stay_message_greps() {
+        let repo = init("hex-words");
+        commit_file(&repo.path, "a.txt", "Remove dead code");
+        commit_file(&repo.path, "b.txt", "refactor the facade pattern");
+        let git_repo = repo.git_repo();
+
+        // `dead` (4) and `facade` (6) are ordinary English words that happen to
+        // be valid hex. They must never be treated as commit hash lookups.
+        let dead = git_repo
+            .walk_history_page(&HistoryOptions {
+                query: Some("dead".into()),
+                ..Default::default()
+            })
+            .expect("short hex word grep");
+        assert_eq!(dead.commits.len(), 1);
+        assert_eq!(dead.commits[0].subject, "Remove dead code");
+
+        let facade = git_repo
+            .walk_history_page(&HistoryOptions {
+                query: Some("facade".into()),
+                ..Default::default()
+            })
+            .expect("six-char hex word grep");
+        assert_eq!(facade.commits.len(), 1);
+        assert_eq!(facade.commits[0].subject, "refactor the facade pattern");
+    }
+
+    #[test]
+    fn walk_history_page_hex_query_out_of_scope_falls_back_to_grep() {
+        let repo = init("hex-fallback");
+        commit_file(&repo.path, "a.txt", "base");
+        git_ok(&repo.path, &["checkout", "-q", "-b", "side"]);
+        let side = commit_file(&repo.path, "side.txt", "side only");
+        git_ok(&repo.path, &["checkout", "-q", "main"]);
+        let prefix = &side[..8];
+        let expected = format!("reference {prefix} in the message");
+        let head = commit_file(&repo.path, "b.txt", &expected);
+        let git_repo = repo.git_repo();
+
+        // The SHA resolves, but it is off HEAD: the exact lookup is discarded
+        // and the query greps messages instead of returning zero results.
+        let current = git_repo
+            .walk_history_page(&HistoryOptions {
+                query: Some(prefix.to_string()),
+                ..Default::default()
+            })
+            .expect("off-scope hex query");
+        assert_eq!(current.commits.len(), 1);
+        assert_eq!(current.commits[0].hash, head);
+        assert_eq!(current.commits[0].subject, expected);
+
+        // Across refs the commit is in scope, so the exact SHA still wins.
+        let all = git_repo
+            .walk_history_page(&HistoryOptions {
+                query: Some(prefix.to_string()),
+                scope: Some(HistoryScope::AllRefs),
+                ..Default::default()
+            })
+            .expect("hex query across refs");
+        assert!(all.commits.iter().any(|commit| commit.hash == side));
+    }
+
+    #[test]
+    fn walk_history_page_outside_repo_path_filter_is_empty_not_error() {
+        let repo = init("outside-path");
+        commit_file(&repo.path, "a.txt", "a commit");
+        let git_repo = repo.git_repo();
+
+        // Every one of these makes `git log -- <path>` exit 128; while typing,
+        // they must read as "no matches" rather than surface an error toast.
+        for value in ["../outside", "/tmp/definitely-not-in-repo", "a.txt/../.."] {
+            let page = git_repo
+                .walk_history_page(&HistoryOptions {
+                    path_filter: Some(value.into()),
+                    ..Default::default()
+                })
+                .expect("outside path must not error");
+            assert!(page.commits.is_empty(), "path {value}");
+        }
+
+        let inside = git_repo
+            .walk_history_page(&HistoryOptions {
+                path_filter: Some("a.txt".into()),
+                ..Default::default()
+            })
+            .expect("in-repo path");
+        assert_eq!(inside.commits.len(), 1);
+    }
+
+    #[test]
+    fn walk_history_page_filters_trim_and_keep_pasted_text() {
+        let repo = init("filter-clean");
+        commit_file(&repo.path, "a.txt", "Fix the parser");
+        let git_repo = repo.git_repo();
+
+        // Whitespace-only input is no filter at all, so the full history shows.
+        for value in ["   ", "\t\n", " \u{000b} "] {
+            let page = git_repo
+                .walk_history_page(&HistoryOptions {
+                    query: Some(value.into()),
+                    ..Default::default()
+                })
+                .expect("whitespace-only query");
+            assert_eq!(page.commits.len(), 1, "query {value:?}");
+        }
+
+        // A pasted value ending in a newline still matches the intended word.
+        let pasted = git_repo
+            .walk_history_page(&HistoryOptions {
+                query: Some("parser\n".into()),
+                ..Default::default()
+            })
+            .expect("pasted query");
+        assert_eq!(pasted.commits.len(), 1);
     }
 
     #[test]

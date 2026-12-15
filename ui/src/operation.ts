@@ -19,7 +19,11 @@ export function operationLabel(operation: RepoOperation): string {
 /** Unmerged paths in the displayed status; the banner links to Changes. */
 export function conflictCount(status: WorkingTreeStatus | null): number {
   if (!status) return 0;
-  return [...status.staged, ...status.unstaged, ...status.untracked].filter(
-    (file) => file.status === 'conflict',
-  ).length;
+  // Git reports an unmerged path in BOTH `staged` and `unstaged` (x and y are
+  // both non-space), so counting raw entries would double every conflict.
+  return new Set(
+    [...status.staged, ...status.unstaged, ...status.untracked]
+      .filter((file) => file.status === 'conflict')
+      .map((file) => file.path),
+  ).size;
 }
