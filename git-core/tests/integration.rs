@@ -155,6 +155,7 @@ fn empty_repo_stages_and_creates_initial_commit_visible_in_timeline() {
         .commit(&CommitOptions {
             summary: "Initial commit".into(),
             description: String::new(),
+            amend: false,
         })
         .unwrap();
     assert_eq!(committed.subject, "Initial commit");
@@ -689,6 +690,7 @@ fn staging_partial_staging_validation_and_refresh_snapshot() {
         .commit(&CommitOptions {
             summary: "   ".into(),
             description: String::new(),
+            amend: false,
         })
         .is_err());
     repo.unstage_all().unwrap();
@@ -696,6 +698,7 @@ fn staging_partial_staging_validation_and_refresh_snapshot() {
         .commit(&CommitOptions {
             summary: "Valid summary".into(),
             description: String::new(),
+            amend: false,
         })
         .is_err());
 
@@ -706,6 +709,7 @@ fn staging_partial_staging_validation_and_refresh_snapshot() {
         .commit(&CommitOptions {
             summary: "Batch changes".into(),
             description: "Detail line one\nDetail line two".into(),
+            amend: false,
         })
         .unwrap();
     assert_eq!(committed.subject, "Batch changes");
@@ -764,6 +768,7 @@ fn commit_requires_an_identity_and_never_uses_developer_global_config() {
         .commit(&CommitOptions {
             summary: "No identity".into(),
             description: String::new(),
+            amend: false,
         })
         .expect_err("commit without identity must fail");
     assert_eq!(err.kind, GitErrorKind::MissingIdentity);
@@ -775,11 +780,104 @@ fn commit_requires_an_identity_and_never_uses_developer_global_config() {
         .commit(&CommitOptions {
             summary: "With identity".into(),
             description: String::new(),
+            amend: false,
         })
         .unwrap();
     assert_eq!(committed.subject, "With identity");
     assert_eq!(committed.author_name, common::TEST_NAME);
     assert_eq!(committed.author_email, common::TEST_EMAIL);
+}
+
+// ---------------------------------------------------------------------------
+// GIT-71 — amend last commit (message only, staged changes, unborn HEAD)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn amend_rewrites_only_the_message_when_nothing_is_staged() {
+    common::setup_hermetic_env();
+    let fixture = Fixture::new("amend-message-only");
+    write_text(fixture.path(), "a.txt", "a\n");
+    fixture.repo.stage_all().unwrap();
+    let first = fixture
+        .repo
+        .commit(&CommitOptions {
+            summary: "Original".into(),
+            description: "Old body".into(),
+            amend: false,
+        })
+        .unwrap();
+    let tree = git_text(fixture.path(), &["rev-parse", "HEAD^{tree}"]);
+    assert!(fixture.repo.worktree_status().unwrap().staged.is_empty());
+
+    let amended = fixture
+        .repo
+        .commit(&CommitOptions {
+            summary: "Fixed".into(),
+            description: "New body".into(),
+            amend: true,
+        })
+        .unwrap();
+    assert_eq!(amended.subject, "Fixed");
+    assert!(amended.body.as_deref().unwrap_or("").contains("New body"));
+    assert_ne!(amended.hash, first.hash);
+    assert_eq!(amended.parents, first.parents);
+    assert_eq!(git_text(fixture.path(), &["rev-parse", "HEAD^{tree}"]), tree);
+    assert_eq!(git_text(fixture.path(), &["rev-parse", "HEAD"]), amended.hash);
+}
+
+#[test]
+fn amend_includes_staged_changes() {
+    common::setup_hermetic_env();
+    let fixture = Fixture::new("amend-staged");
+    write_text(fixture.path(), "a.txt", "a\n");
+    fixture.repo.stage_all().unwrap();
+    let first = fixture
+        .repo
+        .commit(&CommitOptions {
+            summary: "base".into(),
+            description: String::new(),
+            amend: false,
+        })
+        .unwrap();
+
+    write_text(fixture.path(), "b.txt", "b\n");
+    fixture.repo.stage_all().unwrap();
+    let amended = fixture
+        .repo
+        .commit(&CommitOptions {
+            summary: "base with b".into(),
+            description: String::new(),
+            amend: true,
+        })
+        .unwrap();
+    assert_eq!(amended.parents, first.parents);
+    assert_ne!(amended.hash, first.hash);
+    let files = git_text(fixture.path(), &["ls-tree", "--name-only", "HEAD"]);
+    assert!(files.contains("a.txt"), "missing a.txt: {files}");
+    assert!(files.contains("b.txt"), "missing b.txt: {files}");
+    assert!(fixture.repo.worktree_status().unwrap().staged.is_empty());
+}
+
+#[test]
+fn amend_rejects_unborn_head() {
+    common::setup_hermetic_env();
+    let fixture = Fixture::new("amend-unborn");
+    assert!(fixture.repo.head_info().unwrap().unborn);
+    write_text(fixture.path(), "a.txt", "a\n");
+    fixture.repo.stage_all().unwrap();
+
+    let err = fixture
+        .repo
+        .commit(&CommitOptions {
+            summary: "nope".into(),
+            description: String::new(),
+            amend: true,
+        })
+        .expect_err("amend must reject an unborn HEAD");
+    assert_eq!(err.kind, GitErrorKind::Other);
+    assert!(err.message.to_lowercase().contains("no commits yet"));
+    assert!(fixture.repo.head_info().unwrap().unborn);
+    assert!(git_text(fixture.path(), &["status", "--porcelain=v1"]).contains("a.txt"));
 }
 
 // ---------------------------------------------------------------------------

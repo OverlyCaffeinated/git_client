@@ -261,7 +261,12 @@ export interface DiffLine {
   oldNumber: number | null;
   newNumber: number | null;
   content: string;
+  /** Set when Git emitted `\ No newline at end of file` for this line. */
+  noNewline?: boolean;
 }
+
+/** Where a patch is applied (GIT-70): the index or the work tree. */
+export type PatchTarget = 'index' | 'worktree';
 
 export interface DiffHunk {
   header: string;
@@ -300,6 +305,8 @@ export interface FileDiff {
 export interface CommitOptions {
   summary: string;
   description: string;
+  /** Rewrite HEAD instead of creating a new commit (default false on the wire). */
+  amend?: boolean;
 }
 
 export interface BranchOptions {

@@ -35,9 +35,12 @@ import { BranchNameDialog } from './components/BranchNameDialog';
 import { StashDialog } from './components/StashDialog';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { FullDiffModal, type FullDiffSource } from './components/FullDiffModal';
+import { stashMessage } from './components/stashes';
+import type { PatchRequest } from './components/patchBuilder';
 import { useShortcuts } from './hooks/useShortcuts';
 
 interface ErrorLike {
+  kind?: unknown;
   message?: unknown;
   hint?: unknown;
   details?: unknown;
@@ -63,6 +66,12 @@ function errorMessage(error: unknown): string {
 
 function errorDetails(error: unknown): string | undefined {
   return errorText(asError(error).details);
+}
+
+/** A conflicting stash apply/pop still writes conflict markers and index entries. */
+function isConflictError(error: unknown): boolean {
+  const kind = asError(error).kind;
+  return typeof kind === 'string' && kind.toLowerCase() === 'conflict';
 }
 
 /** Staging commands return only WorkingTreeStatus (GIT-63). */
@@ -296,10 +305,20 @@ export default function App() {
   // state; switching repositories must never act on a stale stash selector.
   const [stashDialogOpen, setStashDialogOpen] = useState(false);
   const [stashDropReference, setStashDropReference] = useState<string | null>(null);
+  // Serialize every stash mutation: apply/pop shift `stash@{N}` indices, so
+  // concurrent requests could pop two different entries or hit index.lock.
+  const [stashBusy, setStashBusy] = useState(false);
+  const stashBusyRef = useRef(false);
   const [deleteDialog, setDeleteDialog] = useState<DeleteDialogState | null>(null);
   // Destructive discards are always confirmed; the two buckets are derived
   // from the displayed status before the dialog opens (GIT-69).
   const [discardDialog, setDiscardDialog] = useState<DiscardOptions | null>(null);
+  // GIT-70: hunk/line patches are confirmed (discard) and applied here so both
+  // the Changes pane and the full-diff modal share one RPC + status merge path.
+  const [patchDialog, setPatchDialog] = useState<PatchRequest | null>(null);
+  const [patchRevision, setPatchRevision] = useState(0);
+  const patchInFlightRef = useRef(false);
+  const patchRequestRef = useRef(0);
   // `workingDiff` is only loaded for an explicit "All files"/"Full diff"
   // action; a StagingPanel click fetches that one file via getWorkingFileDiff.
   const [workingDiff, setWorkingDiff] = useState<FileDiff[]>([]);
@@ -315,7 +334,7 @@ export default function App() {
   const [showAllWorkingFiles, setShowAllWorkingFiles] = useState(false);
 
   // Full-size changed-files diff modal (GIT-47), scoped to the active tab.
-  type FullDiffTarget = { kind: 'commit'; hash: string } | { kind: 'working' };
+  type FullDiffTarget = { kind: 'commit'; hash: string } | { kind: 'working'; staged: boolean };
   const [fullDiff, setFullDiff] = useState<FullDiffTarget | null>(null);
   const [fullDiffFiles, setFullDiffFiles] = useState<FileDiffSummary[]>([]);
   const [fullDiffLoading, setFullDiffLoading] = useState(false);
@@ -357,6 +376,12 @@ export default function App() {
 
   const layout = useMemo(() => computeGraphLayout(snapshot), [snapshot]);
   const status = snapshot?.status ?? null;
+  // Amend mode (GIT-71) needs HEAD's message and the active branch's tracking
+  // state. HEAD can be outside the loaded history page, so the composer falls
+  // back to getCommitDetail when headCommit is null.
+  const headHash = snapshot?.head?.commitHash ?? null;
+  const headCommit = snapshot?.commits.find((commit) => commit.hash === headHash) ?? null;
+  const hasUpstream = !!snapshot?.branches.find((branch) => branch.isActive)?.upstream;
   const stagedCount = status?.staged.length ?? 0;
   const hasChanges =
     !!status && status.staged.length + status.unstaged.length + status.untracked.length > 0;
@@ -451,6 +476,9 @@ export default function App() {
     setStashDropReference(null);
     setDeleteDialog(null);
     setDiscardDialog(null);
+    setPatchDialog(null);
+    patchInFlightRef.current = false;
+    patchRequestRef.current += 1;
     setFocusCommitSummary(false);
     deleteRequestRef.current += 1;
     fullDiffRequestRef.current += 1;
@@ -509,6 +537,7 @@ export default function App() {
     snapshot,
     workingStaged,
     stagedSignature,
+    patchRevision,
     pushToast,
   ]);
 
@@ -552,6 +581,7 @@ export default function App() {
     showAllWorkingFiles,
     snapshot,
     status,
+    patchRevision,
     pushToast,
   ]);
 
@@ -580,6 +610,10 @@ export default function App() {
         if (success) pushToast('success', success);
         return true;
       } catch (error) {
+        // A conflicting stash apply/pop is a failed command but the work tree
+        // and index were still changed (conflict markers, unmerged entries).
+        // Refresh the originating tab so the Changes pane is not stale.
+        if (isConflictError(error)) await refreshTab(originTabId);
         pushToast('error', errorMessage(error), errorDetails(error));
         return false;
       }
@@ -705,7 +739,10 @@ export default function App() {
     setDiscardDialog(null);
     const discarded = new Set([...dialog.trackedPaths, ...dialog.untrackedPaths]);
     const previewed = selectedWorkingFile?.path;
-    if (previewed && discarded.has(previewed)) {
+    // A partially staged (`MM`) file can be viewed from its staged side. The
+    // discard only touches unstaged content, which leaves the HEAD -> index
+    // preview intact, so keep it open rather than clearing the selection.
+    if (previewed && discarded.has(previewed) && !selectedWorkingFile?.staged) {
       // Invalidate an in-flight patch fetch before clearing the preview so a
       // deleted path cannot resurrect a stale diff after the status merge.
       workingFileRequestRef.current += 1;
@@ -719,8 +756,62 @@ export default function App() {
     );
   }, [discardDialog, selectedWorkingFile, runMutation]);
 
+  // One patch path for both diff viewers. `runMutation` merges the returned
+  // WorkingTreeStatus via applyStatus, which replaces `snapshot` and makes the
+  // effects above refetch just the visible file's patch — no history walk.
+  const applyPatch = useCallback(
+    async (request: PatchRequest): Promise<void> => {
+      if (!repoPath || patchInFlightRef.current) return;
+      patchInFlightRef.current = true;
+      const originTabId = activeTabId;
+      const originPath = repoPath;
+      // Capture a counter so a response landing after a tab/repo switch (or a
+      // superseded patch) cannot bump the wrong view's revision or modal state.
+      const requestId = ++patchRequestRef.current;
+      const done =
+        request.action === 'stage'
+          ? 'Changes staged.'
+          : request.action === 'unstage'
+            ? 'Changes unstaged.'
+            : 'Changes discarded.';
+      try {
+        const ok = await runMutation(
+          (path) => api.applyWorkingPatch(path, request.patch, request.target, request.reverse),
+          done,
+        );
+        if (
+          ok &&
+          requestId === patchRequestRef.current &&
+          activeTabIdRef.current === originTabId &&
+          repoPathRef.current === originPath
+        ) {
+          // Refreshes the Changes pane's selected patch and the open modal.
+          setPatchRevision((value) => value + 1);
+        }
+      } finally {
+        patchInFlightRef.current = false;
+      }
+    },
+    [repoPath, activeTabId, runMutation],
+  );
+
+  const handleApplyPatch = useCallback(
+    (request: PatchRequest): void => {
+      if (patchDialog) return;
+      if (request.action === 'discard') setPatchDialog(request);
+      else void applyPatch(request);
+    },
+    [applyPatch, patchDialog],
+  );
+
+  const handlePatchDiscardConfirm = useCallback((): void => {
+    const request = patchDialog;
+    setPatchDialog(null);
+    if (request) void applyPatch(request);
+  }, [patchDialog, applyPatch]);
+
   const handleCommit = useCallback(
-    async (summary: string, description: string): Promise<boolean> => {
+    async (summary: string, description: string, amend = false): Promise<boolean> => {
       // Block duplicate submissions, conflict resolution, and commits while
       // working-tree status is still loading. The composer keeps its inputs
       // enabled during that window, so this handler is the submission guard.
@@ -734,8 +825,8 @@ export default function App() {
       setCommittingTabs((prev) => ({ ...prev, [tabId]: true }));
       try {
         return await runMutation(
-          (path) => api.commitChanges(path, { summary, description }),
-          'Commit created.',
+          (path) => api.commitChanges(path, { summary, description, amend }),
+          amend ? 'Commit amended.' : 'Commit created.',
         );
       } finally {
         commitInFlight.current[tabId] = false;
@@ -747,31 +838,46 @@ export default function App() {
 
   // GIT-72: each stash mutation goes through runMutation, so the watcher is
   // refreshed by the host and exactly one scoped snapshot reload follows it.
+  // A single in-flight guard covers all four mutations: apply/pop shift indices
+  // and every stash command takes the same .git/index.lock.
+  const runStashMutation = useCallback(
+    (action: (path: string) => Promise<unknown>, success: string): void => {
+      if (stashBusyRef.current) return;
+      stashBusyRef.current = true;
+      setStashBusy(true);
+      void runMutation(action, success).finally(() => {
+        stashBusyRef.current = false;
+        setStashBusy(false);
+      });
+    },
+    [runMutation],
+  );
+
   const handleOpenStash = useCallback(() => setStashDialogOpen(true), []);
 
   const handleStashConfirm = useCallback(
     (message: string | null, includeUntracked: boolean) => {
       setStashDialogOpen(false);
-      void runMutation(
+      runStashMutation(
         (path) => api.stashPush(path, message, includeUntracked),
         'Stash created.',
       );
     },
-    [runMutation],
+    [runStashMutation],
   );
 
   const handleStashApply = useCallback(
     (reference: string) => {
-      void runMutation((path) => api.stashApply(path, reference), 'Stash applied.');
+      runStashMutation((path) => api.stashApply(path, reference), 'Stash applied.');
     },
-    [runMutation],
+    [runStashMutation],
   );
 
   const handleStashPop = useCallback(
     (reference: string) => {
-      void runMutation((path) => api.stashPop(path, reference), 'Stash popped.');
+      runStashMutation((path) => api.stashPop(path, reference), 'Stash popped.');
     },
-    [runMutation],
+    [runStashMutation],
   );
 
   const handleStashDrop = useCallback((reference: string) => {
@@ -782,8 +888,8 @@ export default function App() {
     const reference = stashDropReference;
     setStashDropReference(null);
     if (!reference) return;
-    void runMutation((path) => api.stashDrop(path, reference), 'Stash dropped.');
-  }, [stashDropReference, runMutation]);
+    runStashMutation((path) => api.stashDrop(path, reference), 'Stash dropped.');
+  }, [stashDropReference, runStashMutation]);
 
   // Every remote sync captures its originating tab and path before the IPC
   // call, then refreshes that same tab after success. Switching tabs mid-flight
@@ -981,11 +1087,19 @@ export default function App() {
   const openWorkingDiff = useCallback(() => {
     if (!repoPath || !status) return;
     fullDiffRequestRef.current += 1;
-    // Build the summary list from the status snapshot already in memory.
-    // The modal fetches only the patches the user asks for; eagerly calling
-    // getWorkingDiff here would compute every hunk only to throw it away.
-    const changes = workingStaged ? status.staged : [...status.unstaged, ...status.untracked];
-    setFullDiff({ kind: 'working' });
+    // Freeze the side the user opened. Staging the last hunk of an unstaged
+    // file must not silently remount the modal into the staged view with a
+    // stale file list; the modal stays on the side it was opened from.
+    setFullDiff({ kind: 'working', staged: workingStaged });
+    setFullDiffInitialPath(effectiveSelection?.path ?? null);
+    setFullDiffLoading(false);
+  }, [repoPath, workingStaged, effectiveSelection?.path]);
+
+  // Keep the modal's sidebar in sync with status changes (patches land, files
+  // move between sections) while it stays open on the same side.
+  useEffect(() => {
+    if (!fullDiff || fullDiff.kind !== 'working' || !status) return;
+    const changes = fullDiff.staged ? status.staged : [...status.unstaged, ...status.untracked];
     setFullDiffFiles(
       changes.map((file) => ({
         path: file.path,
@@ -996,9 +1110,7 @@ export default function App() {
         isBinary: false,
       })),
     );
-    setFullDiffInitialPath(effectiveSelection?.path ?? null);
-    setFullDiffLoading(false);
-  }, [repoPath, status, workingStaged, effectiveSelection?.path]);
+  }, [fullDiff, status]);
 
   const closeFullDiff = useCallback(() => {
     fullDiffRequestRef.current += 1;
@@ -1041,7 +1153,9 @@ export default function App() {
   // Escape is handled globally (not just on .modal-card) so it closes the
   // active dialog/overlay even when focus is on static text or document.body.
   const handleEscape = useCallback(() => {
-    if (fullDiff) {
+    if (patchDialog) {
+      setPatchDialog(null);
+    } else if (fullDiff) {
       closeFullDiff();
     } else if (discardDialog) {
       setDiscardDialog(null);
@@ -1056,7 +1170,7 @@ export default function App() {
     } else {
       setShortcutsOpen(false);
     }
-  }, [fullDiff, closeFullDiff, discardDialog, deleteDialog, stashDropReference, stashDialogOpen, branchDialogOpen]);
+  }, [patchDialog, fullDiff, closeFullDiff, discardDialog, deleteDialog, stashDropReference, stashDialogOpen, branchDialogOpen]);
 
   // Background shortcuts must not fire behind an open modal or shortcuts overlay.
   // Esc stays active via handleEscape so the dialog can always be dismissed.
@@ -1067,22 +1181,33 @@ export default function App() {
     discardDialog !== null ||
     stashDropReference !== null ||
     stashDialogOpen ||
+    patchDialog !== null ||
     fullDiff !== null;
 
+  const expandedStash =
+    fullDiff?.kind === 'commit'
+      ? (snapshot?.stashes ?? []).find((stash) => stash.hash === fullDiff.hash) ?? null
+      : null;
   const fullDiffTitle =
     fullDiff?.kind === 'commit'
-      ? (() => {
-          const commit = snapshot?.commits.find((entry) => entry.hash === fullDiff.hash);
-          return `${commit?.shortHash ?? fullDiff.hash.slice(0, 7)} — ${commit?.subject ?? 'Commit'}`;
-        })()
+      ? expandedStash
+        ? `${expandedStash.reference} — ${stashMessage(expandedStash)}`
+        : (() => {
+            const commit = snapshot?.commits.find((entry) => entry.hash === fullDiff.hash);
+            return `${commit?.shortHash ?? fullDiff.hash.slice(0, 7)} — ${commit?.subject ?? 'Commit'}`;
+          })()
       : 'Working tree changes';
   const fullDiffSubtitle =
-    fullDiff?.kind === 'commit' ? `Commit ${fullDiff.hash}` : (repoPath ?? undefined);
+    fullDiff?.kind === 'commit'
+      ? expandedStash
+        ? `Stash ${expandedStash.shortHash}`
+        : `Commit ${fullDiff.hash}`
+      : (repoPath ?? undefined);
   const fullDiffSource: FullDiffSource | null =
     fullDiff && repoPath
       ? fullDiff.kind === 'commit'
         ? { kind: 'commit', repoPath, hash: fullDiff.hash }
-        : { kind: 'working', repoPath, staged: workingStaged }
+        : { kind: 'working', repoPath, staged: fullDiff.staged }
       : null;
 
   const focusCommitSearch = useCallback(() => {
@@ -1156,6 +1281,7 @@ export default function App() {
               onStashApply={handleStashApply}
               onStashPop={handleStashPop}
               onStashDrop={handleStashDrop}
+              stashBusy={stashBusy}
             />
           </aside>
 
@@ -1255,11 +1381,17 @@ export default function App() {
                     onSelectFile={handleSelectFile}
                   />
                   <CommitComposer
-                    key={activeTabId}
+                    key={`${activeTabId}:${repoPath ?? ''}`}
                     stagedCount={stagedCount}
                     hasConflicts={hasConflicts}
                     statusLoading={statusLoading}
                     submitting={committing}
+                    headUnborn={snapshot.head.unborn}
+                    hasUpstream={hasUpstream}
+                    ahead={snapshot.ahead}
+                    repoPath={repoPath}
+                    headHash={headHash}
+                    headCommit={headCommit}
                     onCommit={handleCommit}
                   />
                   {effectiveSelection && (
@@ -1277,7 +1409,14 @@ export default function App() {
                       </button>
                     </div>
                   )}
-                  <DiffView files={visibleWorkingDiff} loading={changesLoading} repoPath={repoPath} />
+                  <DiffView
+                    files={visibleWorkingDiff}
+                    loading={changesLoading}
+                    repoPath={repoPath}
+                    mode="working"
+                    staged={workingStaged}
+                    onApplyPatch={handleApplyPatch}
+                  />
                 </div>
               )}
             </div>
@@ -1293,7 +1432,7 @@ export default function App() {
       <ShortcutsOverlay open={shortcutsOpen} onClose={closeShortcuts} hostKind={host.kind} />
       {fullDiff && (
         <FullDiffModal
-          key={`${fullDiff.kind}:${fullDiff.kind === 'commit' ? fullDiff.hash : workingStaged}`}
+          key={`${fullDiff.kind}:${fullDiff.kind === 'commit' ? fullDiff.hash : fullDiff.staged}`}
           open
           title={fullDiffTitle}
           subtitle={fullDiffSubtitle}
@@ -1302,6 +1441,8 @@ export default function App() {
           repoPath={repoPath}
           initialPath={fullDiffInitialPath}
           source={fullDiffSource}
+          onApplyPatch={handleApplyPatch}
+          reloadToken={patchRevision}
           onClose={closeFullDiff}
         />
       )}
@@ -1424,6 +1565,23 @@ export default function App() {
               </>
             );
           })()}
+        </ConfirmDialog>
+      )}
+
+      {patchDialog && (
+        <ConfirmDialog
+          open
+          danger
+          title={patchDialog.description.startsWith('Discard') ? 'Discard changes?' : 'Apply patch?'}
+          confirmLabel={patchDialog.description.startsWith('Discard') ? 'Discard' : 'Apply'}
+          onConfirm={handlePatchDiscardConfirm}
+          onCancel={() => setPatchDialog(null)}
+        >
+          <p>
+            {patchDialog.description} from this working-tree diff?
+          </p>
+          <p><strong>This cannot be undone.</strong> The matching lines will be
+            reverted to the staged version in the work tree.</p>
         </ConfirmDialog>
       )}
     </div>
