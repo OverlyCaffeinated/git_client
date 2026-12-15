@@ -125,17 +125,16 @@ function emitLines(
       return;
     }
 
-    const converted = output === 'ctx' && kind !== 'ctx';
     const oldNumber = kind === 'add' ? (output === 'ctx' ? oldCursor : null) : oldCursor;
     const newNumber = kind === 'del' ? (output === 'ctx' ? newCursor : null) : newCursor;
     out.push({
       text: `${prefix(output)}${line.content}`,
       oldNumber,
       newNumber,
-      // A change converted to context cannot carry the end-of-file marker in
-      // the middle of a hunk; `\ No newline...` is only valid for the final
-      // line on a side, which `assemble` decides.
-      noNewline: Boolean(line.noNewline) && !converted,
+      // Preserve the marker even when a change was converted to context: the
+      // original final line still lacked a newline, and `assemble` decides
+      // whether it lands at the end of a side (and may emit the marker there).
+      noNewline: Boolean(line.noNewline),
     });
 
     if (kind === 'ctx') {
@@ -216,7 +215,14 @@ function assemble(file: FileDiff, hunk: DiffHunk, lines: Emitted[]): string {
   const body: string[] = [];
   lines.forEach((line, index) => {
     body.push(line.text);
-    if (line.noNewline && (index === lastOld || index === lastNew)) body.push(NO_NEWLINE);
+    const marker = line.text.charAt(0);
+    const atSideEnd =
+      marker === ' '
+        ? index === lastOld && index === lastNew
+        : marker === '-'
+          ? index === lastOld
+          : index === lastNew;
+    if (line.noNewline && atSideEnd) body.push(NO_NEWLINE);
   });
   return [...header, ...body].join('\n') + '\n';
 }
