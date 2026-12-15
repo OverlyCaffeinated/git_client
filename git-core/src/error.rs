@@ -244,16 +244,32 @@ impl GitError {
             GitErrorKind::ActiveBranch => Some("Switch branches, then delete this one."),
             GitErrorKind::Unmerged => Some("Review the commits, then confirm force delete."),
             GitErrorKind::Conflict => {
-                if self.message.contains("diverged") {
+                let lower = self.message.to_lowercase();
+                if lower.contains("diverged") {
                     Some("Choose rebase or merge in your Git settings, then pull again.")
-                } else if self.message.to_lowercase().contains("pull") {
+                } else if lower.contains("pull") {
                     Some("Resolve the conflicting files, then commit or continue the rebase.")
+                } else if lower.contains("resolve")
+                    || lower.contains("--abort")
+                    || lower.contains("continue")
+                    || lower.contains("stash conflicts")
+                {
+                    // The message already tells the user how to recover from a
+                    // real conflict; a "commit or stash first" hint would be
+                    // contradictory (e.g. cherry-pick/revert/stash conflicts).
+                    Some("Resolve them in the Changes panel, then retry.")
                 } else {
                     Some("Commit or stash your changes first.")
                 }
             }
             GitErrorKind::Network => Some("Verify credentials and connectivity."),
-            GitErrorKind::NothingToCommit => Some("Stage files in the Working Changes panel."),
+            GitErrorKind::NothingToCommit => {
+                if self.message.to_lowercase().contains("untracked") {
+                    Some("Enable 'Include untracked files' or stage them first.")
+                } else {
+                    Some("Stage files in the Working Changes panel.")
+                }
+            }
             _ => None,
         }
     }

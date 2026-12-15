@@ -15,6 +15,7 @@ import type {
   FileDiffSummary,
   HistoryOptions,
   HistoryPage,
+  PatchTarget,
   RepoSnapshot,
   RepoValidation,
   ResetMode,
@@ -205,6 +206,16 @@ export const discardFiles = (
   untrackedPaths: string[],
 ): Promise<WorkingTreeStatus> =>
   host.invoke<WorkingTreeStatus>('discard_files', { path, trackedPaths, untrackedPaths });
+
+/* GIT-70: hunk/line patches travel as text; `target` and `reverse` select one
+ * of stage / unstage / discard. Only WorkingTreeStatus comes back. */
+export const applyWorkingPatch = (
+  path: string,
+  patch: string,
+  target: PatchTarget,
+  reverse: boolean,
+): Promise<WorkingTreeStatus> =>
+  host.invoke<WorkingTreeStatus>('apply_working_patch', { path, patch, target, reverse });
 
 export const stageAll = (path: string): Promise<WorkingTreeStatus> =>
   host.invoke<WorkingTreeStatus>('stage_all', { path });

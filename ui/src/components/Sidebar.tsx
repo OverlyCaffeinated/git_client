@@ -40,6 +40,8 @@ export interface SidebarProps {
   onStashApply(reference: string): void;
   onStashPop(reference: string): void;
   onStashDrop(reference: string): void;
+  /** Disable stash row actions while a mutation is in flight. */
+  stashBusy?: boolean;
 }
 
 interface MenuState {
@@ -374,6 +376,7 @@ function WorktreeRow({ worktree, isOpen, selected, onSelect, onOpen, onMenu }: W
 interface StashRowProps {
   stash: StashEntry;
   selected: boolean;
+  busy?: boolean;
   onSelect(hash: string): void;
   onApply(): void;
   onPop(): void;
@@ -381,7 +384,7 @@ interface StashRowProps {
   onMenu(x: number, y: number): void;
 }
 
-function StashRow({ stash, selected, onSelect, onApply, onPop, onDrop, onMenu }: StashRowProps) {
+function StashRow({ stash, selected, busy, onSelect, onApply, onPop, onDrop, onMenu }: StashRowProps) {
   return (
     <div
       className={`ref-row${selected ? ' ref-row--selected' : ''}`}
@@ -402,6 +405,7 @@ function StashRow({ stash, selected, onSelect, onApply, onPop, onDrop, onMenu }:
           type="button"
           title="Apply stash"
           aria-label={`Apply ${stash.reference}`}
+          disabled={busy}
           onClick={(event) => {
             event.stopPropagation();
             onApply();
@@ -414,6 +418,7 @@ function StashRow({ stash, selected, onSelect, onApply, onPop, onDrop, onMenu }:
           type="button"
           title="Pop stash"
           aria-label={`Pop ${stash.reference}`}
+          disabled={busy}
           onClick={(event) => {
             event.stopPropagation();
             onPop();
@@ -426,6 +431,7 @@ function StashRow({ stash, selected, onSelect, onApply, onPop, onDrop, onMenu }:
           type="button"
           title="Drop stash…"
           aria-label={`Drop ${stash.reference}`}
+          disabled={busy}
           onClick={(event) => {
             event.stopPropagation();
             onDrop();
@@ -462,6 +468,7 @@ export function Sidebar({
   onStashApply,
   onStashPop,
   onStashDrop,
+  stashBusy = false,
 }: SidebarProps) {
   const [filter, setFilter] = useState('');
   // Typing in the filter stays responsive even with thousands of refs: the
@@ -737,7 +744,7 @@ export function Sidebar({
                             canIntegrate && !node.branch.isActive ? node.branch.name : null,
                           renameName: node.branch.name,
                         },
-                        node.branch.tipHash,
+                        node.branch.isActive ? null : node.branch.tipHash,
                         node.branch.name,
                       )
                     }
@@ -799,7 +806,7 @@ export function Sidebar({
                           renameName: null,
                         },
                         node.branch.tipHash,
-                        node.branch.name,
+                        node.branch.fullName,
                       )
                     }
                   />
@@ -867,6 +874,7 @@ export function Sidebar({
                     key={stash.reference}
                     stash={stash}
                     selected={stash.hash === selectedHash}
+                    busy={stashBusy}
                     onSelect={onSelect}
                     onApply={() => onStashApply(stash.reference)}
                     onPop={() => onStashPop(stash.reference)}

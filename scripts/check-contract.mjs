@@ -150,7 +150,10 @@ function hasCamelCaseSerdeDecl(source, declaration) {
 }
 
 function hasCamelCaseSerde(source, structName) {
-  return hasCamelCaseSerdeDecl(source, `pub struct ${structName} {`);
+  return (
+    hasCamelCaseSerdeDecl(source, `pub struct ${structName} {`) ||
+    hasCamelCaseSerdeDecl(source, `pub enum ${structName} {`)
+  );
 }
 /** Same parity guard as `hasCamelCaseSerde`, for a unit-variant enum. */
 function hasCamelCaseSerdeEnum(source, enumName) {
@@ -254,6 +257,10 @@ for (const [method, key] of [
   ['revert_commit', 'hash'],
   ['reset_branch', 'hash'],
   ['reset_branch', 'mode'],
+  // GIT-70: the hunk/line patch and its target/reverse flags are flat keys.
+  ['apply_working_patch', 'patch'],
+  ['apply_working_patch', 'target'],
+  ['apply_working_patch', 'reverse'],
   // GIT-72: stash creation carries an optional message and an explicit flag;
   // the other three commands take a validated `stash@{N}` reference.
   ['stash_push', 'message'],
@@ -279,7 +286,7 @@ if (/\bstart_point\b/.test(branchTs)) {
   fail('BranchOptions (ui/src/types.ts) uses snake_case start_point; the wire key is startPoint');
 }
 const commitTs = block(sources.types, 'export interface CommitOptions {');
-for (const key of ['summary', 'description']) {
+for (const key of ['summary', 'description', 'amend']) {
   if (!new RegExp(`^\\s*${key}\\??\\s*:`, 'm').test(commitTs)) {
     fail(`CommitOptions (ui/src/types.ts) is missing field '${key}'`);
   }
@@ -292,6 +299,15 @@ for (const structName of ['BranchOptions', 'CommitOptions']) {
 const branchRs = block(sources.model, 'pub struct BranchOptions {');
 if (!/^\s*pub\s+start_point\s*:/m.test(branchRs)) {
   fail('BranchOptions (git-core/src/model.rs) is missing the start_point field');
+}
+// GIT-71: amend is optional on the wire, so serde must default it to false for
+// older callers that still send only summary/description.
+const commitRs = block(sources.model, 'pub struct CommitOptions {');
+if (!/^\s*pub\s+amend\s*:\s*bool/m.test(commitRs)) {
+  fail('CommitOptions (git-core/src/model.rs) is missing the amend field');
+}
+if (!/#\[serde\(default\)\]\s*\n\s*pub\s+amend\s*:/.test(commitRs)) {
+  fail('CommitOptions.amend (git-core/src/model.rs) must use #[serde(default)]');
 }
 
 // GIT-61: paginated history is another shared surface. Both hosts take the
@@ -375,6 +391,30 @@ requireFields(
 if (!hasCamelCaseSerde(sources.model, 'FileDiffSummary')) {
   fail('FileDiffSummary (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]');
 }
+
+// GIT-70: PatchTarget and DiffLine.noNewline cross both hosts verbatim, so the
+// Rust model and the TS mirror must agree.
+if (!/type PatchTarget\s*=\s*'index'\s*\|\s*'worktree'/.test(sources.types)) {
+  fail('PatchTarget (ui/src/types.ts) must be the union index | worktree');
+}
+if (!/pub enum PatchTarget\s*\{[\s\S]*?Index,[\s\S]*?Worktree,/.test(sources.model)) {
+  fail('PatchTarget (git-core/src/model.rs) must offer Index and Worktree');
+}
+if (!hasCamelCaseSerde(sources.model, 'PatchTarget')) {
+  fail('PatchTarget (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]');
+}
+requireFields(
+  sources.types,
+  'export interface DiffLine {',
+  ['origin', 'oldNumber', 'newNumber', 'content', 'noNewline'],
+  'DiffLine (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct DiffLine {',
+  ['pub origin', 'pub old_number', 'pub new_number', 'pub content', 'pub no_newline'],
+  'DiffLine (git-core/src/model.rs)',
+);
 
 // GIT-69: the UI pairs the two discard buckets explicitly. They travel as flat
 // camelCase params (checked above), never as a nested opts object.

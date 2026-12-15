@@ -365,6 +365,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const tabExists = useCallback((id: string) => tabsRef.current.some((tab) => tab.id === id), []);
 
   /**
+   * Cancel a tab's pending debounced search and invalidate any callback already
+   * in flight. A scope switch, refresh or repo reopen must never be reverted by
+   * an older search timer that fires afterwards with no scope override.
+   */
+  const cancelPendingSearch = useCallback((tabId: string) => {
+    if (searchTimerRef.current[tabId]) window.clearTimeout(searchTimerRef.current[tabId]);
+    delete searchTimerRef.current[tabId];
+    searchRequestRef.current[tabId] = (searchRequestRef.current[tabId] ?? 0) + 1;
+  }, []);
+
+  /**
    * A refresh/reopen replaces the window and cancels any page append. Release
    * its lock so "Load more" cannot stay disabled forever if the refresh fails.
    */
@@ -520,6 +531,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     ) => {
       const requestId = (requestIdRef.current[tabId] ?? 0) + 1;
       requestIdRef.current[tabId] = requestId;
+      // Every load (refresh, scope switch, mutation refresh, poll or the
+      // debounced search itself) supersedes a pending search. Without this a
+      // timer started just before a scope switch would reload the old scope.
+      cancelPendingSearch(tabId);
       // A refresh/reopen replaces the window, so any page append or status
       // fetch already in flight must be discarded instead of landing later.
       loadMoreRequestRef.current[tabId] = (loadMoreRequestRef.current[tabId] ?? 0) + 1;
@@ -594,6 +609,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     },
     [
       beginRequest,
+      cancelPendingSearch,
       endRequest,
       invalidateStatus,
       loadStatus,
@@ -907,16 +923,27 @@ export function AppProvider({ children }: { children: ReactNode }) {
         return;
       }
       const tabId = targetTabId ?? activeTabIdRef.current;
-      const wasEmpty = !tabsRef.current.find((tab) => tab.id === tabId)?.repoPath;
+      const currentTab = tabsRef.current.find((tab) => tab.id === tabId);
+      const wasEmpty = !currentTab?.repoPath;
+      const sameRepo = !!currentTab?.repoPath && rootKey(currentTab.repoPath) === rootKey(target);
       const requestId = (requestIdRef.current[tabId] ?? 0) + 1;
       requestIdRef.current[tabId] = requestId;
+      // A pending debounce from the previous repo must not fire against the new
+      // one after the reopen has replaced the window.
+      cancelPendingSearch(tabId);
       loadMoreRequestRef.current[tabId] = (loadMoreRequestRef.current[tabId] ?? 0) + 1;
       invalidateStatus(tabId);
       const appendToken = loadMoreRequestRef.current[tabId];
       beginRequest(tabId);
       try {
-        const openingFilter =
-          tabsRef.current.find((item) => item.id === tabId)?.searchFilter ?? EMPTY_SEARCH_FILTER;
+        // A different repository must not inherit the old repo's search query,
+        // author or path filter; those paths may not even exist in the new repo.
+        const previousFilter = currentTab?.searchFilter ?? EMPTY_SEARCH_FILTER;
+        const hasFilter = !!(previousFilter.query || previousFilter.author || previousFilter.path);
+        const openingFilter = sameRepo && currentTab ? previousFilter : EMPTY_SEARCH_FILTER;
+        if (!sameRepo && hasFilter) {
+          updateTab(tabId, { searchFilter: { ...EMPTY_SEARCH_FILTER } });
+        }
         const result = await api.openRepository(target, {
           limit: configRef.current.pageSize,
           scope: configRef.current.defaultScope,
@@ -975,6 +1002,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     },
     [
       beginRequest,
+      cancelPendingSearch,
       closeTab,
       endRequest,
       invalidateStatus,

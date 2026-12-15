@@ -44,7 +44,7 @@ export function ResetDialog({ open, hash, onConfirm, onCancel }: ResetDialogProp
         <h2 id="reset-dialog-title" className="modal-title">Reset current branch here</h2>
         <div className="modal-message">
           <p>
-            Move <strong>{hash.slice(0, 8)}</strong> onto the current branch HEAD.
+            Move the current branch HEAD to <strong>{hash.slice(0, 8)}</strong>.
           </p>
           <div className="reset-modes" role="radiogroup" aria-label="Reset mode">
             {MODES.map((option) => (
@@ -72,7 +72,7 @@ export function ResetDialog({ open, hash, onConfirm, onCancel }: ResetDialogProp
           )}
         </div>
         <div className="modal-actions">
-          <button type="button" className="btn" onClick={onCancel}>Cancel</button>
+          <button type="button" className="btn" autoFocus onClick={onCancel}>Cancel</button>
           <button
             type="button"
             className={`btn ${mode === 'hard' ? 'btn--danger' : 'btn--primary'}`}
