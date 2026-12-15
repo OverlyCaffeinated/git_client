@@ -486,7 +486,8 @@ export function StagingPanel({
   const status = snapshot.status;
   const staged = status?.staged ?? [];
   const unstaged = [...(status?.unstaged ?? []), ...(status?.untracked ?? [])];
-  const canStash = !!status && staged.length + unstaged.length > 0;
+  // `git stash push` needs an initial commit, so do not offer it on an unborn HEAD.
+  const canStash = !!status && !snapshot.head.unborn && staged.length + unstaged.length > 0;
 
   return (
     <div style={styles.root}>

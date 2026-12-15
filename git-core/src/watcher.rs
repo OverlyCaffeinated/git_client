@@ -180,6 +180,18 @@ fn fingerprint_from(dirs: &ResolvedDirs) -> String {
     hash_file(&mut hasher, &head, true);
     hash_file(&mut hasher, &git_dir.join("index"), false);
     hash_file(&mut hasher, &common_dir.join("packed-refs"), false);
+    // An external CLI operation can pause with a clean index (e.g. an
+    // interactive rebase stopped on `edit`). Hash the private operation state
+    // so the next poll notices it instead of reporting "no changes" (GIT-76).
+    for state in [
+        "MERGE_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+    ] {
+        hash_file(&mut hasher, &git_dir.join(state), false);
+    }
 
     // A commit/amend rewrites only the tiny loose ref file that HEAD names,
     // leaving directory mtimes untouched — hash that file's contents too.
@@ -529,6 +541,46 @@ mod tests {
         watcher.mark_clean().expect("mark clean again");
         assert!(!watcher.changed().expect("unchanged again"));
 
+        fs::remove_dir_all(&path).ok();
+    }
+
+    #[test]
+    fn fingerprint_detects_operation_state_files() {
+        let path = temp_dir("operation-state");
+        git(&path, &["init", "-q", "-b", "main"]);
+        commit(&path, "a.txt", "a\n");
+
+        let watcher = RepoWatcher::new(path.clone());
+        let first = watcher.fingerprint().expect("fingerprint");
+        for state in [
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "rebase-merge",
+            "rebase-apply",
+        ] {
+            let marker = path.join(".git").join(state);
+            if state.starts_with("rebase-") {
+                fs::create_dir_all(&marker).expect("create state dir");
+            } else {
+                fs::write(&marker, b"abc\n").expect("write state file");
+            }
+            assert_ne!(
+                watcher.fingerprint().expect("changed fingerprint"),
+                first,
+                "external state {state} must change the fingerprint"
+            );
+            if marker.is_dir() {
+                fs::remove_dir_all(&marker).ok();
+            } else {
+                fs::remove_file(&marker).ok();
+            }
+            assert_eq!(
+                watcher.fingerprint().expect("restored fingerprint"),
+                first,
+                "removing {state} must restore the fingerprint"
+            );
+        }
         fs::remove_dir_all(&path).ok();
     }
 

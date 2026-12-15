@@ -70,6 +70,46 @@ fn push_lists_and_inspects_a_stash_with_untracked_files() {
 }
 
 #[test]
+fn inspecting_a_stash_by_hash_includes_untracked_files() {
+    let f = Fixture::new("stash-inspect-by-hash");
+    write_text(f.dir.path(), "a.txt", "base\n");
+    commit_all(f.dir.path(), "base");
+    stash(&f, "stashed content\n", true);
+
+    // The sidebar hands Inspector the stash hash, not a `stash@{N}` selector.
+    // Ordinary commit inspection must therefore see the third-parent files on
+    // both hosts without any new command or UI-specific parameter.
+    let hash = &f.repo.list_stashes().expect("list")[0].hash;
+
+    let files = f.repo.commit_files(hash).expect("commit files");
+    let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, vec!["a.txt", "new.txt"]);
+
+    let patch = f
+        .repo
+        .commit_file_diff(hash, "new.txt", None)
+        .expect("untracked patch")
+        .expect("untracked file");
+    assert!(patch
+        .hunks
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+        .any(|line| line.content.contains("untracked content")));
+
+    let all = f.repo.commit_diff(hash).expect("commit diff");
+    assert!(all.iter().any(|file| file.path == "new.txt"));
+
+    // A regular commit is unaffected: stash detection checks the stash reflog,
+    // not merely the presence of a third parent (an octopus merge has one too).
+    write_text(f.dir.path(), "b.txt", "b\n");
+    commit_all(f.dir.path(), "after");
+    let head = git_text(f.dir.path(), &["rev-parse", "HEAD"]);
+    let head_files = f.repo.commit_files(head.trim()).expect("head files");
+    assert!(head_files.iter().any(|file| file.path == "b.txt"));
+    assert!(!head_files.iter().any(|file| file.path == "new.txt"));
+}
+
+#[test]
 fn push_rejects_clean_trees_and_untracked_without_opt_in() {
     let f = Fixture::new("stash-push-clean");
     write_text(f.dir.path(), "a.txt", "base\n");

@@ -2,6 +2,7 @@
 
 use std::env;
 use std::ffi::OsStr;
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -174,6 +175,37 @@ where
     let args: Vec<S> = args.into_iter().collect();
     let output = git_command_no_editor(repo, &args).output().map_err(GitError::io)?;
 
+    if !output.status.success() {
+        let strs: Vec<&str> = args
+            .iter()
+            .map(|a| a.as_ref().to_str().unwrap_or("?"))
+            .collect();
+        return Err(GitError::from_command(&strs, &output));
+    }
+    Ok(output)
+}
+
+/// Run git with `input` piped to the child's stdin. `git apply` reads the patch
+/// from stdin (`-`), which avoids shell quoting and temporary-file races. A
+/// broken pipe is ignored so git's own stderr still becomes the `GitError`.
+pub fn run_git_stdin<I, S>(repo: &Path, args: I, input: &[u8]) -> Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let args: Vec<S> = args.into_iter().collect();
+    let mut child = git_command(repo, &args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(GitError::io)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // Git may reject the patch header before consuming every byte; keep
+        // reading its output so the failure carries the real diagnostic.
+        let _ = stdin.write_all(input);
+    }
+    let output = child.wait_with_output().map_err(GitError::io)?;
     if !output.status.success() {
         let strs: Vec<&str> = args
             .iter()
