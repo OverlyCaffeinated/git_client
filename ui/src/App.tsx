@@ -1297,6 +1297,7 @@ export default function App() {
           {/* Timeline embeds GraphCanvas and owns its own scroll container. */}
           <main className="pane center-pane">
             <Timeline
+              key={activeTabId}
               snapshot={snapshot}
               layout={layout}
               selectedHash={selectedHash}
@@ -1309,7 +1310,14 @@ export default function App() {
               searchFilter={searchFilter}
               onSearchFilterChange={setSearchFilter}
               onClearSearch={clearSearchFilter}
-              searching={loading && Boolean(searchFilter.query || searchFilter.author || searchFilter.path)}
+              searching={
+                loading &&
+                Boolean(
+                  searchFilter.query.trim() ||
+                    searchFilter.author.trim() ||
+                    searchFilter.path.trim(),
+                )
+              }
               searchInputRef={searchInputRef}
             />
           </main>
