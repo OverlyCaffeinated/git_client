@@ -15,6 +15,7 @@ pub mod model;
 pub mod remotes;
 pub mod repository;
 pub mod staging;
+pub mod stashes;
 pub mod status;
 pub mod util;
 pub mod watcher;

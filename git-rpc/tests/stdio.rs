@@ -957,3 +957,210 @@ fn history_search_path_filter_and_pagination_over_stdio() {
     assert_eq!(all["scope"], "allRefs");
     assert_eq!(all["anchor"], Value::Null);
 }
+
+#[test]
+fn stash_commands_round_trip_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    commit_with_message(&repo, "a.txt", "base");
+    repo.write("a.txt", "stashed content\n");
+    repo.write("new.txt", "untracked content\n");
+
+    // Creation returns void and both the named message and untracked files are
+    // preserved. An omitted / null message is equivalent to no `-m` flag.
+    let result = assert_ok(&client.send(
+        "stash_push",
+        json!({ "path": path, "message": "rpc stash", "includeUntracked": true }),
+    ));
+    assert_eq!(result, Value::Null);
+    assert_eq!(std::fs::read_to_string(repo.path.join("a.txt")).unwrap(), "content\n");
+    assert!(!repo.path.join("new.txt").exists());
+
+    let snapshot = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
+    let stashes = snapshot["stashes"].as_array().expect("stashes array");
+    assert_eq!(stashes.len(), 1);
+    assert_eq!(stashes[0]["index"], 0);
+    assert_eq!(stashes[0]["reference"], "stash@{0}");
+    assert_eq!(stashes[0]["shortHash"], stashes[0]["hash"].as_str().unwrap()[..7].to_string());
+    assert!(stashes[0]["message"].as_str().unwrap().contains("rpc stash"));
+    assert_eq!(stashes[0]["branch"], "main");
+    assert!(stashes[0]["timestamp"].as_i64().unwrap() > 0);
+    assert!(snapshot["status"]["unstaged"].as_array().unwrap().is_empty());
+    assert!(snapshot["status"]["untracked"].as_array().unwrap().is_empty());
+
+    // The stash hash is directly inspectable through the existing diff commands.
+    let hash = stashes[0]["hash"].as_str().unwrap();
+    let files = assert_ok(&client.send("get_commit_files", json!({ "path": path, "hash": hash })));
+    assert_eq!(files[0]["path"], "a.txt");
+    let patch = assert_ok(&client.send(
+        "get_commit_file_diff",
+        json!({ "path": path, "hash": hash, "filePath": "a.txt", "oldPath": null }),
+    ));
+    assert_eq!(patch["path"], "a.txt");
+
+    // A mutation must advance the shared watcher baseline: our own stash call
+    // is not an external change.
+    assert_ok(&client.send("open_repository", json!({ "path": path })));
+    assert_eq!(
+        assert_ok(&client.send("check_external_changes", json!({ "path": path }))),
+        false
+    );
+
+    // Apply keeps the entry; pop removes it after the working tree is clean.
+    assert_eq!(
+        assert_ok(&client.send(
+            "stash_apply",
+            json!({ "path": path, "reference": "stash@{0}" })
+        )),
+        Value::Null
+    );
+    assert_eq!(std::fs::read_to_string(repo.path.join("a.txt")).unwrap(), "stashed content\n");
+    assert_eq!(
+        assert_ok(&client.send("get_snapshot", json!({ "path": path })))["stashes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        assert_ok(&client.send("check_external_changes", json!({ "path": path }))),
+        false,
+        "apply must refresh the watcher baseline"
+    );
+
+    git(&repo.path, &["checkout", "--", "a.txt"]);
+    // Apply also restored the stashed untracked file; pop would refuse to
+    // overwrite it, so clean it before popping the same entry.
+    std::fs::remove_file(repo.path.join("new.txt")).unwrap();
+    assert_eq!(
+        assert_ok(&client.send(
+            "stash_pop",
+            json!({ "path": path, "reference": "stash@{0}" })
+        )),
+        Value::Null
+    );
+    assert_eq!(std::fs::read_to_string(repo.path.join("a.txt")).unwrap(), "stashed content\n");
+    assert_eq!(
+        assert_ok(&client.send("get_snapshot", json!({ "path": path })))["stashes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Drop and a null message both work; the daemon stays usable afterwards.
+    repo.write("a.txt", "second stash\n");
+    assert_eq!(
+        assert_ok(&client.send(
+            "stash_push",
+            json!({ "path": path, "message": null, "includeUntracked": false })
+        )),
+        Value::Null
+    );
+    assert_eq!(
+        assert_ok(&client.send(
+            "stash_drop",
+            json!({ "path": path, "reference": "stash@{0}" })
+        )),
+        Value::Null
+    );
+    assert_eq!(
+        assert_ok(&client.send("get_snapshot", json!({ "path": path })))["stashes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(assert_ok(&client.send("head_label", json!({ "path": path }))), "main");
+}
+
+#[test]
+fn stash_references_and_conflicts_are_typed_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    commit_with_message(&repo, "a.txt", "base");
+
+    // Nothing to stash and untracked-only without opt-in are both actionable.
+    let empty = client.send(
+        "stash_push",
+        json!({ "path": path, "message": null, "includeUntracked": false }),
+    );
+    assert_eq!(empty["ok"], false);
+    assert_eq!(empty["error"]["kind"], "nothingToCommit");
+    repo.write("loose.txt", "loose\n");
+    let untracked_only = client.send(
+        "stash_push",
+        json!({ "path": path, "message": "nope", "includeUntracked": false }),
+    );
+    assert_eq!(untracked_only["ok"], false);
+    assert_eq!(untracked_only["error"]["kind"], "nothingToCommit");
+    std::fs::remove_file(repo.path.join("loose.txt")).unwrap();
+
+    repo.write("a.txt", "stashed version\n");
+    assert_eq!(
+        assert_ok(&client.send(
+            "stash_push",
+            json!({ "path": path, "message": "to apply", "includeUntracked": false })
+        )),
+        Value::Null
+    );
+
+    for bad in ["HEAD", "stash@{-1}", "stash@{0}; echo x", "stash@{0} --all"] {
+        for method in ["stash_apply", "stash_pop", "stash_drop"] {
+            let response = client.send(
+                method,
+                json!({ "path": path, "reference": bad }),
+            );
+            assert_eq!(response["ok"], false, "{method} accepted {bad:?}");
+            assert_eq!(response["error"]["kind"], "other", "{method} {bad:?}");
+            assert!(response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Invalid stash reference"));
+        }
+    }
+
+    // Advance the same file so the stash can no longer be applied cleanly.
+    write_and_commit(&repo, "a.txt", "other version");
+    let conflict = client.send(
+        "stash_apply",
+        json!({ "path": path, "reference": "stash@{0}" }),
+    );
+    assert_eq!(conflict["ok"], false);
+    assert_eq!(conflict["error"]["kind"], "conflict");
+    assert!(conflict["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_lowercase()
+        .contains("conflict"));
+    assert!(conflict["error"]["details"]
+        .as_str()
+        .unwrap()
+        .to_lowercase()
+        .contains("conflict"));
+    assert_eq!(
+        assert_ok(&client.send("get_snapshot", json!({ "path": path })))["stashes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "a failed apply must keep the stash"
+    );
+
+    // A missing selector is not a conflict, and the daemon survives all errors.
+    let missing = client.send(
+        "stash_apply",
+        json!({ "path": path, "reference": "stash@{9}" }),
+    );
+    assert_eq!(missing["ok"], false);
+    assert_ne!(missing["error"]["kind"], "conflict");
+    assert_eq!(assert_ok(&client.send("head_label", json!({ "path": path }))), "main");
+}
+
+fn write_and_commit(repo: &TempRepo, file: &str, content: &str) {
+    repo.write(file, content);
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "advance"]);
+}

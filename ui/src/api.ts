@@ -136,5 +136,21 @@ export const unstageAll = (path: string): Promise<WorkingTreeStatus> =>
 export const commitChanges = (path: string, opts: CommitOptions): Promise<void> =>
   host.invoke<void>('commit', { path, opts });
 
+/** GIT-72: stash mutations return void; the UI does one scoped refresh. */
+export const stashPush = (
+  path: string,
+  message: string | null,
+  includeUntracked: boolean,
+): Promise<void> => host.invoke<void>('stash_push', { path, message, includeUntracked });
+
+export const stashApply = (path: string, reference: string): Promise<void> =>
+  host.invoke<void>('stash_apply', { path, reference });
+
+export const stashPop = (path: string, reference: string): Promise<void> =>
+  host.invoke<void>('stash_pop', { path, reference });
+
+export const stashDrop = (path: string, reference: string): Promise<void> =>
+  host.invoke<void>('stash_drop', { path, reference });
+
 export const headLabel = (path: string): Promise<string> =>
   host.invoke<string>('head_label', { path });
