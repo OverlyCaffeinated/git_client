@@ -1122,13 +1122,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
           )
         : undefined;
       if (existing) {
+        // Focusing an existing tab is still an open of that repo: keep the MRU
+        // fresh and deduped, matching openRepo's duplicate-tab path.
+        const canonical = existing.repoPath || existing.snapshot?.path || target;
+        if (canonical) recordRecent(canonical, existing.snapshot?.name ?? '');
         selectTab(existing.id);
         return;
       }
       const tabId = newTab();
       await openRepo(target, tabId);
     },
-    [newTab, openRepo, selectTab],
+    [newTab, openRepo, recordRecent, selectTab],
   );
 
   // Poll ONLY the active tab, and only while both the window/document and (in
@@ -1180,11 +1184,24 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (!saved) return;
 
         const entries: Array<{ path: string; tab: RepoTab }> = [];
-        for (const stored of saved.paths) {
+        const seen = new Set<string>();
+        let restoredActive: number | null = null;
+        for (let i = 0; i < saved.paths.length; i += 1) {
+          const stored = saved.paths[i];
           try {
             const validation = await api.validatePath(stored);
             if (!validation?.valid) continue;
             const path = validation.root || validation.path || stored;
+            // Two saved spellings of the same root (symlink / trailing slash)
+            // must not create duplicate tabs competing over one watcher.
+            const key = rootKey(path);
+            if (key && seen.has(key)) continue;
+            if (key) seen.add(key);
+            // Track where the saved active repo lands after earlier entries
+            // are dropped; only fall back to clamping if it was itself invalid.
+            if (i === saved.activeIndex && restoredActive === null) {
+              restoredActive = entries.length;
+            }
             const tab = makeTab(configRef.current);
             entries.push({ path, tab: { ...tab, repoPath: path, loading: true } });
           } catch {
@@ -1203,7 +1220,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         ) {
           return;
         }
-        const active = Math.min(Math.max(0, saved.activeIndex), entries.length - 1);
+        const active = restoredActive ?? Math.min(Math.max(0, saved.activeIndex), entries.length - 1);
         updateTabs(() => entries.map((entry) => entry.tab));
         setActiveTabId(entries[active].tab.id);
         for (const entry of entries) void load(entry.tab.id, entry.path);
@@ -1214,13 +1231,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [load, updateTabs]);
 
   useEffect(() => {
-    if (host.kind !== 'tauri' || !sessionReady) return;
+    // With restoreTabs disabled we skip the restore effect but still flip
+    // sessionReady; writing the empty live tab list here would erase the saved
+    // session, so toggling the setting back on would lose the previous tabs.
+    if (host.kind !== 'tauri' || !sessionReady || !config.restoreTabs) return;
     try {
       host.setStoredValue(SESSION_STORAGE_KEY, sessionKey);
     } catch {
       // Storage may be unavailable; tabs stay live in memory.
     }
-  }, [sessionKey, sessionReady]);
+  }, [sessionKey, sessionReady, config.restoreTabs]);
 
   // The VS Code host pushes its workspace folders on startup. Handle them one
   // at a time: validate first so a non-Git folder never creates a tab or an
@@ -1288,6 +1308,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
           const key = rootKey(canonical);
           if (!key || openedRootsRef.current.has(key)) continue;
 
+          // Workspace folders are opened directly through openRepository rather
+          // than openRepo, so record the MRU here as well (deduped by rootKey)
+          // or the recent-repositories list stays empty for VS Code users.
+          recordRecent(canonical, snapshot.name ?? '');
+
           // An already-open tab for this root wins; don't duplicate it.
           const existing = tabsRef.current.find(
             (tab) =>
@@ -1347,7 +1372,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       disposed = true;
       unsubscribe();
     };
-  }, [applyConfig, checkActiveTab, invalidateStatus, loadStatus, updateTabs]);
+  }, [applyConfig, checkActiveTab, invalidateStatus, loadStatus, recordRecent, updateTabs]);
 
   const value = useMemo<AppState>(
     () => ({
