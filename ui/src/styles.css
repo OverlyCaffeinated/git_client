@@ -1200,6 +1200,16 @@ body.is-resizing * {
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border);
 }
+/* Hunk action buttons sit on their own tinted bar above the diff lines. */
+.diff-hunk-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 10px;
+  background: var(--surface-2, #161b22);
+  border-bottom: 1px solid var(--border, #30363d);
+}
 
 /* Intraline word-diff tint, layered over syntax-colored text spans. */
 .word-diff-add,
@@ -1222,14 +1232,16 @@ body.is-resizing * {
 .syn-type { color: var(--syn-type); }
 .syn-fn { color: var(--syn-fn); }
 
-/* Side-by-side diff: two equal columns with their own gutters. Each cell
-   scrolls horizontally on its own so wide lines never break the alignment. */
+/* Side-by-side diff: two equal columns with their own gutters. Long lines
+   wrap inside their cell (and the cell clips overflow) so a wide left line
+   never paints over the divider; paired rows stay vertically aligned. */
 .diff-split-grid { width: 100%; }
 .diff-split-row { display: flex; width: 100%; }
 .diff-split-cell {
   flex: 1 1 0;
   min-width: 0;
   display: flex;
+  overflow: hidden;
   line-height: 18px;
   white-space: pre;
   font-family: var(--mono);
@@ -1237,9 +1249,9 @@ body.is-resizing * {
 }
 .diff-split-cell + .diff-split-cell { border-left: 1px solid var(--border); }
 .diff-split-cell--empty { min-height: 18px; }
-/* The split grid already scrolls horizontally; a per-line scroller here would
-   create a scrollbar for every wide line and distort the 18px row height. */
-.diff-split-content { white-space: pre; }
+/* Wrapping avoids a per-line horizontal scrollbar, which would distort the
+   18px row height. `anywhere` also breaks tokens with no natural breakpoints. */
+.diff-split-content { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .diff-line--addition, .diff-line.addition, .diff-line.add, .diff-line--add, .line-add {
   background: var(--green-soft);
