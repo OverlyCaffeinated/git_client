@@ -233,6 +233,13 @@ for (const [method, key] of [
   ['revert_commit', 'hash'],
   ['reset_branch', 'hash'],
   ['reset_branch', 'mode'],
+  // GIT-72: stash creation carries an optional message and an explicit flag;
+  // the other three commands take a validated `stash@{N}` reference.
+  ['stash_push', 'message'],
+  ['stash_push', 'includeUntracked'],
+  ['stash_apply', 'reference'],
+  ['stash_pop', 'reference'],
+  ['stash_drop', 'reference'],
 ]) {
   if (!ui.get(method)?.params.has(key)) fail(`${method}: UI does not send camelCase key '${key}'`);
   if (!tauri.get(method)?.has(key)) fail(`${method}: Tauri does not accept camelCase key '${key}'`);
@@ -280,7 +287,7 @@ function requireFields(source, header, fields, label) {
 requireFields(
   sources.types,
   'export interface HistoryOptions {',
-  ['limit', 'skip', 'scope', 'anchorHash'],
+  ['limit', 'skip', 'scope', 'anchorHash', 'query', 'author', 'pathFilter'],
   'HistoryOptions (ui/src/types.ts)',
 );
 requireFields(
@@ -292,13 +299,30 @@ requireFields(
 requireFields(
   sources.model,
   'pub struct HistoryOptions {',
-  ['pub limit', 'pub skip', 'pub scope', 'pub anchor_hash'],
+  [
+    'pub limit',
+    'pub skip',
+    'pub scope',
+    'pub anchor_hash',
+    'pub query',
+    'pub author',
+    'pub path_filter',
+  ],
   'HistoryOptions (git-core/src/model.rs)',
 );
 requireFields(
   sources.model,
   'pub struct SnapshotOptions {',
-  ['pub limit', 'pub skip', 'pub scope', 'pub anchor_hash', 'pub include_status'],
+  [
+    'pub limit',
+    'pub skip',
+    'pub scope',
+    'pub anchor_hash',
+    'pub query',
+    'pub author',
+    'pub path_filter',
+    'pub include_status',
+  ],
   'SnapshotOptions (git-core/src/model.rs)',
 );
 for (const structName of ['HistoryOptions', 'SnapshotOptions']) {
@@ -423,6 +447,47 @@ requireFields(
 );
 if (!/WorktreeInfo/.test(sources.doc) || !/RepoSnapshot\.worktrees/.test(sources.doc)) {
   fail('docs/CONTRACT.md must document WorktreeInfo and RepoSnapshot.worktrees (GIT-68)');
+}
+
+// GIT-72: stashes travel on RepoSnapshot, so no listing RPC command is added.
+// The model must still agree field-for-field across the Rust and TypeScript mirrors.
+requireFields(
+  sources.types,
+  'export interface StashEntry {',
+  ['index', 'reference', 'hash', 'shortHash', 'message', 'branch', 'timestamp'],
+  'StashEntry (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct StashEntry {',
+  [
+    'pub index',
+    'pub reference',
+    'pub hash',
+    'pub short_hash',
+    'pub message',
+    'pub branch',
+    'pub timestamp',
+  ],
+  'StashEntry (git-core/src/model.rs)',
+);
+if (!hasCamelCaseSerde(sources.model, 'StashEntry')) {
+  fail('StashEntry (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]');
+}
+requireFields(
+  sources.types,
+  'export interface RepoSnapshot {',
+  ['stashes'],
+  'RepoSnapshot (ui/src/types.ts) stashes',
+);
+requireFields(
+  sources.model,
+  'pub struct RepoSnapshot {',
+  ['pub stashes'],
+  'RepoSnapshot (git-core/src/model.rs) stashes',
+);
+if (!/StashEntry/.test(sources.doc) || !/RepoSnapshot\.stashes/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document StashEntry and RepoSnapshot.stashes (GIT-72)');
 }
 
 if (problems.length > 0) {

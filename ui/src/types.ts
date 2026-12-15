@@ -108,6 +108,12 @@ export interface HistoryOptions {
   scope?: HistoryScope | null;
   /** Pin the tip while paging 'currentBranch' (drift-free). */
   anchorHash?: string | null;
+  /** Case-insensitive literal message match, or an exact/abbreviated SHA. */
+  query?: string | null;
+  /** Case-insensitive literal author match. */
+  author?: string | null;
+  /** Literal file/directory path filter (no glob magic). */
+  pathFilter?: string | null;
 }
 
 /** Options accepted by openRepository / getSnapshot. */
@@ -206,6 +212,24 @@ export interface WorktreeInfo {
   isPrunable: boolean;
 }
 
+/** One entry from `git stash list` (GIT-72), newest first. */
+export interface StashEntry {
+  /** Zero-based index (`0` for `stash@{0}`). */
+  index: number;
+  /** Ref selector (`stash@{0}`). */
+  reference: string;
+  /** Full commit OID of the stash commit. */
+  hash: string;
+  /** Shortened OID. */
+  shortHash: string;
+  /** Stash message / subject. */
+  message: string;
+  /** Branch name parsed from the reflog entry if available. */
+  branch: string | null;
+  /** Unix timestamp in milliseconds. */
+  timestamp: number;
+}
+
 export interface RepoSnapshot {
   path: string;
   root: string;
@@ -218,6 +242,8 @@ export interface RepoSnapshot {
   tags: TagInfo[];
   /** Linked worktrees, main first; travels on every snapshot (GIT-68). */
   worktrees: WorktreeInfo[];
+  /** Stashes, newest first; reflog metadata travels on every snapshot (GIT-72). */
+  stashes: StashEntry[];
   /** Null when the snapshot skipped the scan (`includeStatus: false`); it is
    * filled in right after paint by `getStatus`. */
   status: WorkingTreeStatus | null;

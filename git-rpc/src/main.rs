@@ -667,6 +667,34 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             })?;
             to_value(())
         }
+        // GIT-72: stash mutations mirror the Tauri commands — void result and a
+        // refreshed watcher baseline, with the single UI refresh after success.
+        "stash_push" => {
+            let path = param_string(params, "path")?;
+            let message = param_opt_value::<String>(params, "message")?;
+            let include_untracked = param_bool(params, "includeUntracked")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.stash_push(message.as_deref(), include_untracked)?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        "stash_apply" | "stash_pop" | "stash_drop" => {
+            let path = param_string(params, "path")?;
+            let reference = param_string(params, "reference")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                match method {
+                    "stash_apply" => repo.stash_apply(&reference)?,
+                    "stash_pop" => repo.stash_pop(&reference)?,
+                    "stash_drop" => repo.stash_drop(&reference)?,
+                    _ => unreachable!("matched by the outer arm"),
+                }
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
         "head_label" => {
             let path = param_string(params, "path")?;
             to_value(GitRepo::open(&path)?.head_label()?)

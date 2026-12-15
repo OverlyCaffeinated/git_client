@@ -792,6 +792,8 @@ body.is-resizing * {
 .ref-badge--open { color: var(--green); background: var(--green-soft); }
 .ref-badge--locked { color: var(--amber); background: var(--amber-soft); }
 .ref-badge--missing { color: var(--red); background: var(--red-soft); }
+/* GIT-72: stash selectors stay monospaced and visually distinct from branches. */
+.ref-badge--stash { color: var(--purple, #d2a8ff); background: var(--purple-soft, rgba(163, 113, 247, 0.22)); flex: 0 0 auto; }
 
 .row-actions { display: flex; gap: 2px; opacity: 0; transition: opacity .1s ease; }
 .ref-row:hover .row-actions, .ref-row:focus-within .row-actions { opacity: 1; }
@@ -1235,6 +1237,16 @@ body.is-resizing * {
 .modal-field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
 .modal-field label { color: var(--text-muted); font-size: 11px; font-weight: 600; }
 .modal-field input { width: 100%; font-family: var(--mono); }
+/* GIT-72: optional include-untracked toggle in the Create Stash dialog. */
+.modal-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+.modal-check input { width: 14px; height: 14px; accent-color: var(--accent); cursor: pointer; }
 .modal-message { margin: 0; color: var(--text-muted); font-size: 12px; line-height: 1.5; }
 .modal-message p { margin: 0 0 8px; }
 .modal-message p:last-child { margin-bottom: 0; }

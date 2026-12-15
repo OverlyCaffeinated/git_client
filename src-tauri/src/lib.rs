@@ -102,6 +102,10 @@ pub fn run() {
             commands::stage_all,
             commands::unstage_all,
             commands::commit,
+            commands::stash_push,
+            commands::stash_apply,
+            commands::stash_pop,
+            commands::stash_drop,
             commands::head_label,
         ])
         .run(tauri::generate_context!())
