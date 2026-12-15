@@ -107,8 +107,10 @@ export function isPaletteShortcut(
   const mod = isMac ? !!event.metaKey : !!event.ctrlKey;
   const otherMod = isMac ? !!event.ctrlKey : !!event.metaKey;
   const key = event.key.toLowerCase();
-  // Option+K on macOS reports key `˚` (U+02DA); `code` is layout-independent.
-  const keyK = key === 'k' || event.code === 'KeyK';
+  const keyK = key === 'k';
+  // Option+K on macOS reports key `˚` (U+02DA), so only the Alt branch uses
+  // the layout-independent `code`. Mod+K keeps following the active layout.
+  const altKeyK = keyK || event.code === 'KeyK';
 
   if (mod && !otherMod && !event.shiftKey && !event.altKey && keyK) {
     return isShortcutEnabled(hostKind, 'palette');
@@ -118,7 +120,7 @@ export function isPaletteShortcut(
     // the toolbar button and Alt+K are the working fallbacks there.
     return hostKind !== 'vscode' && isShortcutEnabled(hostKind, 'paletteFallback');
   }
-  return !mod && !otherMod && !event.shiftKey && !!event.altKey && keyK
+  return !mod && !otherMod && !event.shiftKey && !!event.altKey && altKeyK
     ? isShortcutEnabled(hostKind, 'paletteFallback')
     : false;
 }

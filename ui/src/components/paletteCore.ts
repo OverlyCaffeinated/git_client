@@ -92,20 +92,39 @@ let dpBuffer = new Float64Array(0);
 let nextBuffer = new Float64Array(0);
 let bestBuffer = new Float64Array(0);
 
-const SEPARATORS = '-_/\\.:,()[]{}|+#';
+/**
+ * Linear subsequence test. Used as a cheap rejection filter before any O(n*m)
+ * dynamic programming: a needle that is not a subsequence cannot score.
+ * charCodeAt keeps the hot path free of string/regex allocations.
+ */
+function isSubsequence(needle: string, haystack: string): boolean {
+  let matched = 0;
+  for (let i = 0; i < haystack.length && matched < needle.length; i += 1) {
+    if (haystack.charCodeAt(i) === needle.charCodeAt(matched)) matched += 1;
+  }
+  return matched === needle.length;
+}
+
+/** ASCII `-_/\\.:,()[]{}|+#` — compared by char code to avoid `includes`. */
+function isSeparatorCode(code: number): boolean {
+  return (
+    code === 45 || code === 95 || code === 47 || code === 92 || code === 46 ||
+    code === 58 || code === 44 || code === 40 || code === 41 || code === 91 ||
+    code === 93 || code === 123 || code === 125 || code === 124 || code === 43 ||
+    code === 35
+  );
+}
 
 function isBoundary(text: string, index: number): boolean {
   if (index <= 0) return true;
-  const previous = text[index - 1];
-  if (SEPARATORS.includes(previous) || /\s/.test(previous)) return true;
-  const current = text[index];
-  // camelCase / PascalCase transition (e.g. "FullDiff" -> the "D").
-  return (
-    current === current.toUpperCase() &&
-    current !== current.toLowerCase() &&
-    previous === previous.toLowerCase() &&
-    previous !== previous.toUpperCase()
-  );
+  const previous = text.charCodeAt(index - 1);
+  // Separators and ASCII whitespace (9–13, 32).
+  if (isSeparatorCode(previous) || previous === 32 || (previous >= 9 && previous <= 13)) {
+    return true;
+  }
+  // ASCII camelCase / PascalCase transition (e.g. "FullDiff" -> the "D").
+  const current = text.charCodeAt(index);
+  return current >= 65 && current <= 90 && previous >= 97 && previous <= 122;
 }
 
 /**
@@ -127,14 +146,10 @@ export function fuzzyScore(text: string, query: string): number | null {
   const m = needle.length;
   if (m > n) return null;
 
-  // Cheap linear subsequence pre-check: the O(n*m) DP below cannot match when
-  // the needle is not a subsequence of the haystack. This rejects most fields
-  // of most commands without allocating or running the dynamic program.
-  let matched = 0;
-  for (let i = 0; i < n && matched < m; i += 1) {
-    if (haystack[i] === needle[matched]) matched += 1;
-  }
-  if (matched < m) return null;
+  // Cheap linear pre-check: the O(n*m) DP below cannot match when the needle
+  // is not a subsequence of the haystack. This rejects most fields of most
+  // commands without touching the dynamic program.
+  if (!isSubsequence(needle, haystack)) return null;
 
   // Reusable flat scratch buffers avoid allocating 1–2M arrays per keystroke.
   // fuzzyScore is never re-entrant, so a module-level pair is safe to share.
@@ -155,13 +170,21 @@ export function fuzzyScore(text: string, query: string): number | null {
 
   for (let i = 1; i <= n; i += 1) {
     const character = haystack[i - 1];
-    const boundary = isBoundary(source, i - 1);
-    const bonus = MATCH_BASE + (boundary ? BOUNDARY_BONUS : 0);
     next.fill(NEGATIVE_INFINITY, 0, last);
     next[0] = 0;
+    // isBoundary used to run for every character of every field (~1.5M calls
+    // per keystroke). Compute it at most once per row, and only when this
+    // character actually matches a needle character.
+    let boundary = false;
+    let boundaryChecked = false;
 
     for (let j = Math.min(i, m); j >= 1; j -= 1) {
       if (character !== needle[j - 1]) continue;
+      if (!boundaryChecked) {
+        boundary = isBoundary(source, i - 1);
+        boundaryChecked = true;
+      }
+      const bonus = MATCH_BASE + (boundary ? BOUNDARY_BONUS : 0);
       // Skipped characters cost one point each; `best[j-1]` already includes
       // the end index of its best previous match.
       let score = bestBuffer[j - 1] - i + bonus;
@@ -207,11 +230,20 @@ function scoreCommand(command: PaletteCommand, tokens: readonly string[]): numbe
   if (tokens.length === 0) return 0;
 
   const detail = command.detail ?? '';
+  const keywords = command.keywords ?? [];
+  // Every field is a substring of this combined text, so a token that is not
+  // a subsequence here cannot match any field. Checking all tokens up front
+  // avoids scoring token 0 across 5 fields when token 1 cannot possibly match.
+  const combined = `${command.label} ${detail} ${keywords.join(' ')}`.toLowerCase();
+  for (const token of tokens) {
+    if (!isSubsequence(token, combined)) return null;
+  }
+
   const fields: Array<{ text: string; bonus: number }> = [
     { text: command.label, bonus: 0 },
-    { text: `${command.label} ${detail} ${(command.keywords ?? []).join(' ')}`, bonus: -4 },
+    { text: `${command.label} ${detail} ${keywords.join(' ')}`, bonus: -4 },
     { text: detail, bonus: -12 },
-    ...(command.keywords ?? []).map((keyword) => ({ text: keyword, bonus: -18 })),
+    ...keywords.map((keyword) => ({ text: keyword, bonus: -18 })),
   ];
 
   let total = 0;
@@ -277,8 +309,6 @@ export interface PaletteState {
   unborn?: boolean;
   /** Detached HEAD: pull/push need a branch (see TopBar). */
   detached?: boolean;
-  /** Currently displayed history scope, used for the toggle hints. */
-  historyScope?: HistoryScope;
 }
 
 /** Capabilities that exist in some hosts but not in the core command set. */

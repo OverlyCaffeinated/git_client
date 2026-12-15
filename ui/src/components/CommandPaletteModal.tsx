@@ -139,6 +139,7 @@ export function CommandPalette({
         role="dialog"
         aria-modal="true"
         aria-label="Command palette"
+        tabIndex={-1}
         // Handle keys on the dialog, not only the input: clicking a static
         // header/footer otherwise blurs the input and breaks arrow/Enter/Tab.
         onKeyDown={handleKeyDown}

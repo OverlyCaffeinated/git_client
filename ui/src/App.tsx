@@ -484,7 +484,6 @@ export default function App() {
           hasChanges,
           unborn: !!snapshot?.head?.unborn,
           detached: !!snapshot?.head?.detached,
-          historyScope,
         },
       });
     },
@@ -499,7 +498,6 @@ export default function App() {
       loading,
       syncing,
       hasChanges,
-      historyScope,
     ],
   );
 

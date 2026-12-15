@@ -58,6 +58,8 @@ function main(): void {
     'Alt+K fallback works in the webview');
   assert.equal(isPaletteShortcut({ key: '˚', code: 'KeyK', altKey: true }, 'tauri', true), true,
     'macOS Option+K reports key ˚ but code KeyK');
+  assert.equal(isPaletteShortcut({ key: 't', code: 'KeyK', ctrlKey: true }, 'tauri', false), false,
+    'physical KeyK must not hijack Mod+T on a non-QWERTY layout');
   assert.equal(isPaletteShortcut({ key: 'k', ctrlKey: true, shiftKey: true }, 'tauri', false), false,
     'modifier combinations must not open the palette accidentally');
 

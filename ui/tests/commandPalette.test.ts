@@ -208,6 +208,35 @@ function main(): void {
     'the caller cannot raise the cap');
   assert.equal(searchCommands(huge, 'feature', 0).length, 0);
 
+  /* ---------- Large-repo keystroke budget ---------- */
+  // Deliberately generous: this catches a return to the hundreds-of-ms DP
+  // path without turning CI timing into a flaky benchmark.
+  const realistic = buildCommands({
+    snapshot: snapshot({
+      branches: Array.from({ length: 5000 }, (_, index) =>
+        branch(`feature/ticket-${index}-some-realistic-slug`),
+      ),
+      remoteBranches: Array.from({ length: 100 }, (_, index) => ({
+        remote: 'origin',
+        name: `ticket-${index}`,
+        fullName: `origin/feature/ticket-${index}-some-realistic-slug`,
+        tipHash: `h-remote-${index}`,
+      })),
+    }),
+    tabs: [],
+    activeTabId: 'tab-1',
+  });
+  const queries = ['f', 'feature', 'ticket 4999', 'checkout feature ticket 4999'];
+  const started = Date.now();
+  for (const query of queries) {
+    assert.ok(searchCommands(realistic, query).length > 0, `query "${query}" should match`);
+  }
+  const elapsed = Date.now() - started;
+  assert.ok(
+    elapsed < 2000,
+    `${queries.length} queries over ${realistic.length} commands took ${elapsed}ms (budget 2000ms)`,
+  );
+
   /* ---------- Disabled-action filtering ---------- */
   const blocked = buildCommands({
     snapshot: snapshot({
