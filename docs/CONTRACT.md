@@ -74,6 +74,22 @@ impl GitRepo {
     /// Diff between two tree-ish expressions (e.g. "HEAD" vs "INDEX"/"WORKTREE",
     /// or "<parent>" vs "<commit>").
     pub fn diff_between(&self, from: &str, to: &str) -> Result<Vec<FileDiff>>;
+
+    /// GIT-75: lazy comparison of any two commits/branches. Both revisions are
+    /// resolved through `resolve_commit` (full OIDs, never raw user strings).
+    /// `three_dot = true` diffs `merge-base(base, target)..target` and falls
+    /// back to `base` when histories are unrelated; `false` diffs the trees
+    /// directly. The three methods mirror the GIT-64 commit-diff pattern:
+    pub fn get_compare_files(
+        &self, base: &str, target: &str, three_dot: bool
+    ) -> Result<Vec<FileDiffSummary>>;
+    pub fn get_compare_file_diff(
+        &self, base: &str, target: &str, three_dot: bool,
+        file_path: &str, old_path: Option<&str>
+    ) -> Result<Option<FileDiff>>;
+    pub fn get_compare_diff(
+        &self, base: &str, target: &str, three_dot: bool
+    ) -> Result<Vec<FileDiff>>;
 }
 ```
 Run `git diff --no-color --find-renames --full-index <from> <to>` with
@@ -180,6 +196,9 @@ history/ref/sync mutations return `void` and the UI performs a single scoped
 `get_commit_detail(path, hash)`, `get_branch_delete_info(path, name)`,
 `get_commit_diff(path, hash)`, `get_commit_files(path, hash)`,
 `get_commit_file_diff(path, hash, filePath, oldPath)`,
+`get_compare_files(path, base, target, threeDot)`,
+`get_compare_file_diff(path, base, target, threeDot, filePath, oldPath)`,
+`get_compare_diff(path, base, target, threeDot)`,
 `get_working_diff(path, staged)`,
 `get_working_file_diff(path, staged, filePath, oldPath)`,
 `checkout_branch(path, name)`, `create_branch(path, opts)`,
@@ -188,7 +207,9 @@ noFastForward)`, `rebase_branch(path, onto)`,
 `rename_branch(path, oldName, newName)`, `continue_operation(path)`,
 `abort_operation(path)`, `stage_files(path, paths)`,
 `unstage_files(path, paths)`, `discard_files(path, trackedPaths, untrackedPaths)`,
-`stage_all(path)`, `unstage_all(path)`, `commit(path, opts)`, `head_label(path)`.
+`stage_all(path)`, `unstage_all(path)`, `commit(path, opts)`,
+`stash_push(path, message, includeUntracked)`, `stash_apply(path, reference)`,
+`stash_pop(path, reference)`, `stash_drop(path, reference)`, `head_label(path)`.
 
 `discard_files` (GIT-69) restores tracked work-tree changes with
 `git --literal-pathspecs restore --worktree -- <trackedPaths>` and deletes the
@@ -244,6 +265,9 @@ interface HistoryOptions {
   skip?: number | null;       // default 0
   scope?: HistoryScope | null;// default 'currentBranch'
   anchorHash?: string | null; // pin the tip for drift-free 'currentBranch' paging
+  query?: string | null;      // case-insensitive literal message match, or an exact/abbreviated SHA
+  author?: string | null;     // case-insensitive literal author match
+  pathFilter?: string | null; // literal file/directory path (no glob magic)
 }
 interface SnapshotOptions extends HistoryOptions {
   includeStatus?: boolean | null; // default true; UI passes false, then calls getStatus
@@ -267,6 +291,18 @@ interface BranchDeleteInfo {
 `historyLimit`, and `historyAnchor`. Branch listings keep `isMerged` /
 `unmergedCount` but no longer spawn a `rev-list` per branch: `unmergedCount`
 is `0` there, and the exact count is served by `get_branch_delete_info`.
+
+Commit search (GIT-73) reuses these options on both `get_snapshot` (first page)
+and `get_history_page` (`Load more`). `query` and `author` are passed to git as
+`--fixed-strings --regexp-ignore-case --grep=<value>` /
+`--author=<value>`, so regex metacharacters (e.g. `[GIT-60]`) match literally and
+a value beginning with `-` cannot become another option. When `query` is a
+4–40 digit hex string that resolves to a commit it is an exact SHA lookup
+instead of a message grep; on `currentBranch` that commit must be reachable from
+the pinned anchor. `pathFilter` is passed as global `--literal-pathspecs` plus
+`-- <value>`, keeping dashes and glob characters literal. Filters compose with
+`scope`, `limit`, `skip` and `hasMore` unchanged; omitting all three filters
+restores the plain history window.
 
 ### Worktrees on `RepoSnapshot` (GIT-68)
 
@@ -299,6 +335,37 @@ pub struct WorktreeInfo {
 `isPrunable`) and `RepoSnapshot.worktrees: WorktreeInfo[]`.
 `scripts/check-contract.mjs` checks this parity in both languages.
 
+### Stashes on `RepoSnapshot` (GIT-72)
+
+`git-core/src/stashes.rs` reads `git stash list --format=...` (a metadata-only
+reflog read, like worktrees) and exposes `list_stashes`, `stash_push`,
+`stash_apply`, `stash_pop`, `stash_drop`, `stash_files` and `stash_file_diff`.
+Every snapshot — including `includeStatus: false` — carries `stashes` newest
+first (`stash@{0}`), with **no new RPC command for listing**. `stash_files` /
+`stash_file_diff` reuse `commit_files` / `commit_file_diff` on the stash OID
+(and include the `--include-untracked` snapshot from `stash^3`); the Inspector
+selects the stash hash and uses the existing commit diff commands.
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StashEntry {
+    pub index: usize,
+    pub reference: String,
+    pub hash: String,
+    pub short_hash: String,
+    pub message: String,
+    pub branch: Option<String>,
+    pub timestamp: i64,
+}
+```
+
+`ui/src/types.ts` mirrors it as `StashEntry` with camelCase fields (`shortHash`)
+and `RepoSnapshot.stashes: StashEntry[]`. `scripts/check-contract.mjs` checks
+this parity in both languages. Apply/pop/drop accept only `stash@{<digits>}`;
+the backend reconstructs the canonical selector before invoking Git, and maps
+apply/pop conflicts to `GitErrorKind::Conflict`.
+
 ## UI contract (`ui/src/types.ts` + `ui/src/api.ts`, owner: Worker D)
 
 `types.ts` re-declares the camelCase models as TypeScript interfaces with the
@@ -315,6 +382,17 @@ Also export `openRepository`, `validatePath`, `getCommitDiff`,
 `renameBranch`, `continueOperation`, `abortOperation`, `stageFiles`,
 `unstageFiles`, `discardFiles`, `stageAll`, `unstageAll`, `commitChanges`,
 `headLabel`.
+`checkoutBranch`, `createBranch`, `deleteBranch`, `mergeBranch`, `rebaseBranch`,
+`renameBranch`, `continueOperation`, `abortOperation`, `checkoutCommit`,
+`createTag`, `cherryPick`, `revertCommit`, `resetBranch`, `stageFiles`,
+`unstageFiles`, `discardFiles`, `stageAll`, `unstageAll`, `commitChanges`,
+`stashPush`, `stashApply`, `stashPop`, `stashDrop`, `headLabel`.
+`checkoutBranch`, `createBranch`, `checkoutCommit`, `createTag`, `cherryPick`,
+`revertCommit`, `resetBranch`, `deleteBranch`, `stageFiles`, `unstageFiles`,
+`discardFiles`, `stageAll`, `unstageAll`, `commitChanges`, `headLabel`.
+`checkoutBranch`, `createBranch`, `deleteBranch`, `stageFiles`, `unstageFiles`,
+`discardFiles`, `stageAll`, `unstageAll`, `commitChanges`, `stashPush`,
+`stashApply`, `stashPop`, `stashDrop`, `headLabel`.
 
 `store.ts` (Worker D) exports a small React context/hook:
 ```ts
@@ -498,6 +576,8 @@ notifications, and no batch requests. See `docs/adr/0002-dual-host-vscode.md`
 for the decision and rationale.
 
 ### Command registry (all 31, names and params from `ui/src/api.ts`)
+### Command registry (all 43, names and params from `ui/src/api.ts`)
+### Command registry (all 38, names and params from `ui/src/api.ts`)
 
 | `method` | JS export (`ui/src/api.ts`) | `params` keys (camelCase) | `result` |
 | --- | --- | --- | --- |
@@ -509,6 +589,9 @@ for the decision and rationale.
 | `get_commit_diff` | `getCommitDiff` | `path`, `hash` | `FileDiff[]` |
 | `get_commit_files` | `getCommitFiles` | `path`, `hash` | `FileDiffSummary[]` |
 | `get_commit_file_diff` | `getCommitFileDiff` | `path`, `hash`, `filePath`, `oldPath` | `FileDiff \| null` |
+| `get_compare_files` | `getCompareFiles` | `path`, `base`, `target`, `threeDot` | `FileDiffSummary[]` |
+| `get_compare_file_diff` | `getCompareFileDiff` | `path`, `base`, `target`, `threeDot`, `filePath`, `oldPath` | `FileDiff \| null` |
+| `get_compare_diff` | `getCompareDiff` | `path`, `base`, `target`, `threeDot` | `FileDiff[]` |
 | `get_working_diff` | `getWorkingDiff` | `path`, `staged` | `FileDiff[]` |
 | `get_working_file_diff` | `getWorkingFileDiff` | `path`, `staged`, `filePath`, `oldPath` | `FileDiff \| null` |
 | `get_history_page` | `getHistoryPage` | `path`, `opts` | `HistoryPage` |
@@ -516,6 +599,11 @@ for the decision and rationale.
 | `get_branch_delete_info` | `getBranchDeleteInfo` | `path`, `name` | `BranchDeleteInfo` |
 | `checkout_branch` | `checkoutBranch` | `path`, `name` | `void` |
 | `create_branch` | `createBranch` | `path`, `opts` | `void` |
+| `checkout_commit` | `checkoutCommit` | `path`, `hash` | `void` |
+| `create_tag` | `createTag` | `path`, `name`, `target`, `message` | `void` |
+| `cherry_pick` | `cherryPick` | `path`, `hash` | `void` |
+| `revert_commit` | `revertCommit` | `path`, `hash` | `void` |
+| `reset_branch` | `resetBranch` | `path`, `hash`, `mode` | `void` |
 | `delete_branch` | `deleteBranch` | `path`, `name`, `force`, `deleteRemote` | `void` |
 | `merge_branch` | `mergeBranch` | `path`, `name`, `noFastForward` | `void` |
 | `rebase_branch` | `rebaseBranch` | `path`, `onto` | `void` |
@@ -531,6 +619,10 @@ for the decision and rationale.
 | `stage_all` | `stageAll` | `path` | `WorkingTreeStatus` |
 | `unstage_all` | `unstageAll` | `path` | `WorkingTreeStatus` |
 | `commit` | `commitChanges` | `path`, `opts` | `void` |
+| `stash_push` | `stashPush` | `path`, `message`, `includeUntracked` | `void` |
+| `stash_apply` | `stashApply` | `path`, `reference` | `void` |
+| `stash_pop` | `stashPop` | `path`, `reference` | `void` |
+| `stash_drop` | `stashDrop` | `path`, `reference` | `void` |
 | `head_label` | `headLabel` | `path` | `string` |
 
 GIT-64 adds a lightweight summary model and three lazy diff paths. The UI opens
@@ -559,6 +651,14 @@ the index with literal pathspecs; `untrackedPaths` entries are re-checked as
 `??` and only then removed, with strict repo-root containment. The UI's
 `DiscardOptions` interface mirrors the pairing but is not a wire object.
 
+`stashPush(path, message, includeUntracked)` sends `message` as `string | null`
+(an empty/blank value means no `-m`); `includeUntracked` maps to Git's
+`--include-untracked`. The three selection-based commands take a flat
+`reference` string that must be exactly `stash@{<digits>}` — the backend never
+forwards an unvalidated selector to Git. All four return `void`; like other
+history/ref mutations they refresh `WatcherState` and are followed by one UI
+`getSnapshot` refresh. Conflicting apply/pop returns `kind: "conflict"`.
+
 Note the one intentional name mismatch: the Rust command and wire method are
 `commit`, while the JS export is `commitChanges` to avoid shadowing. Unknown
 methods, malformed lines, missing/invalid `params`, and duplicate in-flight
@@ -567,6 +667,39 @@ methods, malformed lines, missing/invalid `params`, and duplicate in-flight
 Adding a command means updating `ui/src/api.ts`, this registry, the Tauri
 handler list, and the `git-rpc` dispatcher together — the wire contract is the
 shared source of truth for both hosts.
+
+### Commit-level actions (GIT-74)
+
+Five mutations complement the Timeline's right-click commit menu. Every one
+resolves `hash`/`target` to a full commit OID through `resolve_commit` (leading
+dashes rejected, `rev-parse --verify --end-of-options`) before running git, so
+a user-supplied revision can never become an option or an ambiguous path.
+Tag names are validated with `git check-ref-format refs/tags/<name>` and may
+not begin with `-`. Conflicts from cherry-pick/revert are mapped to
+`GitErrorKind::Conflict` with resolution/abort instructions; merge commits get
+an explicit "choose a parent with `-m`" message.
+
+```rust
+impl GitRepo {
+    pub fn checkout_commit(&self, hash: &str) -> Result<()>;        // git checkout --detach <oid> --
+    pub fn create_tag(&self, name: &str, target: &str,
+                      message: Option<&str>) -> Result<()>;         // lightweight or -a -m annotated
+    pub fn cherry_pick(&self, hash: &str) -> Result<()>;            // git cherry-pick <oid>
+    pub fn revert_commit(&self, hash: &str) -> Result<()>;          // git revert --no-edit <oid>
+    pub fn reset_branch(&self, hash: &str, mode: ResetMode) -> Result<()>;
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ResetMode { Soft, Mixed, Hard }  // "soft" | "mixed" | "hard"
+```
+
+`create_tag`'s `message` is sent explicitly (`null` for a lightweight tag) on
+all three surfaces. `reset_branch` takes a flat `mode` string, not a nested
+opts object. All five commands run via `blocking_with_clean` on both hosts,
+return `void`, and are followed by exactly one scoped UI `refreshTab`; the
+destructive `checkout --detach` and `reset --hard` paths are confirmed in the
+UI before the command is invoked.
 
 ### Webview ↔ extension messages (GIT-55)
 

@@ -402,6 +402,158 @@ fn lazy_single_file_diff_commands_use_the_camel_case_params() {
 }
 
 #[test]
+fn compare_commands_support_two_dot_and_three_dot_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    repo.commit_file("shared.txt", "base\n");
+    let main = git(&repo.path, &["symbolic-ref", "--short", "HEAD"]);
+
+    git(&repo.path, &["checkout", "-q", "-b", "feature"]);
+    repo.commit_file("feature.txt", "feature only\n");
+    repo.write("shared.txt", "feature edit\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "feature edit"]);
+    let feature = git(&repo.path, &["rev-parse", "HEAD"]);
+
+    git(&repo.path, &["checkout", "-q", &main]);
+    repo.commit_file("main.txt", "main only\n");
+    let main_hash = git(&repo.path, &["rev-parse", "HEAD"]);
+
+    let two = assert_ok(&client.send(
+        "get_compare_files",
+        json!({ "path": path, "base": main_hash, "target": feature, "threeDot": false }),
+    ));
+    assert_eq!(two.as_array().map(Vec::len), Some(3));
+
+    let three = assert_ok(&client.send(
+        "get_compare_files",
+        json!({ "path": path, "base": main_hash, "target": feature, "threeDot": true }),
+    ));
+    assert_eq!(three.as_array().map(Vec::len), Some(2));
+    let paths: Vec<&str> = three
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|file| file["path"].as_str().expect("path"))
+        .collect();
+    assert!(paths.contains(&"feature.txt"));
+    assert!(!paths.contains(&"main.txt"));
+
+    let patch = assert_ok(&client.send(
+        "get_compare_file_diff",
+        json!({
+            "path": path,
+            "base": main_hash,
+            "target": feature,
+            "threeDot": true,
+            "filePath": "feature.txt",
+            "oldPath": null,
+        }),
+    ));
+    assert_eq!(patch["path"], "feature.txt");
+    assert_eq!(patch["status"], "added");
+
+    let all = assert_ok(&client.send(
+        "get_compare_diff",
+        json!({ "path": path, "base": main_hash, "target": feature, "threeDot": true }),
+    ));
+    assert_eq!(all.as_array().map(Vec::len), Some(2));
+}
+
+#[test]
+fn compare_renames_literal_paths_and_rejects_invalid_revisions_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    repo.write("old name.txt", "same\n");
+    repo.write("a*b.txt", "base\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "base"]);
+    let base = git(&repo.path, &["rev-parse", "HEAD"]);
+
+    std::fs::rename(repo.path.join("old name.txt"), repo.path.join("new name.txt"))
+        .expect("rename");
+    repo.write("a*b.txt", "changed\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "change"]);
+    let target = git(&repo.path, &["rev-parse", "HEAD"]);
+
+    let files = assert_ok(&client.send(
+        "get_compare_files",
+        json!({ "path": path, "base": base, "target": target, "threeDot": false }),
+    ));
+    let renamed = files
+        .as_array()
+        .expect("array")
+        .iter()
+        .find(|file| file["path"] == "new name.txt")
+        .expect("renamed file");
+    assert_eq!(renamed["status"], "renamed");
+    assert_eq!(renamed["oldPath"], "old name.txt");
+
+    let patch = assert_ok(&client.send(
+        "get_compare_file_diff",
+        json!({
+            "path": path,
+            "base": base,
+            "target": target,
+            "threeDot": false,
+            "filePath": "new name.txt",
+            "oldPath": "old name.txt",
+        }),
+    ));
+    assert_eq!(patch["path"], "new name.txt");
+    assert_eq!(patch["oldPath"], "old name.txt");
+    assert_eq!(patch["status"], "renamed");
+
+    // A glob-looking path is matched literally, not expanded as a pathspec.
+    let odd = assert_ok(&client.send(
+        "get_compare_file_diff",
+        json!({
+            "path": path,
+            "base": base,
+            "target": target,
+            "threeDot": true,
+            "filePath": "a*b.txt",
+            "oldPath": null,
+        }),
+    ));
+    assert_eq!(odd["path"], "a*b.txt");
+
+    // Invalid and injected revisions fail before reaching `git diff`.
+    let response = client.send(
+        "get_compare_files",
+        json!({ "path": path, "base": "--all", "target": target, "threeDot": false }),
+    );
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["error"]["kind"], "other");
+
+    let response = client.send(
+        "get_compare_diff",
+        json!({ "path": path, "base": base, "target": "no-such-revision", "threeDot": true }),
+    );
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["error"]["kind"], "branchNotFound");
+
+    // A revision with no matching path returns null rather than an error.
+    let missing = assert_ok(&client.send(
+        "get_compare_file_diff",
+        json!({
+            "path": path,
+            "base": base,
+            "target": target,
+            "threeDot": false,
+            "filePath": "not-there.txt",
+            "oldPath": null,
+        }),
+    ));
+    assert_eq!(missing, Value::Null);
+}
+
+#[test]
 fn pipelined_concurrent_requests_are_complete_and_correlated_by_id() {
     let repo = TempRepo::new();
     let mut client = RpcClient::spawn();
@@ -491,6 +643,39 @@ fn commit_with_message(repo: &TempRepo, file: &str, message: &str) -> String {
     git(&repo.path, &["add", "-A"]);
     git(&repo.path, &["commit", "-q", "-m", message]);
     git(&repo.path, &["rev-parse", "HEAD"])
+}
+
+/// Commit with a custom author identity for author-filter tests.
+fn commit_with_author(
+    repo: &TempRepo,
+    file: &str,
+    message: &str,
+    author: &str,
+    email: &str,
+) -> String {
+    repo.write(file, "content\n");
+    git(&repo.path, &["add", "-A"]);
+    let output = Command::new("git")
+        .current_dir(repo.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", author)
+        .env("GIT_AUTHOR_EMAIL", email)
+        .env("GIT_COMMITTER_NAME", "RPC Test")
+        .env("GIT_COMMITTER_EMAIL", "rpc@example.com")
+        .args(["commit", "-q", "-m", message])
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "commit failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    git(&repo.path, &["rev-parse", "HEAD"])
+}
+
+fn history_page(client: &mut RpcClient, path: &str, opts: Value) -> Value {
+    assert_ok(&client.send("get_history_page", json!({ "path": path, "opts": opts })))
 }
 
 #[test]
@@ -811,4 +996,556 @@ fn discard_files_handles_odd_filenames_over_stdio() {
     for name in &untracked {
         assert!(!repo.path.join(name).exists(), "untracked {name:?} survives");
     }
+}
+
+/* GIT-74: commit-level actions over the shared NDJSON contract. */
+
+fn status_has(status: &Value, bucket: &str, path: &str) -> bool {
+    status[bucket]
+        .as_array()
+        .is_some_and(|entries| entries.iter().any(|entry| entry["path"] == path))
+}
+
+#[test]
+fn checkout_commit_detaches_head_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    let first = commit_with_message(&repo, "a.txt", "first");
+    commit_with_message(&repo, "b.txt", "second");
+
+    let result = assert_ok(&client.send(
+        "checkout_commit",
+        json!({ "path": path, "hash": first.clone() }),
+    ));
+    assert_eq!(result, Value::Null, "mutations return void");
+
+    let snapshot = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
+    assert_eq!(snapshot["head"]["detached"], true);
+    assert_eq!(snapshot["head"]["commitHash"], first);
+    assert_eq!(snapshot["head"]["branch"], Value::Null);
+    assert!(!repo.path.join("b.txt").exists());
+
+    let bad = client.send(
+        "checkout_commit",
+        json!({ "path": path, "hash": "no-such-commit" }),
+    );
+    assert_eq!(bad["ok"], false);
+    assert_eq!(bad["error"]["kind"], "branchNotFound");
+}
+
+#[test]
+fn create_tag_lightweight_and_annotated_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    let hash = commit_with_message(&repo, "a.txt", "base");
+
+    let result = assert_ok(&client.send(
+        "create_tag",
+        json!({ "path": path, "name": "v-light", "target": hash.clone(), "message": Value::Null }),
+    ));
+    assert_eq!(result, Value::Null);
+    let result = assert_ok(&client.send(
+        "create_tag",
+        json!({
+            "path": path,
+            "name": "v-ann",
+            "target": hash.clone(),
+            "message": "release one",
+        }),
+    ));
+    assert_eq!(result, Value::Null);
+
+    let snapshot = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
+    let tags = snapshot["tags"].as_array().expect("tags array");
+    assert_eq!(tags.len(), 2);
+    let light = tags.iter().find(|tag| tag["name"] == "v-light").expect("v-light");
+    assert_eq!(light["annotated"], false);
+    assert_eq!(light["targetHash"], hash);
+    let annotated = tags.iter().find(|tag| tag["name"] == "v-ann").expect("v-ann");
+    assert_eq!(annotated["annotated"], true);
+    assert_eq!(annotated["targetHash"], hash);
+
+    let bad_name = client.send(
+        "create_tag",
+        json!({ "path": path, "name": "bad name", "target": hash, "message": Value::Null }),
+    );
+    assert_eq!(bad_name["ok"], false);
+    assert_eq!(bad_name["error"]["kind"], "other");
+    let bad_target = client.send(
+        "create_tag",
+        json!({ "path": path, "name": "v-missing", "target": "no-such-commit", "message": null }),
+    );
+    assert_eq!(bad_target["ok"], false);
+    assert_eq!(bad_target["error"]["kind"], "branchNotFound");
+}
+
+#[test]
+fn cherry_pick_applies_and_reports_conflicts_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    commit_with_message(&repo, "base.txt", "base");
+    git(&repo.path, &["checkout", "-q", "-b", "feature"]);
+    let tip = commit_with_message(&repo, "feature.txt", "feature");
+    git(&repo.path, &["checkout", "-q", "main"]);
+
+    let result = assert_ok(&client.send("cherry_pick", json!({ "path": path, "hash": tip })));
+    assert_eq!(result, Value::Null);
+    assert!(repo.path.join("feature.txt").exists());
+    assert_eq!(git(&repo.path, &["log", "-1", "--format=%s"]), "feature");
+
+    // A conflicting cherry-pick stops mid-sequence with a Conflict error.
+    let conflict = TempRepo::new();
+    let mut conflict_client = RpcClient::spawn();
+    let conflict_path = conflict.path();
+    conflict.write("file.txt", "base\n");
+    git(&conflict.path, &["add", "-A"]);
+    git(&conflict.path, &["commit", "-q", "-m", "base"]);
+    git(&conflict.path, &["checkout", "-q", "-b", "other"]);
+    conflict.write("file.txt", "other\n");
+    git(&conflict.path, &["commit", "-qam", "other"]);
+    let other = git(&conflict.path, &["rev-parse", "HEAD"]);
+    git(&conflict.path, &["checkout", "-q", "main"]);
+    conflict.write("file.txt", "main\n");
+    git(&conflict.path, &["commit", "-qam", "main"]);
+
+    let response = conflict_client.send(
+        "cherry_pick",
+        json!({ "path": conflict_path, "hash": other }),
+    );
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["error"]["kind"], "conflict");
+    assert!(response["error"]["message"]
+        .as_str()
+        .expect("message")
+        .to_lowercase()
+        .contains("resolve"));
+    git(&conflict.path, &["cherry-pick", "--abort"]);
+}
+
+#[test]
+fn revert_commit_creates_an_inverse_commit_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    commit_with_message(&repo, "a.txt", "a");
+    let second = commit_with_message(&repo, "b.txt", "b");
+
+    let result = assert_ok(&client.send(
+        "revert_commit",
+        json!({ "path": path, "hash": second.clone() }),
+    ));
+    assert_eq!(result, Value::Null);
+    assert!(!repo.path.join("b.txt").exists());
+    assert!(git(&repo.path, &["log", "-1", "--format=%s"]).contains("Revert"));
+
+    // A merge commit cannot be reverted without choosing a parent.
+    let merge_repo = TempRepo::new();
+    merge_repo.write("base.txt", "base\n");
+    git(&merge_repo.path, &["add", "-A"]);
+    git(&merge_repo.path, &["commit", "-q", "-m", "base"]);
+    git(&merge_repo.path, &["checkout", "-q", "-b", "topic"]);
+    merge_repo.write("topic.txt", "topic\n");
+    git(&merge_repo.path, &["add", "-A"]);
+    git(&merge_repo.path, &["commit", "-q", "-m", "topic"]);
+    git(&merge_repo.path, &["checkout", "-q", "main"]);
+    merge_repo.write("main.txt", "main\n");
+    git(&merge_repo.path, &["add", "-A"]);
+    git(&merge_repo.path, &["commit", "-q", "-m", "main"]);
+    git(
+        &merge_repo.path,
+        &["merge", "-q", "--no-ff", "topic", "-m", "merge topic"],
+    );
+    let merge = git(&merge_repo.path, &["rev-parse", "HEAD"]);
+    let response = client.send(
+        "revert_commit",
+        json!({ "path": merge_repo.path(), "hash": merge }),
+    );
+    assert_eq!(response["ok"], false);
+    assert!(response["error"]["message"]
+        .as_str()
+        .expect("message")
+        .contains("parent"));
+}
+
+#[test]
+fn reset_branch_soft_mixed_and_hard_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    repo.write("file.txt", "A\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "A"]);
+    let first = git(&repo.path, &["rev-parse", "HEAD"]);
+    repo.write("file.txt", "B\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "B"]);
+
+    // A dirty tracked edit plus a staged new file separates all three modes.
+    // Only the new file is staged: file.txt stays unstaged so `--soft` still
+    // shows a work-tree change after HEAD moves.
+    repo.write("file.txt", "dirty\n");
+    repo.write("staged.txt", "new\n");
+    git(&repo.path, &["add", "staged.txt"]);
+
+    let result = assert_ok(&client.send(
+        "reset_branch",
+        json!({ "path": path, "hash": first.clone(), "mode": "soft" }),
+    ));
+    assert_eq!(result, Value::Null);
+    let soft = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
+    assert_eq!(soft["head"]["commitHash"], first);
+    assert_eq!(status_has(&soft["status"], "staged", "file.txt"), true);
+    assert_eq!(status_has(&soft["status"], "staged", "staged.txt"), true);
+    assert_eq!(status_has(&soft["status"], "unstaged", "file.txt"), true);
+
+    assert_ok(&client.send(
+        "reset_branch",
+        json!({ "path": path, "hash": first.clone(), "mode": "mixed" }),
+    ));
+    let mixed = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
+    assert_eq!(mixed["status"]["staged"].as_array().map(Vec::len), Some(0));
+    assert_eq!(status_has(&mixed["status"], "unstaged", "file.txt"), true);
+    assert_eq!(status_has(&mixed["status"], "untracked", "staged.txt"), true);
+
+    assert_ok(&client.send(
+        "reset_branch",
+        json!({ "path": path, "hash": first.clone(), "mode": "hard" }),
+    ));
+    let hard = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
+    assert_eq!(hard["status"]["staged"].as_array().map(Vec::len), Some(0));
+    assert_eq!(hard["status"]["unstaged"].as_array().map(Vec::len), Some(0));
+    assert_eq!(
+        std::fs::read_to_string(repo.path.join("file.txt")).expect("restored file"),
+        "A\n"
+    );
+    assert!(repo.path.join("staged.txt").exists(), "untracked files survive");
+
+    let bad_mode = client.send(
+        "reset_branch",
+        json!({ "path": path, "hash": first, "mode": "sideways" }),
+    );
+    assert_eq!(bad_mode["ok"], false);
+    assert_eq!(bad_mode["error"]["kind"], "other");
+}
+#[test]
+fn history_search_message_author_and_sha_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    let first = commit_with_message(&repo, "a.txt", "Fix [GIT-60] performance");
+    let _ada = commit_with_author(
+        &repo,
+        "b.txt",
+        "Ada authored this",
+        "Ada Lovelace",
+        "ada@example.com",
+    );
+    commit_with_message(&repo, "c.txt", "unrelated work");
+
+    let grep = history_page(&mut client, path, json!({ "query": "[GIT-60]" }));
+    let commits = grep["commits"].as_array().expect("commits");
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0]["subject"], "Fix [GIT-60] performance");
+
+    // Fixed strings + ignore-case: the bracketed ticket id matches literally.
+    let lower = history_page(&mut client, path, json!({ "query": "fix [git-60]" }));
+    assert_eq!(lower["commits"].as_array().map(Vec::len), Some(1));
+
+    // Full hash and an abbreviated prefix both resolve to the exact commit.
+    for needle in [first.as_str(), &first[..8]] {
+        let page = history_page(&mut client, path, json!({ "query": needle }));
+        assert_eq!(page["commits"].as_array().map(Vec::len), Some(1), "{needle}");
+        assert_eq!(page["commits"][0]["hash"], first);
+        assert_eq!(page["hasMore"], false);
+    }
+
+    let author = history_page(&mut client, path, json!({ "author": "ADA" }));
+    assert_eq!(author["commits"].as_array().map(Vec::len), Some(1));
+    assert_eq!(author["commits"][0]["authorName"], "Ada Lovelace");
+
+    // Filters combine, and flag-shaped values stay plain text.
+    let both = history_page(
+        &mut client,
+        path,
+        json!({ "query": "Fix [GIT-60]", "author": "ada" }),
+    );
+    assert_eq!(both["commits"].as_array().map(Vec::len), Some(0));
+    let injected = history_page(&mut client, path, json!({ "query": "--all" }));
+    assert_eq!(injected["commits"].as_array().map(Vec::len), Some(0));
+    assert_eq!(injected["scope"], "currentBranch");
+}
+
+#[test]
+fn history_search_path_filter_and_pagination_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    commit_with_message(&repo, "a.txt", "first work");
+    commit_with_message(&repo, "src/main.rs", "second work");
+    commit_with_message(&repo, "--odd.txt", "third work");
+    commit_with_message(&repo, "*.txt", "fourth work");
+    commit_with_message(&repo, "z.txt", "unrelated");
+
+    let src = history_page(&mut client, path, json!({ "pathFilter": "src" }));
+    assert_eq!(src["commits"].as_array().map(Vec::len), Some(1));
+    assert_eq!(src["commits"][0]["subject"], "second work");
+
+    let dashed = history_page(&mut client, path, json!({ "pathFilter": "--odd.txt" }));
+    assert_eq!(dashed["commits"].as_array().map(Vec::len), Some(1));
+    assert_eq!(dashed["commits"][0]["subject"], "third work");
+
+    let glob = history_page(&mut client, path, json!({ "pathFilter": "*.txt" }));
+    assert_eq!(glob["commits"].as_array().map(Vec::len), Some(1));
+    assert_eq!(glob["commits"][0]["subject"], "fourth work");
+
+    let first_page = history_page(
+        &mut client,
+        path,
+        json!({ "query": "work", "limit": 2 }),
+    );
+    assert_eq!(first_page["commits"].as_array().map(Vec::len), Some(2));
+    assert_eq!(first_page["hasMore"], true);
+    assert_eq!(first_page["anchor"].is_string(), true);
+
+    let last_page = history_page(
+        &mut client,
+        path,
+        json!({ "query": "work", "limit": 2, "skip": 2 }),
+    );
+    assert_eq!(last_page["commits"].as_array().map(Vec::len), Some(2));
+    assert_eq!(last_page["hasMore"], false);
+
+    // Snapshots carry the filter too: the UI's first search page is a snapshot,
+    // and switching scopes must re-run the same query.
+    let snapshot = assert_ok(&client.send(
+        "get_snapshot",
+        json!({
+            "path": path,
+            "opts": { "query": "work", "includeStatus": false }
+        }),
+    ));
+    assert_eq!(snapshot["commits"].as_array().map(Vec::len), Some(4));
+    assert_eq!(snapshot["status"], Value::Null);
+
+    let all = history_page(
+        &mut client,
+        path,
+        json!({ "query": "work", "scope": "allRefs" }),
+    );
+    assert_eq!(all["commits"].as_array().map(Vec::len), Some(4));
+    assert_eq!(all["scope"], "allRefs");
+    assert_eq!(all["anchor"], Value::Null);
+}
+
+#[test]
+fn stash_commands_round_trip_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    commit_with_message(&repo, "a.txt", "base");
+    repo.write("a.txt", "stashed content\n");
+    repo.write("new.txt", "untracked content\n");
+
+    // Creation returns void and both the named message and untracked files are
+    // preserved. An omitted / null message is equivalent to no `-m` flag.
+    let result = assert_ok(&client.send(
+        "stash_push",
+        json!({ "path": path, "message": "rpc stash", "includeUntracked": true }),
+    ));
+    assert_eq!(result, Value::Null);
+    assert_eq!(std::fs::read_to_string(repo.path.join("a.txt")).unwrap(), "content\n");
+    assert!(!repo.path.join("new.txt").exists());
+
+    let snapshot = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
+    let stashes = snapshot["stashes"].as_array().expect("stashes array");
+    assert_eq!(stashes.len(), 1);
+    assert_eq!(stashes[0]["index"], 0);
+    assert_eq!(stashes[0]["reference"], "stash@{0}");
+    assert_eq!(stashes[0]["shortHash"], stashes[0]["hash"].as_str().unwrap()[..7].to_string());
+    assert!(stashes[0]["message"].as_str().unwrap().contains("rpc stash"));
+    assert_eq!(stashes[0]["branch"], "main");
+    assert!(stashes[0]["timestamp"].as_i64().unwrap() > 0);
+    assert!(snapshot["status"]["unstaged"].as_array().unwrap().is_empty());
+    assert!(snapshot["status"]["untracked"].as_array().unwrap().is_empty());
+
+    // The stash hash is directly inspectable through the existing diff commands.
+    let hash = stashes[0]["hash"].as_str().unwrap();
+    let files = assert_ok(&client.send("get_commit_files", json!({ "path": path, "hash": hash })));
+    assert_eq!(files[0]["path"], "a.txt");
+    let patch = assert_ok(&client.send(
+        "get_commit_file_diff",
+        json!({ "path": path, "hash": hash, "filePath": "a.txt", "oldPath": null }),
+    ));
+    assert_eq!(patch["path"], "a.txt");
+
+    // A mutation must advance the shared watcher baseline: our own stash call
+    // is not an external change.
+    assert_ok(&client.send("open_repository", json!({ "path": path })));
+    assert_eq!(
+        assert_ok(&client.send("check_external_changes", json!({ "path": path }))),
+        false
+    );
+
+    // Apply keeps the entry; pop removes it after the working tree is clean.
+    assert_eq!(
+        assert_ok(&client.send(
+            "stash_apply",
+            json!({ "path": path, "reference": "stash@{0}" })
+        )),
+        Value::Null
+    );
+    assert_eq!(std::fs::read_to_string(repo.path.join("a.txt")).unwrap(), "stashed content\n");
+    assert_eq!(
+        assert_ok(&client.send("get_snapshot", json!({ "path": path })))["stashes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        assert_ok(&client.send("check_external_changes", json!({ "path": path }))),
+        false,
+        "apply must refresh the watcher baseline"
+    );
+
+    git(&repo.path, &["checkout", "--", "a.txt"]);
+    // Apply also restored the stashed untracked file; pop would refuse to
+    // overwrite it, so clean it before popping the same entry.
+    std::fs::remove_file(repo.path.join("new.txt")).unwrap();
+    assert_eq!(
+        assert_ok(&client.send(
+            "stash_pop",
+            json!({ "path": path, "reference": "stash@{0}" })
+        )),
+        Value::Null
+    );
+    assert_eq!(std::fs::read_to_string(repo.path.join("a.txt")).unwrap(), "stashed content\n");
+    assert_eq!(
+        assert_ok(&client.send("get_snapshot", json!({ "path": path })))["stashes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Drop and a null message both work; the daemon stays usable afterwards.
+    repo.write("a.txt", "second stash\n");
+    assert_eq!(
+        assert_ok(&client.send(
+            "stash_push",
+            json!({ "path": path, "message": null, "includeUntracked": false })
+        )),
+        Value::Null
+    );
+    assert_eq!(
+        assert_ok(&client.send(
+            "stash_drop",
+            json!({ "path": path, "reference": "stash@{0}" })
+        )),
+        Value::Null
+    );
+    assert_eq!(
+        assert_ok(&client.send("get_snapshot", json!({ "path": path })))["stashes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(assert_ok(&client.send("head_label", json!({ "path": path }))), "main");
+}
+
+#[test]
+fn stash_references_and_conflicts_are_typed_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    commit_with_message(&repo, "a.txt", "base");
+
+    // Nothing to stash and untracked-only without opt-in are both actionable.
+    let empty = client.send(
+        "stash_push",
+        json!({ "path": path, "message": null, "includeUntracked": false }),
+    );
+    assert_eq!(empty["ok"], false);
+    assert_eq!(empty["error"]["kind"], "nothingToCommit");
+    repo.write("loose.txt", "loose\n");
+    let untracked_only = client.send(
+        "stash_push",
+        json!({ "path": path, "message": "nope", "includeUntracked": false }),
+    );
+    assert_eq!(untracked_only["ok"], false);
+    assert_eq!(untracked_only["error"]["kind"], "nothingToCommit");
+    std::fs::remove_file(repo.path.join("loose.txt")).unwrap();
+
+    repo.write("a.txt", "stashed version\n");
+    assert_eq!(
+        assert_ok(&client.send(
+            "stash_push",
+            json!({ "path": path, "message": "to apply", "includeUntracked": false })
+        )),
+        Value::Null
+    );
+
+    for bad in ["HEAD", "stash@{-1}", "stash@{0}; echo x", "stash@{0} --all"] {
+        for method in ["stash_apply", "stash_pop", "stash_drop"] {
+            let response = client.send(
+                method,
+                json!({ "path": path, "reference": bad }),
+            );
+            assert_eq!(response["ok"], false, "{method} accepted {bad:?}");
+            assert_eq!(response["error"]["kind"], "other", "{method} {bad:?}");
+            assert!(response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Invalid stash reference"));
+        }
+    }
+
+    // Advance the same file so the stash can no longer be applied cleanly.
+    write_and_commit(&repo, "a.txt", "other version");
+    let conflict = client.send(
+        "stash_apply",
+        json!({ "path": path, "reference": "stash@{0}" }),
+    );
+    assert_eq!(conflict["ok"], false);
+    assert_eq!(conflict["error"]["kind"], "conflict");
+    assert!(conflict["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_lowercase()
+        .contains("conflict"));
+    assert!(conflict["error"]["details"]
+        .as_str()
+        .unwrap()
+        .to_lowercase()
+        .contains("conflict"));
+    assert_eq!(
+        assert_ok(&client.send("get_snapshot", json!({ "path": path })))["stashes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "a failed apply must keep the stash"
+    );
+
+    // A missing selector is not a conflict, and the daemon survives all errors.
+    let missing = client.send(
+        "stash_apply",
+        json!({ "path": path, "reference": "stash@{9}" }),
+    );
+    assert_eq!(missing["ok"], false);
+    assert_ne!(missing["error"]["kind"], "conflict");
+    assert_eq!(assert_ok(&client.send("head_label", json!({ "path": path }))), "main");
+}
+
+fn write_and_commit(repo: &TempRepo, file: &str, content: &str) {
+    repo.write(file, content);
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "advance"]);
 }

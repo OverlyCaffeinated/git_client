@@ -17,6 +17,7 @@ import type {
   HistoryPage,
   RepoSnapshot,
   RepoValidation,
+  ResetMode,
   SnapshotOptions,
   WorkingTreeStatus,
 } from './types';
@@ -56,6 +57,40 @@ export const getCommitFileDiff = (
 ): Promise<FileDiff | null> =>
   host.invoke<FileDiff | null>('get_commit_file_diff', { path, hash, filePath, oldPath });
 
+/** GIT-75: lazy comparison endpoints (same pattern as GIT-64 commit diffs). */
+export const getCompareFiles = (
+  path: string,
+  base: string,
+  target: string,
+  threeDot: boolean,
+): Promise<FileDiffSummary[]> =>
+  host.invoke<FileDiffSummary[]>('get_compare_files', { path, base, target, threeDot });
+
+export const getCompareFileDiff = (
+  path: string,
+  base: string,
+  target: string,
+  threeDot: boolean,
+  filePath: string,
+  oldPath: string | null,
+): Promise<FileDiff | null> =>
+  host.invoke<FileDiff | null>('get_compare_file_diff', {
+    path,
+    base,
+    target,
+    threeDot,
+    filePath,
+    oldPath,
+  });
+
+export const getCompareDiff = (
+  path: string,
+  base: string,
+  target: string,
+  threeDot: boolean,
+): Promise<FileDiff[]> =>
+  host.invoke<FileDiff[]>('get_compare_diff', { path, base, target, threeDot });
+
 export const getWorkingDiff = (path: string, staged: boolean): Promise<FileDiff[]> =>
   host.invoke<FileDiff[]>('get_working_diff', { path, staged });
 
@@ -91,6 +126,27 @@ export const checkoutBranch = (path: string, name: string): Promise<void> =>
 
 export const createBranch = (path: string, opts: BranchOptions): Promise<void> =>
   host.invoke<void>('create_branch', { path, opts });
+
+/* GIT-74: commit-level actions all return void; the UI performs one scoped
+ * snapshot refresh after each success. `message: null` means lightweight tag. */
+export const checkoutCommit = (path: string, hash: string): Promise<void> =>
+  host.invoke<void>('checkout_commit', { path, hash });
+
+export const createTag = (
+  path: string,
+  name: string,
+  target: string,
+  message: string | null,
+): Promise<void> => host.invoke<void>('create_tag', { path, name, target, message });
+
+export const cherryPick = (path: string, hash: string): Promise<void> =>
+  host.invoke<void>('cherry_pick', { path, hash });
+
+export const revertCommit = (path: string, hash: string): Promise<void> =>
+  host.invoke<void>('revert_commit', { path, hash });
+
+export const resetBranch = (path: string, hash: string, mode: ResetMode): Promise<void> =>
+  host.invoke<void>('reset_branch', { path, hash, mode });
 
 export const deleteBranch = (
   path: string,
@@ -159,6 +215,22 @@ export const unstageAll = (path: string): Promise<WorkingTreeStatus> =>
 /** The Rust command is called `commit`; the JS export avoids shadowing it. */
 export const commitChanges = (path: string, opts: CommitOptions): Promise<void> =>
   host.invoke<void>('commit', { path, opts });
+
+/** GIT-72: stash mutations return void; the UI does one scoped refresh. */
+export const stashPush = (
+  path: string,
+  message: string | null,
+  includeUntracked: boolean,
+): Promise<void> => host.invoke<void>('stash_push', { path, message, includeUntracked });
+
+export const stashApply = (path: string, reference: string): Promise<void> =>
+  host.invoke<void>('stash_apply', { path, reference });
+
+export const stashPop = (path: string, reference: string): Promise<void> =>
+  host.invoke<void>('stash_pop', { path, reference });
+
+export const stashDrop = (path: string, reference: string): Promise<void> =>
+  host.invoke<void>('stash_drop', { path, reference });
 
 export const headLabel = (path: string): Promise<string> =>
   host.invoke<string>('head_label', { path });

@@ -40,6 +40,29 @@ pub enum RepoOperation {
     CherryPick,
     Revert,
 }
+/// How far `reset_branch` moves HEAD (GIT-74). The wire values are camelCase
+/// (`soft`, `mixed`, `hard`) on both hosts.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ResetMode {
+    /// Move HEAD only; leave the index and working tree untouched.
+    Soft,
+    /// Move HEAD and reset the index; leave the working tree untouched.
+    Mixed,
+    /// Move HEAD, reset the index and discard all tracked working-tree changes.
+    Hard,
+}
+
+impl ResetMode {
+    /// The `git reset` flag for this mode.
+    pub fn as_arg(self) -> &'static str {
+        match self {
+            Self::Soft => "--soft",
+            Self::Mixed => "--mixed",
+            Self::Hard => "--hard",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -176,6 +199,13 @@ pub struct HistoryOptions {
     /// Tip to walk from on `current_branch` (drift-free paging). Falls back to
     /// HEAD when it no longer resolves to a commit.
     pub anchor_hash: Option<String>,
+    /// Case-insensitive literal match against the commit message (`--grep`), or
+    /// an exact/abbreviated commit hash (GIT-73).
+    pub query: Option<String>,
+    /// Case-insensitive literal author filter (`--author`, GIT-73).
+    pub author: Option<String>,
+    /// Literal file/directory path filter (`-- <path>`, GIT-73).
+    pub path_filter: Option<String>,
 }
 
 impl HistoryOptions {
@@ -207,6 +237,11 @@ pub struct SnapshotOptions {
     pub skip: Option<usize>,
     pub scope: Option<HistoryScope>,
     pub anchor_hash: Option<String>,
+    /// Commit filters (GIT-73) travel on snapshots too: the UI's first search
+    /// page is a `get_snapshot`, while `Load more` uses `get_history_page`.
+    pub query: Option<String>,
+    pub author: Option<String>,
+    pub path_filter: Option<String>,
     pub include_status: Option<bool>,
 }
 
@@ -217,6 +252,9 @@ impl SnapshotOptions {
             skip: self.skip,
             scope: self.scope,
             anchor_hash: self.anchor_hash.clone(),
+            query: self.query.clone(),
+            author: self.author.clone(),
+            path_filter: self.path_filter.clone(),
         }
     }
 
@@ -280,6 +318,29 @@ pub struct WorktreeInfo {
     pub is_prunable: bool,
 }
 
+/// One entry from `git stash list --format=...` (GIT-72).
+///
+/// Mirrored field-for-field in `ui/src/types.ts`; both hosts receive it on
+/// `RepoSnapshot` without a dedicated RPC command.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StashEntry {
+    /// Zero-based index (`0` for `stash@{0}`).
+    pub index: usize,
+    /// Ref selector (`stash@{0}`).
+    pub reference: String,
+    /// Full commit OID of the stash commit.
+    pub hash: String,
+    /// Shortened OID.
+    pub short_hash: String,
+    /// Stash message / subject.
+    pub message: String,
+    /// Branch name parsed from the reflog entry if available.
+    pub branch: Option<String>,
+    /// Unix timestamp in milliseconds.
+    pub timestamp: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoSnapshot {
@@ -297,6 +358,9 @@ pub struct RepoSnapshot {
     /// In-progress operation for *this worktree* (GIT-76), or `None`. Detected
     /// from private `git_dir` state files, never the shared `common_dir`.
     pub operation: Option<RepoOperation>,
+    /// Stash entries, newest first (`stash@{0}`), loaded from the reflog
+    /// metadata only (GIT-72). Present on status-free snapshots too.
+    pub stashes: Vec<StashEntry>,
     /// `None` when the snapshot skipped the working-tree scan (`includeStatus:
     /// false`); the UI then loads it asynchronously via `get_status`.
     pub status: Option<WorkingTreeStatus>,

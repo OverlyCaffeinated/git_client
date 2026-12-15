@@ -17,6 +17,7 @@ import type {
   GraphLayout,
   GraphRow,
   RepoSnapshot,
+  ResetMode,
   WorkingTreeStatus,
 } from './types';
 import { conflictCount, operationLabel } from './operation';
@@ -33,7 +34,10 @@ import { TabBar } from './components/TabBar';
 import { ErrorToasts } from './components/ErrorToasts';
 import { ShortcutsOverlay } from './components/ShortcutsOverlay';
 import { BranchNameDialog } from './components/BranchNameDialog';
+import { StashDialog } from './components/StashDialog';
 import { ConfirmDialog } from './components/ConfirmDialog';
+import { TagDialog } from './components/TagDialog';
+import { ResetDialog } from './components/ResetDialog';
 import { FullDiffModal, type FullDiffSource } from './components/FullDiffModal';
 import { useShortcuts } from './hooks/useShortcuts';
 
@@ -260,6 +264,9 @@ export default function App() {
     hasMoreCommits,
     loadingMore,
     loadMore,
+    searchFilter,
+    setSearchFilter,
+    clearSearchFilter,
     refresh,
     refreshTab,
     applyStatus,
@@ -289,10 +296,21 @@ export default function App() {
   );
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  /** Focus target for the commit-search shortcut (GIT-73). */
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const [focusCommitSummary, setFocusCommitSummary] = useState(false);
   const [branchDialogOpen, setBranchDialogOpen] = useState(false);
   const [branchStartPoint, setBranchStartPoint] = useState<string | null | undefined>(undefined);
+  // GIT-72: create-stash dialog and the confirmed drop target are per-tab UI
+  // state; switching repositories must never act on a stale stash selector.
+  const [stashDialogOpen, setStashDialogOpen] = useState(false);
+  const [stashDropReference, setStashDropReference] = useState<string | null>(null);
   const [deleteDialog, setDeleteDialog] = useState<DeleteDialogState | null>(null);
+  // GIT-74: commit-menu dialogs carry only the target hash; mutations capture
+  // the originating tab/path before the async call.
+  const [tagDialogHash, setTagDialogHash] = useState<string | null>(null);
+  const [checkoutCommitHash, setCheckoutCommitHash] = useState<string | null>(null);
+  const [resetDialogHash, setResetDialogHash] = useState<string | null>(null);
   // Destructive discards are always confirmed; the two buckets are derived
   // from the displayed status before the dialog opens (GIT-69).
   const [discardDialog, setDiscardDialog] = useState<DiscardOptions | null>(null);
@@ -321,7 +339,19 @@ export default function App() {
   const [showAllWorkingFiles, setShowAllWorkingFiles] = useState(false);
 
   // Full-size changed-files diff modal (GIT-47), scoped to the active tab.
-  type FullDiffTarget = { kind: 'commit'; hash: string } | { kind: 'working' };
+  // GIT-75 adds a comparison target that the modal can re-open with a different
+  // direction / dot mode without losing its tab scope.
+  type FullDiffTarget =
+    | { kind: 'commit'; hash: string }
+    | { kind: 'working' }
+    | {
+        kind: 'compare';
+        base: string;
+        target: string;
+        baseLabel: string;
+        targetLabel: string;
+        threeDot: boolean;
+      };
   const [fullDiff, setFullDiff] = useState<FullDiffTarget | null>(null);
   const [fullDiffFiles, setFullDiffFiles] = useState<FileDiffSummary[]>([]);
   const [fullDiffLoading, setFullDiffLoading] = useState(false);
@@ -454,7 +484,12 @@ export default function App() {
     setSelectedPatchLoading(false);
     setBranchDialogOpen(false);
     setBranchStartPoint(undefined);
+    setStashDialogOpen(false);
+    setStashDropReference(null);
     setDeleteDialog(null);
+    setTagDialogHash(null);
+    setCheckoutCommitHash(null);
+    setResetDialogHash(null);
     setDiscardDialog(null);
     setMergeDialog(null);
     setRebaseDialog(null);
@@ -762,6 +797,46 @@ export default function App() {
     [repoPath, activeTabId, hasConflicts, statusLoading, runMutation],
   );
 
+  // GIT-72: each stash mutation goes through runMutation, so the watcher is
+  // refreshed by the host and exactly one scoped snapshot reload follows it.
+  const handleOpenStash = useCallback(() => setStashDialogOpen(true), []);
+
+  const handleStashConfirm = useCallback(
+    (message: string | null, includeUntracked: boolean) => {
+      setStashDialogOpen(false);
+      void runMutation(
+        (path) => api.stashPush(path, message, includeUntracked),
+        'Stash created.',
+      );
+    },
+    [runMutation],
+  );
+
+  const handleStashApply = useCallback(
+    (reference: string) => {
+      void runMutation((path) => api.stashApply(path, reference), 'Stash applied.');
+    },
+    [runMutation],
+  );
+
+  const handleStashPop = useCallback(
+    (reference: string) => {
+      void runMutation((path) => api.stashPop(path, reference), 'Stash popped.');
+    },
+    [runMutation],
+  );
+
+  const handleStashDrop = useCallback((reference: string) => {
+    setStashDropReference(reference);
+  }, []);
+
+  const handleStashDropConfirm = useCallback(() => {
+    const reference = stashDropReference;
+    setStashDropReference(null);
+    if (!reference) return;
+    void runMutation((path) => api.stashDrop(path, reference), 'Stash dropped.');
+  }, [stashDropReference, runMutation]);
+
   // Every remote sync captures its originating tab and path before the IPC
   // call, then refreshes that same tab after success. Switching tabs mid-flight
   // therefore cannot retarget a response to a different repository.
@@ -841,6 +916,67 @@ export default function App() {
       );
     },
     [repoPath, runMutation, selectedHash, branchStartPoint],
+  );
+
+  /* GIT-74: the Timeline menu only reports intent; App owns every mutation and
+   * uses runMutation so each success triggers exactly one scoped refresh. */
+  const handleCreateTag = useCallback(
+    (name: string, message: string) => {
+      const target = tagDialogHash;
+      setTagDialogHash(null); // close first: a slow call must not leave a dialog up
+      if (!target || !repoPath) return;
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      const annotation = message.trim() ? message : null;
+      void runMutation(
+        (path) => api.createTag(path, trimmed, target, annotation),
+        `Created tag ${trimmed}.`,
+      );
+    },
+    [tagDialogHash, repoPath, runMutation],
+  );
+
+  const handleCheckoutCommitConfirm = useCallback(() => {
+    const hash = checkoutCommitHash;
+    setCheckoutCommitHash(null);
+    if (!hash || !repoPath) return;
+    void runMutation(
+      (path) => api.checkoutCommit(path, hash),
+      `Checked out ${hash.slice(0, 7)} in detached HEAD.`,
+    );
+  }, [checkoutCommitHash, repoPath, runMutation]);
+
+  const handleCherryPick = useCallback(
+    (hash: string) => {
+      void runMutation(
+        (path) => api.cherryPick(path, hash),
+        `Cherry-picked ${hash.slice(0, 7)}.`,
+      );
+    },
+    [runMutation],
+  );
+
+  const handleRevertCommit = useCallback(
+    (hash: string) => {
+      void runMutation(
+        (path) => api.revertCommit(path, hash),
+        `Reverted ${hash.slice(0, 7)}.`,
+      );
+    },
+    [runMutation],
+  );
+
+  const handleResetConfirm = useCallback(
+    (mode: ResetMode) => {
+      const hash = resetDialogHash;
+      setResetDialogHash(null);
+      if (!hash || !repoPath) return;
+      void runMutation(
+        (path) => api.resetBranch(path, hash, mode),
+        `Reset current branch to ${hash.slice(0, 7)} (${mode}).`,
+      );
+    },
+    [resetDialogHash, repoPath, runMutation],
   );
 
   const handleDelete = useCallback(
@@ -1020,6 +1156,56 @@ export default function App() {
     [],
   );
 
+  // GIT-75: open (or re-open, after a swap / dot-mode toggle) a comparison.
+  // The file list is fetched first; patches stay lazy inside the modal.
+  // `fullDiffRequestRef` discards a stale list if the user toggles quickly.
+  const openCompare = useCallback(
+    (
+      base: string,
+      target: string,
+      baseLabel: string,
+      targetLabel: string,
+      threeDot: boolean,
+    ) => {
+      if (!repoPath) return;
+      const requestId = ++fullDiffRequestRef.current;
+      setFullDiff({ kind: 'compare', base, target, baseLabel, targetLabel, threeDot });
+      setFullDiffFiles([]);
+      setFullDiffInitialPath(null);
+      setFullDiffLoading(true);
+      api.getCompareFiles(repoPath, base, target, threeDot)
+        .then((files) => {
+          if (requestId !== fullDiffRequestRef.current) return;
+          setFullDiffFiles(files ?? []);
+          setFullDiffLoading(false);
+        })
+        .catch((error: unknown) => {
+          if (requestId !== fullDiffRequestRef.current) return;
+          setFullDiffFiles([]);
+          setFullDiffLoading(false);
+          pushToast('error', errorMessage(error), errorDetails(error));
+        });
+    },
+    [repoPath, pushToast],
+  );
+
+  // Sidebar branch menu: compare the clicked branch against the current HEAD.
+  const compareWithCurrent = useCallback(
+    (target: string, targetLabel: string) => {
+      openCompare('HEAD', target, snapshot?.head.branch ?? 'HEAD', targetLabel, true);
+    },
+    [openCompare, snapshot?.head.branch],
+  );
+
+  // Timeline: two explicitly chosen commits use a direct (two-dot) diff; the
+  // user can switch to three-dot inside the modal if they want branch style.
+  const compareCommits = useCallback(
+    (base: string, target: string, baseLabel: string, targetLabel: string) => {
+      openCompare(base, target, baseLabel, targetLabel, false);
+    },
+    [openCompare],
+  );
+
   const openWorkingDiff = useCallback(() => {
     if (!repoPath || !status) return;
     fullDiffRequestRef.current += 1;
@@ -1085,10 +1271,20 @@ export default function App() {
   const handleEscape = useCallback(() => {
     if (fullDiff) {
       closeFullDiff();
+    } else if (resetDialogHash) {
+      setResetDialogHash(null);
+    } else if (tagDialogHash) {
+      setTagDialogHash(null);
+    } else if (checkoutCommitHash) {
+      setCheckoutCommitHash(null);
     } else if (discardDialog) {
       setDiscardDialog(null);
     } else if (deleteDialog) {
       setDeleteDialog(null);
+    } else if (stashDropReference) {
+      setStashDropReference(null);
+    } else if (stashDialogOpen) {
+      setStashDialogOpen(false);
     } else if (branchDialogOpen) {
       setBranchDialogOpen(false);
     } else if (renameDialog) {
@@ -1112,6 +1308,14 @@ export default function App() {
     mergeDialog,
     rebaseDialog,
     abortDialog,
+    resetDialogHash,
+    tagDialogHash,
+    checkoutCommitHash,
+    discardDialog,
+    deleteDialog,
+    stashDropReference,
+    stashDialogOpen,
+    branchDialogOpen,
   ]);
 
   // Background shortcuts must not fire behind an open modal or shortcuts overlay.
@@ -1126,26 +1330,65 @@ export default function App() {
     rebaseDialog !== null ||
     abortDialog ||
     fullDiff !== null;
+    renameDialog !== null ||
+    mergeDialog !== null ||
+    rebaseDialog !== null ||
+    abortDialog ||
+    stashDropReference !== null ||
+    stashDialogOpen ||
+    tagDialogHash !== null ||
+    checkoutCommitHash !== null ||
+    resetDialogHash !== null ||
+    stashDropReference !== null ||
+    stashDialogOpen ||
+    fullDiff !== null ||
+    tagDialogHash !== null ||
+    checkoutCommitHash !== null ||
+    resetDialogHash !== null;
 
   const fullDiffTitle =
-    fullDiff?.kind === 'commit'
-      ? (() => {
-          const commit = snapshot?.commits.find((entry) => entry.hash === fullDiff.hash);
-          return `${commit?.shortHash ?? fullDiff.hash.slice(0, 7)} — ${commit?.subject ?? 'Commit'}`;
-        })()
-      : 'Working tree changes';
+    fullDiff?.kind === 'compare'
+      ? `${fullDiff.baseLabel} → ${fullDiff.targetLabel}`
+      : fullDiff?.kind === 'commit'
+        ? (() => {
+            const commit = snapshot?.commits.find((entry) => entry.hash === fullDiff.hash);
+            return `${commit?.shortHash ?? fullDiff.hash.slice(0, 7)} — ${commit?.subject ?? 'Commit'}`;
+          })()
+        : 'Working tree changes';
   const fullDiffSubtitle =
-    fullDiff?.kind === 'commit' ? `Commit ${fullDiff.hash}` : (repoPath ?? undefined);
+    fullDiff?.kind === 'compare'
+      ? `Compare · ${fullDiff.threeDot ? 'branch changes (…)' : 'direct diff (..)'}`
+      : fullDiff?.kind === 'commit'
+        ? `Commit ${fullDiff.hash}`
+        : (repoPath ?? undefined);
   const fullDiffSource: FullDiffSource | null =
     fullDiff && repoPath
       ? fullDiff.kind === 'commit'
         ? { kind: 'commit', repoPath, hash: fullDiff.hash }
-        : { kind: 'working', repoPath, staged: workingStaged }
+        : fullDiff.kind === 'compare'
+          ? {
+              kind: 'compare',
+              repoPath,
+              base: fullDiff.base,
+              target: fullDiff.target,
+              baseLabel: fullDiff.baseLabel,
+              targetLabel: fullDiff.targetLabel,
+              threeDot: fullDiff.threeDot,
+            }
+          : { kind: 'working', repoPath, staged: workingStaged }
       : null;
+
+  const focusCommitSearch = useCallback(() => {
+    const input = searchInputRef.current;
+    if (!input) return;
+    input.focus();
+    input.select();
+  }, []);
 
   useShortcuts(
     {
       enabled: !modalsOpen,
+      onSearch: focusCommitSearch,
       onOpen: handleOpen,
       onRefresh: handleRefresh,
       onNewBranch: handleNewBranch,
@@ -1256,8 +1499,12 @@ export default function App() {
               onMerge={handleMerge}
               onRebase={handleRebase}
               onRename={handleRename}
+              onCompareWithCurrent={compareWithCurrent}
               openWorktreePaths={openWorktreePaths}
               onOpenWorktree={handleOpenWorktree}
+              onStashApply={handleStashApply}
+              onStashPop={handleStashPop}
+              onStashDrop={handleStashDrop}
             />
           </aside>
 
@@ -1273,6 +1520,7 @@ export default function App() {
           {/* Timeline embeds GraphCanvas and owns its own scroll container. */}
           <main className="pane center-pane">
             <Timeline
+              key={activeTabId}
               snapshot={snapshot}
               layout={layout}
               selectedHash={selectedHash}
@@ -1282,6 +1530,19 @@ export default function App() {
               hasMoreCommits={hasMoreCommits}
               loadingMore={loadingMore}
               onLoadMore={handleLoadMore}
+              onCompareCommits={compareCommits}
+              onNewBranch={handleNewBranch}
+              onNewTag={setTagDialogHash}
+              onCheckoutCommit={setCheckoutCommitHash}
+              onCherryPick={handleCherryPick}
+              onRevertCommit={handleRevertCommit}
+              onReset={setResetDialogHash}
+              onToast={pushToast}
+              searchFilter={searchFilter}
+              onSearchFilterChange={setSearchFilter}
+              onClearSearch={clearSearchFilter}
+              searching={loading && Boolean(searchFilter.query || searchFilter.author || searchFilter.path)}
+              searchInputRef={searchInputRef}
             />
           </main>
 
@@ -1348,6 +1609,7 @@ export default function App() {
                     onDiscardAll={handleDiscardAll}
                     onStageAll={handleStageAll}
                     onUnstageAll={handleUnstageAll}
+                    onStash={handleOpenStash}
                     onSelectFile={handleSelectFile}
                   />
                   <CommitComposer
@@ -1389,7 +1651,14 @@ export default function App() {
       <ShortcutsOverlay open={shortcutsOpen} onClose={closeShortcuts} hostKind={host.kind} />
       {fullDiff && (
         <FullDiffModal
-          key={`${fullDiff.kind}:${fullDiff.kind === 'commit' ? fullDiff.hash : workingStaged}`}
+          // A comparison keeps one identity while the user toggles the dot
+          // mode or swaps sides: the modal clears its own patch caches for
+          // those changes instead of remounting on every click.
+          key={
+            fullDiff.kind === 'compare'
+              ? `compare:${repoPath ?? ''}`
+              : `${fullDiff.kind}:${fullDiff.kind === 'commit' ? fullDiff.hash : workingStaged}`
+          }
           open
           title={fullDiffTitle}
           subtitle={fullDiffSubtitle}
@@ -1398,6 +1667,7 @@ export default function App() {
           repoPath={repoPath}
           initialPath={fullDiffInitialPath}
           source={fullDiffSource}
+          onCompareChange={openCompare}
           onClose={closeFullDiff}
         />
       )}
@@ -1408,6 +1678,67 @@ export default function App() {
           onConfirm={handleCreateBranch}
           onCancel={() => setBranchDialogOpen(false)}
         />
+      )}
+
+      {tagDialogHash && (
+        <TagDialog
+          key={tagDialogHash}
+          open
+          targetHash={tagDialogHash}
+          onConfirm={handleCreateTag}
+          onCancel={() => setTagDialogHash(null)}
+        />
+      )}
+
+      {checkoutCommitHash && (
+        <ConfirmDialog
+          open
+          danger
+          title="Checkout detached commit?"
+          confirmLabel="Checkout detached"
+          onConfirm={handleCheckoutCommitConfirm}
+          onCancel={() => setCheckoutCommitHash(null)}
+        >
+          <p>
+            HEAD will move to{' '}
+            <strong>{checkoutCommitHash.slice(0, 8)}</strong> with no branch attached. Commits
+            made in this state are easy to lose unless you create a branch first.
+          </p>
+          <p>Uncommitted changes that conflict with this commit will block the checkout.</p>
+        </ConfirmDialog>
+      )}
+
+      {resetDialogHash && (
+        <ResetDialog
+          key={resetDialogHash}
+          open
+          hash={resetDialogHash}
+          onConfirm={handleResetConfirm}
+          onCancel={() => setResetDialogHash(null)}
+        />
+      )}
+
+      {stashDialogOpen && (
+        <StashDialog
+          open
+          onConfirm={handleStashConfirm}
+          onCancel={() => setStashDialogOpen(false)}
+        />
+      )}
+
+      {stashDropReference && (
+        <ConfirmDialog
+          open
+          danger
+          title="Drop stash?"
+          confirmLabel="Drop stash"
+          onConfirm={handleStashDropConfirm}
+          onCancel={() => setStashDropReference(null)}
+        >
+          <p>
+            Permanently delete <strong>{stashDropReference}</strong>? This cannot be undone.
+          </p>
+        </ConfirmDialog>
       )}
 
       {deleteDialog && (

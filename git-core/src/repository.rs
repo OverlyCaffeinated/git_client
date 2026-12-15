@@ -190,6 +190,7 @@ impl GitRepo {
             tags: refs.tags,
             worktrees: self.list_worktrees()?,
             operation: self.current_operation()?,
+            stashes: self.list_stashes()?,
             status,
             ahead,
             behind,
