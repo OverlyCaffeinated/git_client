@@ -1,5 +1,5 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { RepoSnapshot, WorktreeInfo } from '../types';
+import type { RepoSnapshot, StashEntry, WorktreeInfo } from '../types';
 import {
   buildLocalBranchTree,
   buildRemoteBranchTree,
@@ -12,6 +12,12 @@ import {
   isWorktreeOpen,
   worktreeTooltip,
 } from './worktrees';
+import {
+  defaultStashesExpanded,
+  filterStashes,
+  stashMessage,
+  stashTooltip,
+} from './stashes';
 
 export interface SidebarProps {
   snapshot: RepoSnapshot;
@@ -21,29 +27,64 @@ export interface SidebarProps {
   /** `startPoint` is the clicked ref's hash/name; omitted for the Cmd/Ctrl+B shortcut. */
   onNewBranch(startPoint?: string | null): void;
   onDelete(name: string): void;
+  /** GIT-76: integrate a branch into the checked-out one. */
+  onMerge(name: string): void;
+  onRebase(onto: string): void;
+  onRename(name: string): void;
+  /** GIT-75: compare a branch's tip against the current HEAD. */
+  onCompareWithCurrent(target: string, label: string): void;
   /** Canonical paths of other open tabs (this tab is excluded). */
   openWorktreePaths: string[];
   onOpenWorktree(path: string): void;
+  /** Worktree lifecycle actions (GIT-77). */
+  onNewWorktree(): void;
+  onPruneWorktrees(): void;
+  onLockWorktree(path: string): void;
+  onUnlockWorktree(path: string): void;
+  onRemoveWorktree(path: string): void;
+  /** GIT-72: stash apply/pop are immediate; drop is confirmed in App. */
+  onStashApply(reference: string): void;
+  onStashPop(reference: string): void;
+  onStashDrop(reference: string): void;
 }
 
 interface MenuState {
   x: number;
   y: number;
   label: string;
-  kind: 'ref' | 'worktree';
+  kind: 'ref' | 'worktree' | 'stash';
   checkoutName: string | null;
   deleteName: string | null;
   startPoint: string;
+  /** GIT-76: set only when the ref can be merged / rebased / renamed here. */
+  mergeName: string | null;
+  rebaseName: string | null;
+  renameName: string | null;
   openPath: string | null;
   openLabel: string;
   inspectHash: string | null;
+  /** Worktree row state that decides which lifecycle actions apply. */
+  wtPath: string | null;
+  wtLocked: boolean;
+  wtPrunable: boolean;
+  wtCurrent: boolean;
+  /** GIT-75: branch tip to compare against HEAD, with its display label. */
+  compareHash: string | null;
+  compareLabel: string;
+  stashReference: string | null;
 }
 
-// The menu is position:fixed and sized by its content (title + up to three
+interface MenuActions {
+  mergeName: string | null;
+  rebaseName: string | null;
+  renameName: string | null;
+}
+
+// The menu is position:fixed and sized by its content (title + up to six
 // items). Estimate its footprint so a right-click near an edge cannot push it
 // off-screen and clip the actions.
-const MENU_WIDTH = 210;
-const MENU_HEIGHT = 150;
+const MENU_WIDTH = 240;
+const MENU_HEIGHT = 240;
 
 function clampMenuPosition(x: number, y: number): { left: number; top: number } {
   if (typeof window === 'undefined') return { left: x, top: y };
@@ -63,7 +104,7 @@ function matches(filter: string, ...values: (string | null | undefined)[]): bool
 const REF_WINDOW = 100;
 const AUTO_COLLAPSE_ABOVE = 100;
 
-type SectionKey = 'local' | 'remote' | 'tags' | 'worktrees';
+type SectionKey = 'local' | 'remote' | 'tags' | 'stashes' | 'worktrees';
 type SectionState = Record<SectionKey, boolean>;
 type SectionLimits = Record<SectionKey, number>;
 
@@ -71,6 +112,7 @@ const initialLimits = (): SectionLimits => ({
   local: REF_WINDOW,
   remote: REF_WINDOW,
   tags: REF_WINDOW,
+  stashes: REF_WINDOW,
   worktrees: REF_WINDOW,
 });
 
@@ -79,6 +121,8 @@ function initialSections(snapshot: RepoSnapshot): SectionState {
     local: true,
     remote: (snapshot.remoteBranches?.length ?? 0) <= AUTO_COLLAPSE_ABOVE,
     tags: (snapshot.tags?.length ?? 0) <= AUTO_COLLAPSE_ABOVE,
+    // Stashes are the point of the section: show a useful, bounded list.
+    stashes: defaultStashesExpanded(snapshot.stashes?.length ?? 0, AUTO_COLLAPSE_ABOVE),
     // Linked worktrees are the point of the section: show them immediately,
     // but keep single-worktree (and very large) lists uncluttered.
     worktrees: defaultWorktreesExpanded(
@@ -94,20 +138,25 @@ interface SectionProps {
   total: number;
   open: boolean;
   onToggle(): void;
+  /** Small header buttons (e.g. new/prune worktree) outside the toggle. */
+  actions?: ReactNode;
   children: ReactNode;
 }
 
-function Section({ title, count, total, open, onToggle, children }: SectionProps) {
+function Section({ title, count, total, open, onToggle, actions, children }: SectionProps) {
   // With a filter active, show "matched / total" so the header still reports
   // how many refs this repository actually has.
   const label = total !== count ? `${count}/${total}` : String(count);
   return (
     <section className={`sidebar-section${open ? '' : ' sidebar-section--closed'}`}>
-      <button className="section-header" type="button" onClick={onToggle}>
-        <span className="section-chevron" aria-hidden="true">{open ? '▾' : '▸'}</span>
-        <span className="section-title">{title}</span>
-        <span className="section-count">{label}</span>
-      </button>
+      <div className="section-header">
+        <button className="section-toggle" type="button" onClick={onToggle}>
+          <span className="section-chevron" aria-hidden="true">{open ? '▾' : '▸'}</span>
+          <span className="section-title">{title}</span>
+          <span className="section-count">{label}</span>
+        </button>
+        {actions && <span className="section-actions">{actions}</span>}
+      </div>
       {open && <div className="section-body">{children}</div>}
     </section>
   );
@@ -290,7 +339,9 @@ function WorktreeRow({ worktree, isOpen, selected, onSelect, onOpen, onMenu }: W
         }
       }}
       onContextMenu={(event) => {
-        if (disabled || worktree.isCurrent) return;
+        // Bare entries have no lifecycle; prunable and current entries still
+        // get a menu so they can be pruned / locked respectively.
+        if (worktree.isBare) return;
         event.preventDefault();
         event.stopPropagation();
         onMenu(event.clientX, event.clientY);
@@ -338,6 +389,73 @@ function WorktreeRow({ worktree, isOpen, selected, onSelect, onOpen, onMenu }: W
   );
 }
 
+interface StashRowProps {
+  stash: StashEntry;
+  selected: boolean;
+  onSelect(hash: string): void;
+  onApply(): void;
+  onPop(): void;
+  onDrop(): void;
+  onMenu(x: number, y: number): void;
+}
+
+function StashRow({ stash, selected, onSelect, onApply, onPop, onDrop, onMenu }: StashRowProps) {
+  return (
+    <div
+      className={`ref-row${selected ? ' ref-row--selected' : ''}`}
+      title={stashTooltip(stash)}
+      onClick={() => onSelect(stash.hash)}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        onMenu(event.clientX, event.clientY);
+      }}
+    >
+      <span className="ref-icon" aria-hidden="true">✦</span>
+      <span className="ref-badge ref-badge--stash" title="Stash selector">{stash.reference}</span>
+      <span className="ref-name">{stashMessage(stash)}</span>
+      <span className="row-actions">
+        <button
+          className="row-action"
+          type="button"
+          title="Apply stash"
+          aria-label={`Apply ${stash.reference}`}
+          onClick={(event) => {
+            event.stopPropagation();
+            onApply();
+          }}
+        >
+          ⤴
+        </button>
+        <button
+          className="row-action"
+          type="button"
+          title="Pop stash"
+          aria-label={`Pop ${stash.reference}`}
+          onClick={(event) => {
+            event.stopPropagation();
+            onPop();
+          }}
+        >
+          ↩
+        </button>
+        <button
+          className="row-action row-action--danger"
+          type="button"
+          title="Drop stash…"
+          aria-label={`Drop ${stash.reference}`}
+          onClick={(event) => {
+            event.stopPropagation();
+            onDrop();
+          }}
+        >
+          ×
+        </button>
+      </span>
+    </div>
+  );
+}
+
 /** Folder keys whose active branch should be revealed on open / repo switch. */
 function initialExpandedFolders(snapshot: RepoSnapshot): Set<string> {
   return new Set([
@@ -353,8 +471,20 @@ export function Sidebar({
   onCheckout,
   onNewBranch,
   onDelete,
+  onMerge,
+  onRebase,
+  onRename,
+  onCompareWithCurrent,
   openWorktreePaths,
   onOpenWorktree,
+  onNewWorktree,
+  onPruneWorktrees,
+  onLockWorktree,
+  onUnlockWorktree,
+  onRemoveWorktree,
+  onStashApply,
+  onStashPop,
+  onStashDrop,
 }: SidebarProps) {
   const [filter, setFilter] = useState('');
   // Typing in the filter stays responsive even with thousands of refs: the
@@ -386,6 +516,7 @@ export function Sidebar({
     snapshot.branches,
     snapshot.remoteBranches,
     snapshot.tags,
+    snapshot.stashes,
     snapshot.worktrees,
   ]);
 
@@ -419,6 +550,10 @@ export function Sidebar({
     () => (snapshot.tags ?? []).filter((tag) => matches(deferredFilter, tag.name)),
     [snapshot.tags, deferredFilter],
   );
+  const stashes = useMemo(
+    () => filterStashes(snapshot.stashes ?? [], deferredFilter),
+    [snapshot.stashes, deferredFilter],
+  );
   const worktrees = useMemo(
     () => filterWorktrees(snapshot.worktrees ?? [], deferredFilter),
     [snapshot.worktrees, deferredFilter],
@@ -428,14 +563,8 @@ export function Sidebar({
   const localTree = useMemo(() => buildLocalBranchTree(localBranches), [localBranches]);
   const remoteTree = useMemo(() => buildRemoteBranchTree(remoteBranches), [remoteBranches]);
 
-  const hasAnyRefs =
-    (snapshot.branches?.length ?? 0) +
-      (snapshot.remoteBranches?.length ?? 0) +
-      (snapshot.tags?.length ?? 0) +
-      (snapshot.worktrees?.length ?? 0) >
-    0;
   const hasMatches =
-    localBranches.length + remoteBranches.length + tags.length + worktrees.length > 0;
+    localBranches.length + remoteBranches.length + tags.length + stashes.length + worktrees.length > 0;
   // A filter should reveal matching refs even in sections that start collapsed
   // (big remote/tag lists). Derive the open state so the user's saved section
   // preferences are untouched and return when the filter is cleared.
@@ -472,6 +601,9 @@ export function Sidebar({
     checkoutName: string | null,
     deleteName: string | null,
     startPoint: string,
+    actions: MenuActions,
+    compareHash: string | null = null,
+    compareLabel: string = label,
   ) =>
     setMenu({
       x: event.clientX,
@@ -481,10 +613,23 @@ export function Sidebar({
       checkoutName,
       deleteName,
       startPoint,
+      ...actions,
       openPath: null,
       openLabel: '',
       inspectHash: null,
+      wtPath: null,
+      wtLocked: false,
+      wtPrunable: false,
+      wtCurrent: false,
+      compareHash,
+      compareLabel,
+      stashReference: null,
     });
+
+  // Merging/rebasing needs a real checked-out branch and no other operation in
+  // progress. Renaming a local branch is always available, including active.
+  const canIntegrate =
+    !snapshot.head.unborn && !snapshot.head.detached && !snapshot.operation;
 
   const openWorktreeMenu = (
     event: { clientX: number; clientY: number },
@@ -499,12 +644,50 @@ export function Sidebar({
       checkoutName: null,
       deleteName: null,
       startPoint: '',
+      mergeName: null,
+      rebaseName: null,
+      renameName: null,
       openPath: worktree.path,
       openLabel: isOpen ? 'Switch to tab' : 'Open in new tab',
       inspectHash: worktree.headHash,
+      wtPath: worktree.path,
+      wtLocked: worktree.isLocked,
+      wtPrunable: worktree.isPrunable,
+      wtCurrent: worktree.isCurrent,
+      compareHash: null,
+      compareLabel: '',
+      stashReference: null,
+    });
+
+  const openStashMenu = (
+    event: { clientX: number; clientY: number },
+    stash: StashEntry,
+  ) =>
+    setMenu({
+      x: event.clientX,
+      y: event.clientY,
+      label: `${stash.reference} — ${stash.message}`,
+      kind: 'stash',
+      checkoutName: null,
+      deleteName: null,
+      startPoint: '',
+      mergeName: null,
+      rebaseName: null,
+      renameName: null,
+      openPath: null,
+      openLabel: '',
+      inspectHash: stash.hash,
+      wtPath: null,
+      wtLocked: false,
+      wtPrunable: false,
+      wtCurrent: false,
+      compareHash: null,
+      compareLabel: '',
+      stashReference: stash.reference,
     });
 
   const menuPosition = menu ? clampMenuPosition(menu.x, menu.y) : null;
+  const currentBranch = snapshot.head.branch ?? 'HEAD';
 
   return (
     <div className="sidebar">
@@ -521,9 +704,10 @@ export function Sidebar({
       </div>
 
       <div className="sidebar-scroll">
-        {!hasAnyRefs ? (
-          <div className="sidebar-empty">No refs yet</div>
-        ) : !hasMatches ? (
+        {/* The Worktrees section owns the "New worktree" action, so sections
+            stay available even in an empty repository. Only an active filter
+            with no hits replaces them with a message. */}
+        {hasFilter && !hasMatches ? (
           <div className="sidebar-empty">No matching refs</div>
         ) : (
           <>
@@ -575,6 +759,15 @@ export function Sidebar({
                         node.branch.isActive ? null : node.branch.name,
                         node.branch.isActive ? null : node.branch.name,
                         node.branch.tipHash ?? node.branch.name,
+                        {
+                          mergeName:
+                            canIntegrate && !node.branch.isActive ? node.branch.name : null,
+                          rebaseName:
+                            canIntegrate && !node.branch.isActive ? node.branch.name : null,
+                          renameName: node.branch.name,
+                        },
+                        node.branch.tipHash,
+                        node.branch.name,
                       )
                     }
                   />
@@ -629,6 +822,13 @@ export function Sidebar({
                         node.branch.fullName,
                         null,
                         node.branch.tipHash ?? node.branch.fullName,
+                        {
+                          mergeName: canIntegrate ? node.branch.fullName : null,
+                          rebaseName: canIntegrate ? node.branch.fullName : null,
+                          renameName: null,
+                        },
+                        node.branch.tipHash,
+                        node.branch.name,
                       )
                     }
                   />
@@ -666,7 +866,11 @@ export function Sidebar({
                     onNewBranch={onNewBranch}
                     onDelete={() => undefined}
                     onMenu={(x, y) =>
-                      openMenu({ clientX: x, clientY: y }, tag.name, null, null, hash ?? tag.name)
+                      openMenu({ clientX: x, clientY: y }, tag.name, null, null, hash ?? tag.name, {
+                        mergeName: null,
+                        rebaseName: null,
+                        renameName: null,
+                      })
                     }
                   />
                 );
@@ -679,42 +883,94 @@ export function Sidebar({
               )}
             </Section>
 
-            {(snapshot.worktrees?.length ?? 0) > 0 && (
+            {(snapshot.stashes?.length ?? 0) > 0 && (
               <Section
-                title="Worktrees"
-                count={worktrees.length}
-                total={snapshot.worktrees?.length ?? 0}
-                open={sections.worktrees || (hasFilter && worktrees.length > 0)}
-                onToggle={() => toggle('worktrees')}
+                title="Stashes"
+                count={stashes.length}
+                total={snapshot.stashes?.length ?? 0}
+                open={sections.stashes || (hasFilter && stashes.length > 0)}
+                onToggle={() => toggle('stashes')}
               >
-                {worktrees.slice(0, limits.worktrees).map((worktree) => {
-                  const isOpen = isWorktreeOpen(worktree, openWorktreePaths);
-                  return (
-                    <WorktreeRow
-                      key={worktree.path}
-                      worktree={worktree}
-                      isOpen={isOpen}
-                      selected={
-                        worktree.headHash !== null && worktree.headHash === selectedHash
-                      }
-                      onSelect={onSelect}
-                      onOpen={onOpenWorktree}
-                      onMenu={(x, y) =>
-                        openWorktreeMenu({ clientX: x, clientY: y }, worktree, isOpen)
-                      }
-                    />
-                  );
-                })}
-                {worktrees.length > limits.worktrees && (
+                {stashes.slice(0, limits.stashes).map((stash) => (
+                  <StashRow
+                    key={stash.reference}
+                    stash={stash}
+                    selected={stash.hash === selectedHash}
+                    onSelect={onSelect}
+                    onApply={() => onStashApply(stash.reference)}
+                    onPop={() => onStashPop(stash.reference)}
+                    onDrop={() => onStashDrop(stash.reference)}
+                    onMenu={(x, y) => openStashMenu({ clientX: x, clientY: y }, stash)}
+                  />
+                ))}
+                {stashes.length > limits.stashes && (
                   <ShowMore
-                    remaining={worktrees.length - limits.worktrees}
-                    onClick={() =>
-                      setLimits((prev) => ({ ...prev, worktrees: prev.worktrees + REF_WINDOW }))
-                    }
+                    remaining={stashes.length - limits.stashes}
+                    onClick={() => setLimits((prev) => ({ ...prev, stashes: prev.stashes + REF_WINDOW }))}
                   />
                 )}
               </Section>
             )}
+
+            <Section
+              title="Worktrees"
+              count={worktrees.length}
+              total={snapshot.worktrees?.length ?? 0}
+              open={sections.worktrees || (hasFilter && worktrees.length > 0)}
+              onToggle={() => toggle('worktrees')}
+              actions={
+                <>
+                  {(snapshot.worktrees ?? []).some((worktree) => worktree.isPrunable) && (
+                    <button
+                      className="section-action"
+                      type="button"
+                      title="Prune missing worktrees"
+                      onClick={onPruneWorktrees}
+                    >
+                      Prune missing
+                    </button>
+                  )}
+                  <button
+                    className="section-action"
+                    type="button"
+                    title="New worktree…"
+                    onClick={onNewWorktree}
+                  >
+                    +
+                  </button>
+                </>
+              }
+            >
+              {worktrees.length === 0 && !hasFilter && (
+                <div className="sidebar-empty">No worktrees yet</div>
+              )}
+              {worktrees.slice(0, limits.worktrees).map((worktree) => {
+                const isOpen = isWorktreeOpen(worktree, openWorktreePaths);
+                return (
+                  <WorktreeRow
+                    key={worktree.path}
+                    worktree={worktree}
+                    isOpen={isOpen}
+                    selected={
+                      worktree.headHash !== null && worktree.headHash === selectedHash
+                    }
+                    onSelect={onSelect}
+                    onOpen={onOpenWorktree}
+                    onMenu={(x, y) =>
+                      openWorktreeMenu({ clientX: x, clientY: y }, worktree, isOpen)
+                    }
+                  />
+                );
+              })}
+              {worktrees.length > limits.worktrees && (
+                <ShowMore
+                  remaining={worktrees.length - limits.worktrees}
+                  onClick={() =>
+                    setLimits((prev) => ({ ...prev, worktrees: prev.worktrees + REF_WINDOW }))
+                  }
+                />
+              )}
+            </Section>
           </>
         )}
       </div>
@@ -726,7 +982,44 @@ export function Sidebar({
           onClick={(event) => event.stopPropagation()}
         >
           <div className="context-menu-title">{menu.label}</div>
-          {menu.kind === 'worktree' ? (
+          {menu.kind === 'stash' ? (
+            <>
+              {menu.stashReference && (
+                <>
+                  <button
+                    className="context-item"
+                    type="button"
+                    onClick={() => {
+                      onStashApply(menu.stashReference as string);
+                      setMenu(null);
+                    }}
+                  >
+                    Apply
+                  </button>
+                  <button
+                    className="context-item"
+                    type="button"
+                    onClick={() => {
+                      onStashPop(menu.stashReference as string);
+                      setMenu(null);
+                    }}
+                  >
+                    Pop
+                  </button>
+                  <button
+                    className="context-item context-item--danger"
+                    type="button"
+                    onClick={() => {
+                      onStashDrop(menu.stashReference as string);
+                      setMenu(null);
+                    }}
+                  >
+                    Drop…
+                  </button>
+                </>
+              )}
+            </>
+          ) : menu.kind === 'worktree' ? (
             <>
               {menu.openPath && (
                 <button
@@ -752,6 +1045,43 @@ export function Sidebar({
                   Inspect HEAD commit
                 </button>
               )}
+              {menu.wtPrunable && (
+                <button
+                  className="context-item"
+                  type="button"
+                  onClick={() => {
+                    onPruneWorktrees();
+                    setMenu(null);
+                  }}
+                >
+                  Prune missing worktrees
+                </button>
+              )}
+              {menu.wtPath && !menu.wtPrunable && (
+                <button
+                  className="context-item"
+                  type="button"
+                  onClick={() => {
+                    if (menu.wtLocked) onUnlockWorktree(menu.wtPath as string);
+                    else onLockWorktree(menu.wtPath as string);
+                    setMenu(null);
+                  }}
+                >
+                  {menu.wtLocked ? 'Unlock' : 'Lock…'}
+                </button>
+              )}
+              {menu.wtPath && !menu.wtPrunable && !menu.wtCurrent && (
+                <button
+                  className="context-item context-item--danger"
+                  type="button"
+                  onClick={() => {
+                    onRemoveWorktree(menu.wtPath as string);
+                    setMenu(null);
+                  }}
+                >
+                  Remove worktree…
+                </button>
+              )}
             </>
           ) : (
             <>
@@ -767,6 +1097,44 @@ export function Sidebar({
                   Checkout…
                 </button>
               )}
+              {menu.mergeName && (
+                <button
+                  className="context-item"
+                  type="button"
+                  title={`Merge ${menu.mergeName} into ${currentBranch}`}
+                  onClick={() => {
+                    onMerge(menu.mergeName as string);
+                    setMenu(null);
+                  }}
+                >
+                  Merge into {currentBranch}…
+                </button>
+              )}
+              {menu.rebaseName && (
+                <button
+                  className="context-item"
+                  type="button"
+                  title={`Rebase ${currentBranch} onto ${menu.rebaseName}`}
+                  onClick={() => {
+                    onRebase(menu.rebaseName as string);
+                    setMenu(null);
+                  }}
+                >
+                  Rebase {currentBranch} onto {menu.rebaseName}…
+                </button>
+              )}
+              {menu.compareHash && (
+                <button
+                  className="context-item"
+                  type="button"
+                  onClick={() => {
+                    onCompareWithCurrent(menu.compareHash as string, menu.compareLabel);
+                    setMenu(null);
+                  }}
+                >
+                  Compare with current branch
+                </button>
+              )}
               <button
                 className="context-item"
                 type="button"
@@ -777,6 +1145,18 @@ export function Sidebar({
               >
                 New branch from here…
               </button>
+              {menu.renameName && (
+                <button
+                  className="context-item"
+                  type="button"
+                  onClick={() => {
+                    onRename(menu.renameName as string);
+                    setMenu(null);
+                  }}
+                >
+                  Rename…
+                </button>
+              )}
               {menu.deleteName && (
                 <button
                   className="context-item context-item--danger"

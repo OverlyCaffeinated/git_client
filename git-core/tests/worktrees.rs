@@ -8,7 +8,25 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use common::{commit_all, default_branch, git, set_local_identity, write_text, TempDir};
-use git_core::{GitRepo, SnapshotOptions, WorktreeInfo};
+use git_core::{CreateWorktreeOptions, GitErrorKind, GitRepo, SnapshotOptions, WorktreeInfo};
+
+fn opts(
+    target: &Path,
+    new_branch: Option<&str>,
+    start_point: Option<&str>,
+    detach: bool,
+) -> CreateWorktreeOptions {
+    CreateWorktreeOptions {
+        target_path: target.to_string_lossy().into_owned(),
+        new_branch: new_branch.map(str::to_owned),
+        start_point: start_point.map(str::to_owned),
+        detach,
+    }
+}
+
+fn path_str(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
 
 /// A main worktree with spaces in its path and a parent directory that owns
 /// every linked worktree created by the tests.
@@ -234,4 +252,255 @@ fn snapshot_carries_camelcase_worktrees_with_and_without_status() {
     assert!(entry["isBare"].is_boolean());
     assert!(entry["isLocked"].is_boolean());
     assert!(entry["isPrunable"].is_boolean());
+}
+
+/* ---------- GIT-77: worktree lifecycle ---------- */
+
+#[test]
+fn create_worktree_supports_new_branch_existing_branch_and_detached() {
+    let fixture = WorktreeFixture::new("worktrees-create");
+    let hash = commit_all(&fixture.main, "base");
+
+    // New branch from an explicit start point.
+    let fresh = fixture.dir.path().join("created branch");
+    let created = fixture
+        .repo
+        .create_worktree(&opts(&fresh, Some("feature/fresh"), Some(&hash), false))
+        .expect("create worktree with new branch");
+    assert_same(Path::new(&created), &fresh);
+    assert_eq!(common::canonical(Path::new(&created)), common::canonical(&fresh));
+    assert!(fresh.join(".git").is_file());
+    assert_eq!(common::read_text(&fresh, "base.txt"), "base\n");
+
+    // Existing branch: the branch name is the start point, not a new branch.
+    git(&fixture.main, &["branch", "feature/existing"]);
+    let existing = fixture.dir.path().join("created existing");
+    let created = fixture
+        .repo
+        .create_worktree(&opts(&existing, None, Some("feature/existing"), false))
+        .expect("create worktree from existing branch");
+    assert_same(Path::new(&created), &existing);
+
+    // Detached HEAD with a commit start point.
+    let detached = fixture.dir.path().join("created detached");
+    let created = fixture
+        .repo
+        .create_worktree(&opts(&detached, None, Some(&hash), true))
+        .expect("create detached worktree");
+    assert_same(Path::new(&created), &detached);
+
+    let worktrees = fixture.repo.list_worktrees().expect("list worktrees");
+    assert_eq!(worktrees.len(), 4);
+    let fresh_info = find(&worktrees, "created branch");
+    assert_eq!(fresh_info.branch.as_deref(), Some("feature/fresh"));
+    assert_eq!(fresh_info.head_hash.as_deref(), Some(hash.as_str()));
+    let existing_info = find(&worktrees, "created existing");
+    assert_eq!(existing_info.branch.as_deref(), Some("feature/existing"));
+    let detached_info = find(&worktrees, "created detached");
+    assert!(detached_info.is_detached);
+    assert_eq!(detached_info.branch, None);
+}
+
+#[test]
+fn create_worktree_rejects_unsafe_targets_and_refs() {
+    let fixture = WorktreeFixture::new("worktrees-create-invalid");
+    commit_all(&fixture.main, "base");
+
+    let cases: Vec<(CreateWorktreeOptions, &str)> = vec![
+        (opts(Path::new(""), Some("bad/empty"), None, false), "empty"),
+        (
+            opts(Path::new("-danger"), Some("bad/dash"), None, false),
+            "leading dash",
+        ),
+    ];
+    for (options, label) in cases {
+        let error = fixture
+            .repo
+            .create_worktree(&options)
+            .expect_err("invalid target must be rejected");
+        assert_eq!(error.kind, GitErrorKind::InvalidPath, "case: {label}");
+    }
+
+    // A dash-prefixed *basename* inside an absolute path is safe: `--` keeps
+    // Git from reading it as an option.
+    let dashed = fixture.dir.path().join("-safe");
+    fixture
+        .repo
+        .create_worktree(&opts(&dashed, Some("feature/dash"), None, false))
+        .expect("absolute path with dashed basename is safe");
+    assert!(dashed.join(".git").is_file());
+
+    // A non-empty directory is never overwritten.
+    let occupied = fixture.dir.path().join("occupied");
+    fs::create_dir_all(&occupied).expect("create occupied dir");
+    write_text(&occupied, "keep.txt", "keep\n");
+    assert_eq!(
+        fixture
+            .repo
+            .create_worktree(&opts(&occupied, Some("bad/occupied"), None, false))
+            .expect_err("non-empty directory must be rejected")
+            .kind,
+        GitErrorKind::InvalidPath
+    );
+
+    // Invalid branch names and unresolvable start points never reach `git worktree add`.
+    let target = fixture.dir.path().join("bad refs");
+    assert_ne!(
+        fixture
+            .repo
+            .create_worktree(&opts(&target, Some("bad..name"), None, false))
+            .expect_err("invalid branch name")
+            .kind,
+        GitErrorKind::GitCommand
+    );
+    assert_eq!(
+        fixture
+            .repo
+            .create_worktree(&opts(&target, None, Some("no/such/ref"), false))
+            .expect_err("missing start point")
+            .kind,
+        GitErrorKind::BranchNotFound
+    );
+    // Leading dashes are rejected before they could become Git options.
+    assert!(
+        fixture
+            .repo
+            .create_worktree(&opts(&target, Some("-bad"), None, false))
+            .is_err(),
+        "a dashed branch name must be rejected"
+    );
+    assert!(
+        fixture
+            .repo
+            .create_worktree(&opts(&target, None, Some("-danger"), true))
+            .is_err(),
+        "a dashed start point must be rejected"
+    );
+    assert!(!target.exists(), "nothing should be created on validation failure");
+}
+
+#[test]
+fn remove_worktree_cleans_and_force_removes_but_rejects_unsafe_paths() {
+    let fixture = WorktreeFixture::new("worktrees-remove");
+    commit_all(&fixture.main, "base");
+
+    let clean = fixture.dir.path().join("clean linked");
+    fixture
+        .repo
+        .create_worktree(&opts(&clean, Some("feature/clean"), None, false))
+        .expect("create clean worktree");
+    fixture
+        .repo
+        .remove_worktree(&path_str(&clean), false)
+        .expect("remove clean worktree");
+    assert!(!clean.exists());
+    assert_eq!(fixture.repo.list_worktrees().expect("list").len(), 1);
+
+    // A dirty worktree needs --force.
+    let dirty = fixture.dir.path().join("dirty linked");
+    fixture
+        .repo
+        .create_worktree(&opts(&dirty, Some("feature/dirty"), None, false))
+        .expect("create dirty worktree");
+    write_text(&dirty, "scratch.txt", "uncommitted\n");
+    assert!(
+        fixture
+            .repo
+            .remove_worktree(&path_str(&dirty), false)
+            .is_err(),
+        "git must refuse a dirty worktree without --force"
+    );
+    fixture
+        .repo
+        .remove_worktree(&path_str(&dirty), true)
+        .expect("force remove dirty worktree");
+    assert!(!dirty.exists());
+
+    // Main, unregistered and currently open worktrees are all rejected.
+    assert!(
+        fixture
+            .repo
+            .remove_worktree(&path_str(&fixture.main), true)
+            .is_err(),
+        "main worktree must never be removable"
+    );
+    let unregistered = fixture.dir.path().join("never registered");
+    assert_eq!(
+        fixture
+            .repo
+            .remove_worktree(&path_str(&unregistered), true)
+            .expect_err("unregistered path")
+            .kind,
+        GitErrorKind::InvalidPath
+    );
+
+    let linked = fixture.dir.path().join("open elsewhere");
+    fixture
+        .repo
+        .create_worktree(&opts(&linked, Some("feature/open"), None, false))
+        .expect("create linked worktree");
+    let linked_repo = GitRepo::open(&linked).expect("open linked worktree");
+    assert!(
+        linked_repo
+            .remove_worktree(&path_str(&linked), true)
+            .is_err(),
+        "the current worktree cannot be removed through another handle"
+    );
+    // A non-current handle can still remove it.
+    fixture
+        .repo
+        .remove_worktree(&path_str(&linked), true)
+        .expect("remove from main handle");
+    assert!(!linked.exists());
+}
+
+#[test]
+fn lock_unlock_and_prune_worktrees_and_reject_unsafe_paths() {
+    let fixture = WorktreeFixture::new("worktrees-lifecycle");
+    commit_all(&fixture.main, "base");
+
+    let linked = fixture.dir.path().join("locked linked");
+    fixture
+        .repo
+        .create_worktree(&opts(&linked, Some("feature/locked"), None, false))
+        .expect("create worktree");
+
+    fixture
+        .repo
+        .lock_worktree(&path_str(&linked), Some("keep for QA"))
+        .expect("lock with reason");
+    let worktrees = fixture.repo.list_worktrees().expect("list after lock");
+    assert!(find(&worktrees, "locked linked").is_locked);
+
+    fixture
+        .repo
+        .unlock_worktree(&path_str(&linked))
+        .expect("unlock");
+    let worktrees = fixture.repo.list_worktrees().expect("list after unlock");
+    assert!(!find(&worktrees, "locked linked").is_locked);
+
+    // Main and unregistered paths cannot be locked or unlocked.
+    assert!(
+        fixture
+            .repo
+            .lock_worktree(&path_str(&fixture.main), Some("nope"))
+            .is_err(),
+        "main worktree cannot be locked"
+    );
+    assert!(
+        fixture
+            .repo
+            .unlock_worktree(&path_str(&fixture.dir.path().join("unregistered")))
+            .is_err(),
+        "unregistered worktree cannot be unlocked"
+    );
+
+    // Removing the directory makes the entry prunable; prune clears it.
+    fs::remove_dir_all(&linked).expect("delete linked directory");
+    let worktrees = fixture.repo.list_worktrees().expect("list prunable");
+    assert!(find(&worktrees, "locked linked").is_prunable);
+    fixture.repo.prune_worktrees().expect("prune missing worktrees");
+    let worktrees = fixture.repo.list_worktrees().expect("list after prune");
+    assert_eq!(worktrees.len(), 1);
+    assert!(worktrees[0].is_main);
 }
