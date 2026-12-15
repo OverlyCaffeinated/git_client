@@ -15,6 +15,7 @@ ui/dist-vscode/
 ui/.vite/
 *.tsbuildinfo
 *.local
+ui/tests/.commandPalette.test.cjs
 ui/tests/.graphWindow.test.cjs
 ui/tests/.hostVscode.test.cjs
 ui/tests/.shortcuts.test.cjs

@@ -8,7 +8,7 @@ import {
 } from 'react';
 import * as api from './api';
 import { host } from './host';
-import { useApp } from './store';
+import { useApp, type RepoTab } from './store';
 import type {
   DiscardOptions,
   FileDiff,
@@ -34,13 +34,25 @@ import { ShortcutsOverlay } from './components/ShortcutsOverlay';
 import { BranchNameDialog } from './components/BranchNameDialog';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { FullDiffModal, type FullDiffSource } from './components/FullDiffModal';
+import { CommandPalette } from './components/CommandPalette';
+import { buildCommands, type PaletteAction } from './components/commandPalette';
 import { useShortcuts } from './hooks/useShortcuts';
+import { detectMacPlatform } from './hooks/shortcutPolicy';
+import { rootKey } from './path';
 
 interface ErrorLike {
   message?: unknown;
   hint?: unknown;
   details?: unknown;
   friendly?: unknown;
+}
+
+/** Concise palette/tab label: snapshot name, path basename or "New Tab". */
+function tabLabel(tab: RepoTab): string {
+  if (tab.snapshot?.name) return tab.snapshot.name;
+  const path = tab.repoPath ?? tab.snapshot?.path;
+  if (!path) return 'New Tab';
+  return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 }
 
 function errorText(value: unknown): string | undefined {
@@ -116,6 +128,9 @@ const CENTER_MIN = 340;
 const HANDLE_WIDTH = 6;
 /* .workspace has four 1px gaps between its five tracks. */
 const GAP_TOTAL = 4;
+/** Recent repositories offered by the command palette (newest first). */
+const RECENT_REPOS_KEY = 'git.recentRepos';
+const RECENT_REPOS_LIMIT = 8;
 /* Spare room for borders/rounding so the grid never overflows the viewport. */
 const LAYOUT_BUFFER = 24;
 /* Minimum space the three panes need: 200 + 6 + 340 + 6 + 300 + 4 = 856px. */
@@ -259,6 +274,7 @@ export default function App() {
     applyStatus,
     applySnapshot,
     ensureStatus,
+    setHistoryScope,
     openRepo,
     openRepoInNewTab,
     newTab,
@@ -283,6 +299,17 @@ export default function App() {
   );
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [recentRepos, setRecentRepos] = useState<string[]>(() => {
+    try {
+      const parsed: unknown = JSON.parse(host.getStoredValue(RECENT_REPOS_KEY) ?? '[]');
+      return Array.isArray(parsed)
+        ? parsed.filter((value): value is string => typeof value === 'string' && !!value.trim()).slice(0, RECENT_REPOS_LIMIT)
+        : [];
+    } catch {
+      return [];
+    }
+  });
   const [focusCommitSummary, setFocusCommitSummary] = useState(false);
   const [branchDialogOpen, setBranchDialogOpen] = useState(false);
   const [branchStartPoint, setBranchStartPoint] = useState<string | null | undefined>(undefined);
@@ -340,6 +367,25 @@ export default function App() {
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
+  // Remember successfully opened repositories so the palette can offer them
+  // even after their tabs are closed. Deduplicate by canonical root and keep
+  // the list short; the host seam persists it in both Tauri and VS Code.
+  useEffect(() => {
+    if (!repoPath) return;
+    const key = rootKey(repoPath);
+    setRecentRepos((previous) =>
+      [repoPath, ...previous.filter((path) => rootKey(path) !== key)].slice(0, RECENT_REPOS_LIMIT),
+    );
+  }, [repoPath]);
+
+  useEffect(() => {
+    try {
+      host.setStoredValue(RECENT_REPOS_KEY, JSON.stringify(recentRepos));
+    } catch {
+      // Storage may be unavailable; the in-memory list still works.
+    }
+  }, [recentRepos]);
+
   const [visibleLeftWidth, visibleRightWidth] = useMemo(
     () => fitWidths(leftWidth, rightWidth, viewportWidth),
     [leftWidth, rightWidth, viewportWidth],
@@ -354,6 +400,45 @@ export default function App() {
   const statusLoading = !!snapshot && status === null;
   const stagedSignature =
     status?.staged.map((file) => `${file.path}:${file.status}`).join('\u0000') ?? '';
+
+  const modLabel = useMemo(() => (detectMacPlatform() ? '⌘' : 'Ctrl'), []);
+  // Pure builder: guards are attached as `disabled` flags so the modal can
+  // filter them with the same rules used by the visible buttons.
+  const paletteCommands = useMemo(
+    () =>
+      buildCommands({
+        snapshot,
+        tabs: tabs.map((tab) => ({
+          id: tab.id,
+          name: tabLabel(tab),
+          path: tab.repoPath ?? tab.snapshot?.path ?? null,
+        })),
+        activeTabId,
+        recentRepos,
+        hostKind: host.kind,
+        mod: modLabel,
+        state: {
+          loading,
+          syncing: !!syncing,
+          hasChanges,
+          unborn: !!snapshot?.head?.unborn,
+          detached: !!snapshot?.head?.detached,
+          historyScope,
+        },
+      }),
+    [
+      snapshot,
+      tabs,
+      activeTabId,
+      recentRepos,
+      host.kind,
+      modLabel,
+      loading,
+      syncing,
+      hasChanges,
+      historyScope,
+    ],
+  );
 
   // A selection only makes sense while its file is still in the section it was
   // picked from. Deriving this instead of trusting the raw state keeps the diff
@@ -986,10 +1071,102 @@ export default function App() {
     setFocusCommitSummary(false);
   }, [focusCommitSummary, rightTab]);
 
+  const openPalette = useCallback(() => setPaletteOpen(true), []);
+  const closePalette = useCallback(() => setPaletteOpen(false), []);
+
+  /**
+   * Palette rows call the very same handlers as the buttons they mirror — no
+   * duplicate store logic and no bypass of the sync/commit guards.
+   */
+  const executePaletteAction = useCallback(
+    (action: PaletteAction) => {
+      switch (action.type) {
+        case 'refresh':
+          handleRefresh();
+          break;
+        case 'fetch':
+          handleFetch();
+          break;
+        case 'pull':
+          handlePull();
+          break;
+        case 'push':
+          handlePush();
+          break;
+        case 'newBranch':
+          handleNewBranch();
+          break;
+        case 'setScope':
+          void setHistoryScope(action.scope);
+          break;
+        case 'showChanges':
+          setRightTab('changes');
+          ensureStatus();
+          break;
+        case 'showInspector':
+          setRightTab('inspector');
+          break;
+        case 'openFullDiff':
+          openWorkingDiff();
+          break;
+        case 'openRepo':
+          void handleOpen();
+          break;
+        case 'newTab':
+          handleNewTab();
+          break;
+        case 'shortcuts':
+          setShortcutsOpen(true);
+          break;
+        case 'checkout':
+          handleCheckout(action.branch);
+          break;
+        case 'inspect':
+          handleSelect(action.hash);
+          break;
+        case 'openWorktree':
+          handleOpenWorktree(action.path);
+          break;
+        case 'switchTab':
+          selectTab(action.id);
+          break;
+        case 'openRecent':
+          void openRepoInNewTab(action.path);
+          break;
+        // No backend command exists for these optional capabilities in this
+        // build; the builder never emits them unless a host opts in.
+        case 'stash':
+        case 'compare':
+        case 'newWorktree':
+          break;
+      }
+    },
+    [
+      handleRefresh,
+      handleFetch,
+      handlePull,
+      handlePush,
+      handleNewBranch,
+      setHistoryScope,
+      setRightTab,
+      ensureStatus,
+      openWorkingDiff,
+      handleOpen,
+      handleNewTab,
+      handleCheckout,
+      handleSelect,
+      handleOpenWorktree,
+      selectTab,
+      openRepoInNewTab,
+    ],
+  );
+
   // Escape is handled globally (not just on .modal-card) so it closes the
   // active dialog/overlay even when focus is on static text or document.body.
   const handleEscape = useCallback(() => {
-    if (fullDiff) {
+    if (paletteOpen) {
+      setPaletteOpen(false);
+    } else if (fullDiff) {
       closeFullDiff();
     } else if (discardDialog) {
       setDiscardDialog(null);
@@ -1000,11 +1177,12 @@ export default function App() {
     } else {
       setShortcutsOpen(false);
     }
-  }, [fullDiff, closeFullDiff, discardDialog, deleteDialog, branchDialogOpen]);
+  }, [paletteOpen, fullDiff, closeFullDiff, discardDialog, deleteDialog, branchDialogOpen]);
 
   // Background shortcuts must not fire behind an open modal or shortcuts overlay.
   // Esc stays active via handleEscape so the dialog can always be dismissed.
   const modalsOpen =
+    paletteOpen ||
     shortcutsOpen ||
     branchDialogOpen ||
     deleteDialog !== null ||
@@ -1037,6 +1215,7 @@ export default function App() {
       onJumpHead: handleJumpHead,
       onNewTab: handleNewTab,
       onCloseTab: handleCloseActiveTab,
+      onPalette: openPalette,
       onToggleShortcuts: () => setShortcutsOpen((open) => !open),
       onEscape: handleEscape,
       onNavigate: moveSelection,
@@ -1062,6 +1241,7 @@ export default function App() {
         onRefresh={handleRefresh}
         onOpen={handleOpen}
         onShortcuts={() => setShortcutsOpen(true)}
+        onPalette={openPalette}
         onJumpHead={handleJumpHead}
         onFetch={handleFetch}
         onPull={handlePull}
@@ -1215,6 +1395,14 @@ export default function App() {
       )}
 
       <ErrorToasts toasts={toasts} onDismiss={dismissToast} />
+      <CommandPalette
+        open={paletteOpen}
+        onClose={closePalette}
+        commands={paletteCommands}
+        onExecute={executePaletteAction}
+        hostKind={host.kind}
+        mod={modLabel}
+      />
       <ShortcutsOverlay open={shortcutsOpen} onClose={closeShortcuts} hostKind={host.kind} />
       {fullDiff && (
         <FullDiffModal

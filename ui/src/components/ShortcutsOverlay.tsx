@@ -5,7 +5,12 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from 'react';
-import { isShortcutEnabled, type ShortcutHostKind, type ShortcutId } from '../hooks/shortcutPolicy';
+import {
+  detectMacPlatform,
+  isShortcutEnabled,
+  type ShortcutHostKind,
+  type ShortcutId,
+} from '../hooks/shortcutPolicy';
 
 export interface ShortcutsOverlayProps {
   open: boolean;
@@ -25,15 +30,16 @@ interface ShortcutGroup {
   items: Shortcut[];
 }
 
-function detectMac(): boolean {
-  if (typeof navigator === 'undefined') return false;
-  const platform = navigator.platform ?? '';
-  const userAgent = navigator.userAgent ?? '';
-  return /mac|iphone|ipad|ipod/i.test(platform) || /macintosh|mac os x/i.test(userAgent);
-}
-
 function groupsFor(mod: string, hostKind: ShortcutHostKind): ShortcutGroup[] {
   const groups: ShortcutGroup[] = [
+    {
+      title: 'Command palette',
+      items: [
+        { id: 'palette', keys: [mod, 'K'], label: 'Open command palette' },
+        { id: 'paletteFallback', keys: [mod, 'Shift', 'P'], label: 'Open command palette (fallback)' },
+        { id: 'paletteFallback', keys: ['Alt', 'K'], label: 'Open command palette (Alt)' },
+      ],
+    },
     {
       title: 'Repository',
       items: [
@@ -213,7 +219,7 @@ export function ShortcutsOverlay({ open, onClose, hostKind = 'tauri' }: Shortcut
 
   if (!open) return null;
 
-  const mod = detectMac() ? '⌘' : 'Ctrl';
+  const mod = detectMacPlatform() ? '⌘' : 'Ctrl';
   const groups = groupsFor(mod, hostKind);
 
   const handleBackdropClick = (event: ReactMouseEvent<HTMLDivElement>) => {

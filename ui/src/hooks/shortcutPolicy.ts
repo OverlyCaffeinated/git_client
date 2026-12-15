@@ -23,6 +23,8 @@ export type ShortcutId =
   | 'navigateUp'
   | 'navigateDown'
   | 'toggleShortcuts'
+  | 'palette'
+  | 'paletteFallback'
   | 'escape';
 
 /** Every id, handy for exhaustive tests and overlays. */
@@ -37,6 +39,8 @@ export const SHORTCUT_IDS: readonly ShortcutId[] = [
   'navigateUp',
   'navigateDown',
   'toggleShortcuts',
+  'palette',
+  'paletteFallback',
   'escape',
 ];
 
@@ -45,9 +49,10 @@ export const SHORTCUT_IDS: readonly ShortcutId[] = [
  *   O  open file / quick open    R  reload window
  *   T  new terminal tab          W  close editor/tab
  *   B  toggle primary side bar   H  find/replace
+ *   K  chord prefix (Cmd/Ctrl+K opens the VS Code command palette in two steps)
  *
- * The safe in-webview shortcuts (j/k, arrows, ?, Esc and Mod+Enter for the
- * composer) stay enabled in both hosts.
+ * The safe in-webview shortcuts (j/k, arrows, ?, Esc, Mod+Enter and the
+ * palette fallbacks) stay enabled in both hosts.
  */
 const VSCODE_DISABLED: ReadonlySet<ShortcutId> = new Set<ShortcutId>([
   'open',
@@ -56,8 +61,54 @@ const VSCODE_DISABLED: ReadonlySet<ShortcutId> = new Set<ShortcutId>([
   'closeTab',
   'newBranch',
   'jumpHead',
+  'palette',
 ]);
 
 export function isShortcutEnabled(hostKind: ShortcutHostKind, id: ShortcutId): boolean {
   return hostKind !== 'vscode' || !VSCODE_DISABLED.has(id);
+}
+
+/** Cmd on macOS / Ctrl elsewhere, with a DOM-free fallback for Node tests. */
+export function detectMacPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const platform = navigator.platform ?? '';
+  const userAgent = navigator.userAgent ?? '';
+  return /mac|iphone|ipad|ipod/i.test(platform) || /macintosh|mac os x/i.test(userAgent);
+}
+
+/** Small structural view of a keyboard event; plain objects work in tests. */
+export interface KeyState {
+  key: string;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+}
+
+/**
+ * True for the command-palette chords the webview may claim:
+ *  - Mod+K (primary; suppressed in VS Code so its chord still works)
+ *  - Mod+Shift+P and Alt+K (fallbacks when the host eats Mod+K)
+ *
+ * Plain `k` is intentionally NOT a palette chord — it already moves the
+ * commit selection, and requiring a modifier keeps that navigation intact.
+ */
+export function isPaletteShortcut(
+  event: KeyState,
+  hostKind: ShortcutHostKind,
+  isMac = detectMacPlatform(),
+): boolean {
+  const mod = isMac ? !!event.metaKey : !!event.ctrlKey;
+  const otherMod = isMac ? !!event.ctrlKey : !!event.metaKey;
+  const key = event.key.toLowerCase();
+
+  if (mod && !otherMod && !event.shiftKey && !event.altKey && key === 'k') {
+    return isShortcutEnabled(hostKind, 'palette');
+  }
+  if (mod && !otherMod && !!event.shiftKey && !event.altKey && key === 'p') {
+    return isShortcutEnabled(hostKind, 'paletteFallback');
+  }
+  return !mod && !otherMod && !event.shiftKey && !!event.altKey && key === 'k'
+    ? isShortcutEnabled(hostKind, 'paletteFallback')
+    : false;
 }
