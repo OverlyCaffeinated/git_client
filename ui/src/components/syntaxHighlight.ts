@@ -233,7 +233,7 @@ function highlightGeneric(line: string, config: LanguageConfig): SyntaxToken[] {
       // would highlight the rest of the line as a string literal. Only treat a
       // quote as a char literal when a valid char literal actually closes here.
       const rest = line.slice(i);
-      const literal = /^'(?:\\(?:x[\da-fA-F]{2}|u\{[\da-fA-F_]+\}|.)|[^'\\])'/.exec(rest);
+      const literal = /^'(?:\\(?:x[\da-fA-F]{2}|u\{[\da-fA-F_]+\}|.)|[^'\\])'/u.exec(rest);
       if (literal) {
         push(out, literal[0], 'string', i);
         i += literal[0].length;

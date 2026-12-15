@@ -26,7 +26,11 @@ export interface DiffViewProps {
   collapsedPaths?: ReadonlySet<string>;
   /** Shows a collapse toggle and sticky header when provided. */
   onToggleCollapse?: (path: string) => void;
-  /** Controlled diff layout. Defaults to the persisted user preference. */
+  /**
+   * Controlled diff layout. When omitted, an inline view without a toggle
+   * stays Unified; a view with `showViewToggle` follows the persisted
+   * preference. Line-level staging is only offered in Unified mode.
+   */
   viewMode?: DiffViewMode;
   /** Called when the in-view toggle is used (only when uncontrolled). */
   onViewModeChange?: (mode: DiffViewMode) => void;
@@ -414,7 +418,7 @@ function SplitCell({
       </span>
       <code
         className="diff-content diff-split-content"
-        style={{ whiteSpace: 'pre', paddingRight: 8, flex: '1 1 auto', minWidth: 0, color: 'var(--text, #c9d1d9)' }}
+        style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', paddingRight: 8, flex: '1 1 auto', minWidth: 0, color: 'var(--text, #c9d1d9)' }}
       >
         <LineContent
           content={line.content}
@@ -481,6 +485,10 @@ function HunkView({
   const rows = React.useMemo(() => pairSplitRows(hunk.lines ?? []), [hunk.lines]);
   const wordMap = React.useMemo(() => buildWordDiffMap(rows), [rows]);
   const count = selected?.size ?? 0;
+  // Split cells do not expose line toggles; hide partial-line actions there so
+  // an invisible selection can never be staged/discarded. Whole-hunk actions
+  // remain available in both layouts.
+  const lineSelectionEnabled = mode === 'unified';
   const apply = (action: 'stage' | 'unstage' | 'discard', partial: boolean): void => {
     if (!file || !onApplyPatch) return;
     const label = partial ? `selected lines (${count})` : 'hunk';
@@ -495,13 +503,13 @@ function HunkView({
     );
   };
   const actions = canMutate && onApplyPatch && (
-    <div className="diff-hunk-actions" style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginTop: 6, whiteSpace: 'normal' }}>
+    <div className="diff-hunk-actions" style={{ whiteSpace: 'normal' }}>
       {staged ? (
         <>
           <button type="button" className="diff-hunk-action" style={ACTION_STYLE} onClick={() => apply('unstage', false)}>
             Unstage hunk
           </button>
-          {count > 0 && (
+          {lineSelectionEnabled && count > 0 && (
             <button type="button" className="diff-hunk-action" style={ACTION_STYLE} onClick={() => apply('unstage', true)}>
               Unstage selected lines ({count})
             </button>
@@ -515,7 +523,7 @@ function HunkView({
           <button type="button" className="diff-hunk-action diff-hunk-action--danger" style={DANGER_STYLE} onClick={() => apply('discard', false)}>
             Discard hunk
           </button>
-          {count > 0 && (
+          {lineSelectionEnabled && count > 0 && (
             <>
               <button type="button" className="diff-hunk-action" style={ACTION_STYLE} onClick={() => apply('stage', true)}>
                 Stage selected lines ({count})
@@ -528,7 +536,9 @@ function HunkView({
         </>
       )}
       <span style={{ color: 'var(--text-faint, #6e7681)', fontSize: 10 }}>
-        Click +/− lines to select; Shift-click selects a range.
+        {lineSelectionEnabled
+          ? 'Click +/− lines to select; Shift-click selects a range.'
+          : 'Switch to Unified to select individual lines.'}
       </span>
     </div>
   );
@@ -671,9 +681,9 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
   const lastClickRef = React.useRef<{ key: string; index: number } | null>(null);
 
   // Line indices belong to the exact diff they were picked from. Clear them
-  // when the files, the staged/unstaged side, or the repository changes so a
-  // refresh or a branch switch cannot carry stale indices onto a different
-  // hunk (including an equal-length edit).
+  // when the files, the staged/unstaged side, the repository, or the layout
+  // changes: Split mode has no line toggles, so a selection made in Unified
+  // must not survive a switch and stay actionable while invisible.
   const filesSignature = (files ?? [])
     .map((file) =>
       [
@@ -688,7 +698,7 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
   React.useEffect(() => {
     setSelectedLines({});
     lastClickRef.current = null;
-  }, [filesSignature, staged, repoPath]);
+  }, [filesSignature, staged, repoPath, mode]);
 
   const toggleLine = React.useCallback(
     (key: string, index: number, shift: boolean, hunk: DiffHunk): void => {
