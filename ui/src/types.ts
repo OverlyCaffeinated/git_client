@@ -169,6 +169,16 @@ export interface WorkingTreeStatus {
   hasConflicts: boolean;
 }
 
+/**
+ * The two buckets used by `discardFiles` (GIT-69). The UI derives them from the
+ * status it displayed to the user; the backend never guesses which paths are
+ * untracked, so a raced refresh can never delete a tracked file.
+ */
+export interface DiscardOptions {
+  trackedPaths: string[];
+  untrackedPaths: string[];
+}
+
 /** One entry from `git worktree list --porcelain` (GIT-68). */
 export interface WorktreeInfo {
   /** Absolute filesystem path of the worktree root. */

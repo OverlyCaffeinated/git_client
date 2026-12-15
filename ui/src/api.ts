@@ -117,6 +117,15 @@ export const stageFiles = (path: string, paths: string[]): Promise<WorkingTreeSt
 export const unstageFiles = (path: string, paths: string[]): Promise<WorkingTreeStatus> =>
   host.invoke<WorkingTreeStatus>('unstage_files', { path, paths });
 
+/* GIT-69: tracked restores and untracked deletions are explicit, so a raced
+ * status refresh can never turn a delete into removal of a tracked file. */
+export const discardFiles = (
+  path: string,
+  trackedPaths: string[],
+  untrackedPaths: string[],
+): Promise<WorkingTreeStatus> =>
+  host.invoke<WorkingTreeStatus>('discard_files', { path, trackedPaths, untrackedPaths });
+
 export const stageAll = (path: string): Promise<WorkingTreeStatus> =>
   host.invoke<WorkingTreeStatus>('stage_all', { path });
 

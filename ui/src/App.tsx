@@ -10,6 +10,7 @@ import * as api from './api';
 import { host } from './host';
 import { useApp } from './store';
 import type {
+  DiscardOptions,
   FileDiff,
   FileDiffSummary,
   GraphConnection,
@@ -286,6 +287,9 @@ export default function App() {
   const [branchDialogOpen, setBranchDialogOpen] = useState(false);
   const [branchStartPoint, setBranchStartPoint] = useState<string | null | undefined>(undefined);
   const [deleteDialog, setDeleteDialog] = useState<DeleteDialogState | null>(null);
+  // Destructive discards are always confirmed; the two buckets are derived
+  // from the displayed status before the dialog opens (GIT-69).
+  const [discardDialog, setDiscardDialog] = useState<DiscardOptions | null>(null);
   // `workingDiff` is only loaded for an explicit "All files"/"Full diff"
   // action; a StagingPanel click fetches that one file via getWorkingFileDiff.
   const [workingDiff, setWorkingDiff] = useState<FileDiff[]>([]);
@@ -434,6 +438,7 @@ export default function App() {
     setBranchDialogOpen(false);
     setBranchStartPoint(undefined);
     setDeleteDialog(null);
+    setDiscardDialog(null);
     setFocusCommitSummary(false);
     deleteRequestRef.current += 1;
     fullDiffRequestRef.current += 1;
@@ -650,6 +655,57 @@ export default function App() {
   const handleUnstageAll = useCallback(() => {
     void runMutation((path) => api.unstageAll(path));
   }, [runMutation]);
+
+  // Split the checked rows using the status the user actually saw. The backend
+  // re-verifies every untracked path before deleting, so a raced refresh can
+  // never turn this into removal of a tracked file.
+  const handleDiscard = useCallback(
+    (paths: string[]) => {
+      const current = snapshot?.status;
+      if (!current) return;
+      const untracked = new Set(current.untracked.map((file) => file.path));
+      const unstaged = new Set(current.unstaged.map((file) => file.path));
+      const trackedPaths: string[] = [];
+      const untrackedPaths: string[] = [];
+      for (const path of paths) {
+        if (untracked.has(path)) untrackedPaths.push(path);
+        else if (unstaged.has(path)) trackedPaths.push(path);
+      }
+      if (trackedPaths.length + untrackedPaths.length === 0) return;
+      setDiscardDialog({ trackedPaths, untrackedPaths });
+    },
+    [snapshot],
+  );
+
+  const handleDiscardAll = useCallback(() => {
+    const current = snapshot?.status;
+    if (!current) return;
+    const trackedPaths = current.unstaged.map((file) => file.path);
+    const untrackedPaths = current.untracked.map((file) => file.path);
+    if (trackedPaths.length + untrackedPaths.length === 0) return;
+    setDiscardDialog({ trackedPaths, untrackedPaths });
+  }, [snapshot]);
+
+  const handleDiscardConfirm = useCallback(() => {
+    const dialog = discardDialog;
+    if (!dialog) return;
+    // Close first: a slow backend call must not leave a live dialog on screen.
+    setDiscardDialog(null);
+    const discarded = new Set([...dialog.trackedPaths, ...dialog.untrackedPaths]);
+    const previewed = selectedWorkingFile?.path;
+    if (previewed && discarded.has(previewed)) {
+      // Invalidate an in-flight patch fetch before clearing the preview so a
+      // deleted path cannot resurrect a stale diff after the status merge.
+      workingFileRequestRef.current += 1;
+      setSelectedPatch(null);
+      setSelectedPatchLoading(false);
+      setSelectedWorkingFile(null);
+      setShowAllWorkingFiles(false);
+    }
+    void runMutation((path) =>
+      api.discardFiles(path, dialog.trackedPaths, dialog.untrackedPaths),
+    );
+  }, [discardDialog, selectedWorkingFile, runMutation]);
 
   const handleCommit = useCallback(
     async (summary: string, description: string): Promise<boolean> => {
@@ -935,6 +991,8 @@ export default function App() {
   const handleEscape = useCallback(() => {
     if (fullDiff) {
       closeFullDiff();
+    } else if (discardDialog) {
+      setDiscardDialog(null);
     } else if (deleteDialog) {
       setDeleteDialog(null);
     } else if (branchDialogOpen) {
@@ -942,11 +1000,16 @@ export default function App() {
     } else {
       setShortcutsOpen(false);
     }
-  }, [fullDiff, closeFullDiff, deleteDialog, branchDialogOpen]);
+  }, [fullDiff, closeFullDiff, discardDialog, deleteDialog, branchDialogOpen]);
 
   // Background shortcuts must not fire behind an open modal or shortcuts overlay.
   // Esc stays active via handleEscape so the dialog can always be dismissed.
-  const modalsOpen = shortcutsOpen || branchDialogOpen || deleteDialog !== null || fullDiff !== null;
+  const modalsOpen =
+    shortcutsOpen ||
+    branchDialogOpen ||
+    deleteDialog !== null ||
+    discardDialog !== null ||
+    fullDiff !== null;
 
   const fullDiffTitle =
     fullDiff?.kind === 'commit'
@@ -1110,6 +1173,8 @@ export default function App() {
                     snapshot={snapshot}
                     onStage={handleStage}
                     onUnstage={handleUnstage}
+                    onDiscard={handleDiscard}
+                    onDiscardAll={handleDiscardAll}
                     onStageAll={handleStageAll}
                     onUnstageAll={handleUnstageAll}
                     onSelectFile={handleSelectFile}
@@ -1224,6 +1289,43 @@ export default function App() {
           {deleteDialog.step === 'remote' && (
             <p>Also delete <strong>{deleteDialog.target}</strong> from the remote?</p>
           )}
+        </ConfirmDialog>
+      )}
+
+      {discardDialog && (
+        <ConfirmDialog
+          open
+          danger
+          title="Discard unstaged changes?"
+          confirmLabel="Discard changes"
+          onConfirm={handleDiscardConfirm}
+          onCancel={() => setDiscardDialog(null)}
+        >
+          {(() => {
+            const names = [...discardDialog.trackedPaths, ...discardDialog.untrackedPaths];
+            const shown = names.slice(0, 10);
+            return (
+              <>
+                <p>
+                  Permanently discard changes in <strong>{names.length}</strong>{' '}
+                  file{names.length === 1 ? '' : 's'}?
+                </p>
+                <ul>
+                  {shown.map((name, index) => (
+                    <li key={`${name}:${index}`}>{name}</li>
+                  ))}
+                  {names.length > shown.length && (
+                    <li>…and {names.length - shown.length} more</li>
+                  )}
+                </ul>
+                <p>
+                  <strong>This cannot be undone.</strong> Unstaged edits will be
+                  reverted to the staged version, and untracked files or
+                  directories will be deleted from disk permanently.
+                </p>
+              </>
+            );
+          })()}
         </ConfirmDialog>
       )}
     </div>

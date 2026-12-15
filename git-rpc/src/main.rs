@@ -572,6 +572,20 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             })?;
             to_value(status)
         }
+        // GIT-69: restore tracked work-tree edits and delete untracked entries,
+        // both from explicit path lists. Same status-only return as staging.
+        "discard_files" => {
+            let path = param_string(params, "path")?;
+            let tracked_paths = param_strings(params, "trackedPaths")?;
+            let untracked_paths = param_strings(params, "untrackedPaths")?;
+            let status = blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.discard_files(&tracked_paths, &untracked_paths)?;
+                let status = repo.get_status()?;
+                Ok((repo.root().to_path_buf(), status))
+            })?;
+            to_value(status)
+        }
         "stage_all" | "unstage_all" => {
             let path = param_string(params, "path")?;
             let staging = method == "stage_all";

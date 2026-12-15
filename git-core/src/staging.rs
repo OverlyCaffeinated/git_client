@@ -2,9 +2,10 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::path::{Component, Path, PathBuf};
 
 use crate::diff::{cap_total_lines, parse_unified_diff, MAX_COMMIT_DIFF_LINES, MAX_DIFF_LINES};
-use crate::error::Result;
+use crate::error::{GitError, GitErrorKind, Result};
 use crate::model::{DiffHunk, DiffLine, FileDiff, FileStatus, LineOrigin};
 use crate::util::run_git;
 use crate::GitRepo;
@@ -17,6 +18,14 @@ const MAX_PREVIEW_LINE_BYTES: usize = 1024;
 /// Total bytes scanned per untracked file. Without this cap a multi-GB log
 /// would be read byte-by-byte to EOF on every `working_diff(false)` refresh.
 const MAX_PREVIEW_SCAN_BYTES: usize = 4 * 1024 * 1024;
+
+/// A validated untracked entry queued for deletion. Symlinks are unlinked as
+/// files; only real directories may be removed recursively.
+enum Removal {
+    File(PathBuf),
+    Symlink(PathBuf),
+    Directory(PathBuf),
+}
 
 impl GitRepo {
     /// Stage exactly the given paths. `--literal-pathspecs` stops Git from
@@ -82,6 +91,158 @@ impl GitRepo {
             )?;
         }
         Ok(())
+    }
+
+    /// Discard unstaged work-tree changes to `tracked_paths` and delete the
+    /// untracked entries named in `untracked_paths` (a collapsed `dir/` record
+    /// removes the whole directory).
+    ///
+    /// The two lists are explicit: a path is only ever restored or deleted via
+    /// the bucket the caller verified against `WorkingTreeStatus`, so a race
+    /// that moves a file between buckets cannot turn a "delete untracked"
+    /// request into removal of a tracked file. All validation happens before
+    /// any mutation, so a rejected path never leaves a half-applied discard.
+    pub fn discard_files(
+        &self,
+        tracked_paths: &[String],
+        untracked_paths: &[String],
+    ) -> Result<()> {
+        let root = fs::canonicalize(self.root()).map_err(GitError::io)?;
+
+        // Normalize and validate tracked paths too. They are literal pathspecs,
+        // so leading `./` and names with globs/dashes are preserved exactly.
+        let mut tracked: Vec<String> = Vec::with_capacity(tracked_paths.len());
+        for path in tracked_paths {
+            let (_, relative) = self.safe_discard_path(&root, path)?;
+            tracked.push(relative);
+        }
+
+        // What we are about to remove, captured before touching the work tree.
+        let mut removals: Vec<Removal> = Vec::with_capacity(untracked_paths.len());
+        for path in untracked_paths {
+            let (full, relative) = self.safe_discard_path(&root, path)?;
+            // Only porcelain's `??` record authorizes a filesystem deletion.
+            if !self.is_untracked(&relative)? {
+                return Err(GitError::new(
+                    GitErrorKind::InvalidPath,
+                    format!("Refusing to discard '{path}': it is not an untracked path."),
+                ));
+            }
+            let meta = match fs::symlink_metadata(&full) {
+                Ok(meta) => meta,
+                // The entry vanished since status was captured: nothing to do.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(GitError::io(err)),
+            };
+            if meta.file_type().is_symlink() {
+                // Unlink the symlink itself. Never canonicalize or follow it:
+                // its target may intentionally live outside the work tree.
+                removals.push(Removal::Symlink(full));
+            } else if meta.file_type().is_dir() {
+                // A real directory must still resolve inside the work tree.
+                // `symlink_metadata` above already ruled out a symlinked dir.
+                let inside = fs::canonicalize(&full).map_err(GitError::io)?;
+                if !inside.starts_with(&root) {
+                    return Err(GitError::new(
+                        GitErrorKind::InvalidPath,
+                        format!("Refusing to discard '{path}': it resolves outside the repository."),
+                    ));
+                }
+                removals.push(Removal::Directory(full));
+            } else if meta.file_type().is_file() {
+                removals.push(Removal::File(full));
+            } else {
+                // FIFOs, sockets and devices are never safe to bulk-remove.
+                return Err(GitError::new(
+                    GitErrorKind::InvalidPath,
+                    format!("Refusing to discard '{path}': unsupported file type."),
+                ));
+            }
+        }
+
+        if !tracked.is_empty() {
+            // Restore from the index, never HEAD: staged content must survive.
+            let mut args: Vec<&str> = vec!["--literal-pathspecs", "restore", "--worktree", "--"];
+            args.extend(tracked.iter().map(String::as_str));
+            run_git(self.root(), args)?;
+        }
+
+        for removal in removals {
+            match removal {
+                Removal::File(path) | Removal::Symlink(path) => {
+                    fs::remove_file(path).map_err(GitError::io)?;
+                }
+                Removal::Directory(path) => fs::remove_dir_all(path).map_err(GitError::io)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Reject absolute paths, `..`, `.git` components and symlinked parent
+    /// directories, then return the canonical work-tree path plus the
+    /// repo-relative path Git reports in porcelain status. The final component
+    /// may itself be a symlink: that is an untracked entry we unlink, not a
+    /// directory we traverse.
+    fn safe_discard_path(&self, root: &Path, path: &str) -> Result<(PathBuf, String)> {
+        let raw = Path::new(path);
+        if raw.is_absolute() {
+            return Err(GitError::new(
+                GitErrorKind::InvalidPath,
+                format!("Refusing to discard absolute path '{path}'."),
+            ));
+        }
+
+        let mut relative = PathBuf::new();
+        for component in raw.components() {
+            match component {
+                Component::CurDir => {}
+                Component::Normal(part) => {
+                    if part.eq_ignore_ascii_case(".git") {
+                        return Err(GitError::new(
+                            GitErrorKind::InvalidPath,
+                            format!("Refusing to discard path inside '.git': '{path}'."),
+                        ));
+                    }
+                    relative.push(part);
+                }
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(GitError::new(
+                        GitErrorKind::InvalidPath,
+                        format!("Refusing to discard path outside the repository: '{path}'."),
+                    ));
+                }
+            }
+        }
+        if relative.as_os_str().is_empty() {
+            return Err(GitError::new(
+                GitErrorKind::InvalidPath,
+                "Refusing to discard an empty path.",
+            ));
+        }
+
+        // Check every ancestor with symlink_metadata (never follow links): a
+        // symlinked directory could otherwise redirect a delete outside root.
+        let mut walk = root.to_path_buf();
+        let parts: Vec<_> = relative.components().collect();
+        for part in &parts[..parts.len() - 1] {
+            walk.push(part);
+            if let Ok(meta) = fs::symlink_metadata(&walk) {
+                if meta.file_type().is_symlink() {
+                    return Err(GitError::new(
+                        GitErrorKind::InvalidPath,
+                        format!("Refusing to discard '{path}': it passes through a symlink."),
+                    ));
+                }
+            }
+        }
+
+        let mut display = relative.to_string_lossy().into_owned();
+        // `--untracked-files=normal` reports a whole untracked directory as
+        // `dir/`, so keep the trailing slash in the status lookup key.
+        if path.ends_with('/') {
+            display.push('/');
+        }
+        Ok((root.join(&relative), display))
     }
 
     /// Diff for the staging panel: `HEAD -> index` when `staged`, otherwise
@@ -488,6 +649,21 @@ mod tests {
 
     fn paths(values: &[&str]) -> Vec<String> {
         values.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Unique scratch path for files that live outside a TestRepo. Tests run in
+    /// parallel in one process, so a PID alone is not enough.
+    fn scratch_name(prefix: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!(
+            "git69-{prefix}-{}-{}-{}",
+            std::process::id(),
+            nanos,
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )
     }
 
     #[test]
@@ -1147,5 +1323,219 @@ mod tests {
             .expect("z.txt changed");
         assert_eq!(only.path, "z.txt");
         assert!(!patch_text(&only).contains("brand new content"));
+    }
+
+    #[test]
+    fn discard_files_restores_tracked_edits_and_deletions_and_removes_untracked() {
+        let t = TestRepo::new();
+        t.write("modified.txt", b"base\n");
+        t.write("deleted.txt", b"gone\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "base"]);
+
+        t.write("modified.txt", b"throwaway edit\n");
+        fs::remove_file(t.dir.join("deleted.txt")).expect("delete tracked file");
+        t.write("scratch.txt", b"scratch\n");
+        t.write("scratch-dir/inner.txt", b"inner\n");
+
+        t.repo
+            .discard_files(
+                &paths(&["modified.txt", "deleted.txt"]),
+                &paths(&["scratch.txt", "scratch-dir/"]),
+            )
+            .expect("discard files");
+
+        assert_eq!(
+            fs::read_to_string(t.dir.join("modified.txt")).expect("restored file"),
+            "base\n"
+        );
+        assert_eq!(
+            fs::read_to_string(t.dir.join("deleted.txt")).expect("restored deletion"),
+            "gone\n"
+        );
+        assert!(!t.dir.join("scratch.txt").exists());
+        assert!(!t.dir.join("scratch-dir").exists());
+        let status = t.repo.worktree_status().expect("status");
+        assert!(status.staged.is_empty());
+        assert!(status.unstaged.is_empty());
+        assert!(status.untracked.is_empty());
+    }
+
+    #[test]
+    fn discard_files_restores_worktree_only_and_keeps_staged_content() {
+        let t = TestRepo::new();
+        t.write("file.txt", b"base\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "base"]);
+
+        t.write("file.txt", b"staged version\n");
+        t.repo.stage_files(&paths(&["file.txt"])).expect("stage");
+        t.write("file.txt", b"working version\n");
+
+        t.repo
+            .discard_files(&paths(&["file.txt"]), &[])
+            .expect("discard worktree change");
+
+        assert_eq!(
+            fs::read_to_string(t.dir.join("file.txt")).expect("file"),
+            "staged version\n"
+        );
+        let status = t.repo.worktree_status().expect("status");
+        assert_eq!(status.staged.len(), 1);
+        assert_eq!(status.staged[0].path, "file.txt");
+        assert!(status.unstaged.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discard_files_unlinks_symlinks_without_following_their_targets() {
+        use std::os::unix::fs::symlink;
+
+        let t = TestRepo::new();
+        t.write("target.txt", b"secret target content\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "base"]);
+
+        let outside = std::env::temp_dir().join(scratch_name("outside"));
+        let escape_dir = std::env::temp_dir().join(scratch_name("escape-dir"));
+        fs::write(&outside, b"outside secret content\n").expect("outside file");
+        fs::create_dir_all(&escape_dir).expect("escape dir");
+        fs::write(escape_dir.join("precious.txt"), b"precious\n").expect("precious file");
+
+        symlink("target.txt", t.dir.join("inside-link")).expect("inside symlink");
+        symlink(&outside, t.dir.join("outside-link")).expect("outside symlink");
+        // A symlinked parent directory must never be traversed, even if the
+        // leaf name looks like a plain untracked file.
+        symlink(&escape_dir, t.dir.join("linkdir")).expect("directory symlink");
+
+        t.repo
+            .discard_files(&[], &paths(&["inside-link", "outside-link"]))
+            .expect("unlink symlinks");
+
+        assert!(fs::symlink_metadata(t.dir.join("inside-link")).is_err());
+        assert!(fs::symlink_metadata(t.dir.join("outside-link")).is_err());
+        assert_eq!(
+            fs::read_to_string(&outside).expect("outside target survives"),
+            "outside secret content\n"
+        );
+        assert_eq!(
+            fs::read_to_string(t.dir.join("target.txt")).expect("tracked target survives"),
+            "secret target content\n"
+        );
+
+        let err = t
+            .repo
+            .discard_files(&[], &paths(&["linkdir/precious.txt"]))
+            .expect_err("symlinked parent must be rejected");
+        assert_eq!(err.kind, GitErrorKind::InvalidPath);
+        assert_eq!(
+            fs::read_to_string(escape_dir.join("precious.txt")).expect("precious survives"),
+            "precious\n"
+        );
+
+        let _ = fs::remove_file(&outside);
+        let _ = fs::remove_dir_all(&escape_dir);
+    }
+
+    #[test]
+    fn discard_files_handles_odd_filenames_literally() {
+        #[cfg(unix)]
+        let odd = vec![
+            "with space.txt",
+            "a*b.txt",
+            "q?.txt",
+            "app/users/[id]/page.tsx",
+            "-dash.txt",
+        ];
+        #[cfg(not(unix))]
+        let odd = vec!["with space.txt", "app/users/[id]/page.tsx", "-dash.txt"];
+
+        let t = TestRepo::new();
+        for &path in &odd {
+            t.write(path, b"base\n");
+        }
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "base"]);
+
+        let untracked: Vec<String> = odd
+            .iter()
+            .map(|path| {
+                let name = format!("new {path}");
+                t.write(&name, b"untracked\n");
+                name
+            })
+            .collect();
+        for &path in &odd {
+            t.write(path, b"changed\n");
+        }
+
+        t.repo
+            .discard_files(&paths(&odd), &untracked)
+            .expect("literal pathspec discard");
+
+        for &path in &odd {
+            assert_eq!(
+                fs::read_to_string(t.dir.join(path)).unwrap_or_else(|err| panic!("{path}: {err}")),
+                "base\n",
+                "tracked path {path:?}"
+            );
+        }
+        for path in &untracked {
+            assert!(!t.dir.join(path).exists(), "untracked path {path:?} survives");
+        }
+        let status = t.repo.worktree_status().expect("status");
+        assert!(status.staged.is_empty());
+        assert!(status.unstaged.is_empty());
+        assert!(status.untracked.is_empty());
+    }
+
+    #[test]
+    fn discard_files_rejects_traversal_absolute_git_and_tracked_paths() {
+        let t = TestRepo::new();
+        t.write("tracked.txt", b"keep\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "base"]);
+
+        let outside = std::env::temp_dir().join(scratch_name("outside"));
+        fs::write(&outside, b"do not delete\n").expect("outside file");
+        let outside_path = outside.to_string_lossy().into_owned();
+
+        for bad in [
+            outside_path.as_str(),
+            "../escape.txt",
+            "dir/../tracked.txt",
+            ".git/config",
+            "nested/.git/config",
+        ] {
+            let err = t
+                .repo
+                .discard_files(&[], &paths(&[bad]))
+                .err()
+                .unwrap_or_else(|| panic!("path {bad:?} must be rejected"));
+            assert_eq!(err.kind, GitErrorKind::InvalidPath, "path {bad:?}");
+        }
+
+        // A tracked file listed as untracked is refused rather than removed.
+        let err = t
+            .repo
+            .discard_files(&[], &paths(&["tracked.txt"]))
+            .expect_err("tracked path must not be deleted as untracked");
+        assert_eq!(err.kind, GitErrorKind::InvalidPath);
+        // Traversal is rejected for the tracked list as well.
+        let err = t
+            .repo
+            .discard_files(&paths(&["../tracked.txt"]), &[])
+            .expect_err("traversal in tracked list");
+        assert_eq!(err.kind, GitErrorKind::InvalidPath);
+
+        assert_eq!(
+            fs::read_to_string(&outside).expect("outside file survives"),
+            "do not delete\n"
+        );
+        assert_eq!(
+            fs::read_to_string(t.dir.join("tracked.txt")).expect("tracked file survives"),
+            "keep\n"
+        );
+        let _ = fs::remove_file(&outside);
     }
 }

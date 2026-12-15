@@ -267,6 +267,25 @@ pub async fn unstage_files(
     .await
 }
 
+/// Discard unstaged work-tree edits and delete untracked entries. Explicit
+/// tracked/untracked lists keep the two operations distinct (GIT-69), and the
+/// command returns only the new status so no history is re-walked.
+#[tauri::command]
+pub async fn discard_files(
+    path: String,
+    tracked_paths: Vec<String>,
+    untracked_paths: Vec<String>,
+    state: State<'_, WatcherState>,
+) -> Result<WorkingTreeStatus> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.discard_files(&tracked_paths, &untracked_paths)?;
+        let status = r.get_status()?;
+        Ok((r.root().to_path_buf(), status))
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn stage_all(path: String, state: State<'_, WatcherState>) -> Result<WorkingTreeStatus> {
     blocking_with_clean(&state, move || {

@@ -637,3 +637,178 @@ fn commit_detail_and_branch_delete_info_over_stdio() {
     assert_eq!(unknown["ok"], false);
     assert_eq!(unknown["error"]["kind"], "branchNotFound");
 }
+
+#[test]
+fn discard_files_restores_tracked_and_deletes_untracked_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    repo.write("tracked.txt", "base\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "base"]);
+
+    repo.write("tracked.txt", "throwaway edit\n");
+    repo.write("loose.txt", "scratch\n");
+    repo.write("dir/one.txt", "one\n");
+    repo.write("dir/nested/two.txt", "two\n");
+
+    let result = assert_ok(&client.send(
+        "discard_files",
+        json!({
+            "path": path,
+            "trackedPaths": ["tracked.txt"],
+            "untrackedPaths": ["loose.txt", "dir/"],
+        }),
+    ));
+    // Like staging, only WorkingTreeStatus crosses the wire — no snapshot walk.
+    assert_eq!(result["staged"].as_array().map(Vec::len), Some(0));
+    assert_eq!(result["unstaged"].as_array().map(Vec::len), Some(0));
+    assert_eq!(result["untracked"].as_array().map(Vec::len), Some(0));
+    assert_eq!(
+        std::fs::read_to_string(repo.path.join("tracked.txt")).expect("restored file"),
+        "base\n"
+    );
+    assert!(!repo.path.join("loose.txt").exists());
+    assert!(!repo.path.join("dir").exists());
+
+    // A subsequent poll must not think our own discard was an external change.
+    assert_ok(&client.send("open_repository", json!({ "path": path })));
+    let changed = assert_ok(&client.send("check_external_changes", json!({ "path": path })));
+    assert_eq!(changed, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn discard_files_unlinks_symlinks_and_rejects_escapes_over_stdio() {
+    use std::os::unix::fs::symlink;
+
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    repo.write("base.txt", "base\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "base"]);
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tag = format!("{}-{}", std::process::id(), nanos);
+    let outside = std::env::temp_dir().join(format!("git69-rpc-outside-{tag}"));
+    let escape_dir = std::env::temp_dir().join(format!("git69-rpc-escape-{tag}"));
+    std::fs::write(&outside, "outside secret\n").expect("outside file");
+    std::fs::create_dir_all(&escape_dir).expect("escape dir");
+    std::fs::write(escape_dir.join("precious.txt"), "precious\n").expect("precious file");
+    symlink(&outside, repo.path.join("outside-link")).expect("outside symlink");
+    symlink(&escape_dir, repo.path.join("linkdir")).expect("directory symlink");
+
+    let result = assert_ok(&client.send(
+        "discard_files",
+        json!({
+            "path": path,
+            "trackedPaths": [],
+            "untrackedPaths": ["outside-link"],
+        }),
+    ));
+    // `linkdir` (created below for the escape check) is still untracked, but
+    // the symlink we asked to delete must be gone from both disk and status.
+    let entries = result["untracked"].as_array().expect("untracked array");
+    assert!(!entries
+        .iter()
+        .any(|entry| entry["path"] == "outside-link"));
+    assert!(std::fs::symlink_metadata(repo.path.join("outside-link")).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&outside).expect("outside target survives"),
+        "outside secret\n"
+    );
+
+    let outside_path = outside.to_string_lossy().into_owned();
+    for bad in [
+        outside_path.as_str(),
+        "../escape.txt",
+        ".git/config",
+        "linkdir/precious.txt",
+        // Tracked but sent as untracked: must be refused, never removed.
+        "base.txt",
+    ] {
+        let response = client.send(
+            "discard_files",
+            json!({
+                "path": path,
+                "trackedPaths": [],
+                "untrackedPaths": [bad],
+            }),
+        );
+        assert_eq!(response["ok"], false, "path {bad:?} must be rejected");
+        assert_eq!(response["error"]["kind"], "invalidPath", "path {bad:?}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(repo.path.join("base.txt")).expect("tracked file survives"),
+        "base\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(escape_dir.join("precious.txt")).expect("precious survives"),
+        "precious\n"
+    );
+
+    let _ = std::fs::remove_file(&outside);
+    let _ = std::fs::remove_dir_all(&escape_dir);
+}
+
+#[test]
+fn discard_files_handles_odd_filenames_over_stdio() {
+    #[cfg(unix)]
+    let odd = vec![
+        "with space.txt",
+        "a*b.txt",
+        "q?.txt",
+        "app/users/[id]/page.tsx",
+        "-dash.txt",
+    ];
+    #[cfg(not(unix))]
+    let odd = vec!["with space.txt", "app/users/[id]/page.tsx", "-dash.txt"];
+
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    for &name in &odd {
+        repo.write(name, "base\n");
+    }
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "base"]);
+
+    let untracked: Vec<String> = odd
+        .iter()
+        .map(|name| {
+            let scratch = format!("scratch {name}");
+            repo.write(&scratch, "untracked\n");
+            scratch
+        })
+        .collect();
+    for &name in &odd {
+        repo.write(name, "changed\n");
+    }
+
+    let result = assert_ok(&client.send(
+        "discard_files",
+        json!({
+            "path": path,
+            "trackedPaths": odd,
+            "untrackedPaths": untracked,
+        }),
+    ));
+    assert_eq!(result["unstaged"].as_array().map(Vec::len), Some(0));
+    assert_eq!(result["untracked"].as_array().map(Vec::len), Some(0));
+    for name in &odd {
+        assert_eq!(
+            std::fs::read_to_string(repo.path.join(name))
+                .unwrap_or_else(|err| panic!("{name}: {err}")),
+            "base\n",
+            "tracked {name:?}"
+        );
+    }
+    for name in &untracked {
+        assert!(!repo.path.join(name).exists(), "untracked {name:?} survives");
+    }
+}

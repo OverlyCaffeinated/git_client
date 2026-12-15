@@ -6,6 +6,9 @@ export interface StagingPanelProps {
   snapshot: RepoSnapshot;
   onStage(paths: string[]): void;
   onUnstage(paths: string[]): void;
+  /** Paths from unstaged/untracked rows; App splits them and confirms first. */
+  onDiscard(paths: string[]): void;
+  onDiscardAll(): void;
   onStageAll(): void;
   onUnstageAll(): void;
   /** `oldPath` lets the caller fetch a staged rename with both pathspecs. */
@@ -172,6 +175,16 @@ const styles: Record<string, CSSProperties> = {
     cursor: 'pointer',
     flex: '0 0 auto',
   },
+  dangerButton: {
+    border: '1px solid rgba(248,81,73,0.4)',
+    background: 'var(--red-soft, rgba(248,81,73,0.1))',
+    color: 'var(--red, #ff9b95)',
+    borderRadius: 5,
+    padding: '3px 8px',
+    fontSize: 11,
+    cursor: 'pointer',
+    flex: '0 0 auto',
+  },
   empty: {
     padding: '14px 12px',
     color: 'var(--muted, #6b7280)',
@@ -212,14 +225,25 @@ interface FileRowProps {
   onToggle(): void;
   onSelect(): void;
   onAction(): void;
+  onDiscard(): void;
 }
 
-function FileRow({ change, staged, selected, onToggle, onSelect, onAction }: FileRowProps) {
+function FileRow({
+  change,
+  staged,
+  selected,
+  onToggle,
+  onSelect,
+  onAction,
+  onDiscard,
+}: FileRowProps) {
   const actionLabel = staged ? 'Unstage' : 'Stage';
   // `--untracked-files=normal` reports a whole untracked directory as `dir/`.
   const isFolder = change.path.endsWith('/');
+  const isUntracked = change.status === 'untracked' || isFolder;
+  const discardLabel = `${isUntracked ? 'Delete' : 'Discard'} ${change.path}`;
   return (
-    <div style={styles.row}>
+    <div style={styles.row} className="staging-row">
       <input
         type="checkbox"
         style={styles.checkbox}
@@ -258,6 +282,19 @@ function FileRow({ change, staged, selected, onToggle, onSelect, onAction }: Fil
           <span style={styles.newPath}>{change.path}</span>
         )}
       </button>
+      {!staged && (
+        <span className="row-actions">
+          <button
+            type="button"
+            className="row-action row-action--danger"
+            onClick={onDiscard}
+            aria-label={discardLabel}
+            title={`${isUntracked ? 'Delete untracked' : 'Discard unstaged changes'}: ${change.path}`}
+          >
+            {isUntracked ? '×' : '↶'}
+          </button>
+        </span>
+      )}
       <button type="button" style={styles.miniButton} onClick={onAction} aria-label={`${actionLabel} ${change.path}`}>
         {actionLabel}
       </button>
@@ -274,6 +311,8 @@ interface FileSectionProps {
   onToggle(key: string): void;
   onSelectFile(path: string, staged: boolean, oldPath: string | null): void;
   onAction(paths: string[]): void;
+  onDiscard(paths: string[]): void;
+  onDiscardAll(): void;
   onAll(): void;
 }
 
@@ -286,6 +325,8 @@ function FileSection({
   onToggle,
   onSelectFile,
   onAction,
+  onDiscard,
+  onDiscardAll,
   onAll,
 }: FileSectionProps) {
   const prefix = staged ? 's:' : 'u:';
@@ -303,9 +344,23 @@ function FileSection({
       <div style={styles.sectionHead}>
         <span style={styles.sectionTitle}>{title}</span>
         <span style={styles.count}>{files.length}</span>
+        {!staged && selectedPaths.length > 0 && (
+          <button
+            type="button"
+            style={styles.dangerButton}
+            onClick={() => onDiscard(selectedPaths)}
+          >
+            Discard selected ({selectedPaths.length})
+          </button>
+        )}
         {selectedPaths.length > 0 && (
           <button type="button" style={styles.miniButton} onClick={() => onAction(selectedPaths)}>
             {batchLabel} ({selectedPaths.length})
+          </button>
+        )}
+        {!staged && files.length > 0 && (
+          <button type="button" style={styles.dangerButton} onClick={onDiscardAll}>
+            Discard all
           </button>
         )}
         <button type="button" style={styles.miniButton} onClick={onAll}>
@@ -327,6 +382,7 @@ function FileSection({
                 onToggle={() => onToggle(key)}
                 onSelect={() => onSelectFile(change.path, staged, change.oldPath ?? null)}
                 onAction={() => onAction([change.path])}
+                onDiscard={() => onDiscard([change.path])}
               />
             );
           })}
@@ -340,6 +396,8 @@ export function StagingPanel({
   snapshot,
   onStage,
   onUnstage,
+  onDiscard,
+  onDiscardAll,
   onStageAll,
   onUnstageAll,
   onSelectFile,
@@ -470,6 +528,8 @@ export function StagingPanel({
             onToggle={toggleKey}
             onSelectFile={onSelectFile}
             onAction={handleUnstage}
+            onDiscard={onDiscard}
+            onDiscardAll={onDiscardAll}
             onAll={handleUnstageAll}
           />
           <FileSection
@@ -481,6 +541,8 @@ export function StagingPanel({
             onToggle={toggleKey}
             onSelectFile={onSelectFile}
             onAction={handleStage}
+            onDiscard={onDiscard}
+            onDiscardAll={onDiscardAll}
             onAll={handleStageAll}
           />
         </>
