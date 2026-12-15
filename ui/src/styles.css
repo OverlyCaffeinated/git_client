@@ -51,6 +51,15 @@
   --cyan: #39c5cf;
   --cyan-soft: rgba(57, 197, 207, 0.13);
 
+  /* GIT-78 — semantic syntax colors (GitHub-dark tuned). Word-diff tints layer
+     on top of these, so colored code and changed-token highlights coexist. */
+  --syn-keyword: #ff7b72;
+  --syn-string: #a5d6ff;
+  --syn-comment: #6e7681;
+  --syn-number: #79c0ff;
+  --syn-type: #7ee787;
+  --syn-fn: #d2a8ff;
+
   --graph-0: #58a6ff;
   --graph-1: #3fb950;
   --graph-2: #d29922;
@@ -126,6 +135,17 @@
   --amber-soft: var(--vscode-inputValidation-warningBackground, rgba(210, 153, 34, 0.14));
   --purple-soft: var(--vscode-list-inactiveSelectionBackground, rgba(163, 113, 247, 0.14));
   --cyan-soft: var(--vscode-list-inactiveSelectionBackground, rgba(57, 197, 207, 0.13));
+  /* Syntax colors follow VS Code theme colors where a close match exists and
+     fall back to semantic app colors in light / high-contrast themes. */
+  --syn-keyword: var(--vscode-terminal-ansiBrightRed, var(--red, #ff7b72));
+  --syn-string: var(--vscode-terminal-ansiBrightGreen, var(--green, #a5d6ff));
+  --syn-comment: var(--vscode-editorLineNumber-foreground, var(--text-dim, #6e7681));
+  /* ansiBrightYellow is pale on Light+; the git-decoration modified color is
+     theme-aware and keeps numbers legible in every VS Code theme. */
+  --syn-number: var(--amber, #79c0ff);
+  --syn-type: var(--vscode-terminal-ansiBrightCyan, var(--cyan, #7ee787));
+  --syn-fn: var(--vscode-terminal-ansiBrightBlue, var(--accent, #d2a8ff));
+
   --skeleton: var(--vscode-list-inactiveSelectionBackground, #30363d);
   --notice-bg: var(--vscode-textBlockQuote-background, rgba(88, 166, 255, 0.08));
   --surface-2: var(--vscode-editorWidget-background, #161b22);
@@ -156,9 +176,15 @@
 /* DiffView renders `diff-line-add` / `diff-line-del` (single hyphen); the old
    `--add`/`--del` selectors never matched, so the inline pale pastels won. */
 :root[data-host="vscode"] .diff-counts > span:first-child,
-:root[data-host="vscode"] .diff-line-add .diff-prefix { color: var(--green) !important; }
+:root[data-host="vscode"] .diff-line-add .diff-prefix,
+:root[data-host="vscode"] .diff-split-cell--add .diff-prefix {
+  color: var(--green) !important;
+}
 :root[data-host="vscode"] .diff-counts > span:last-child,
-:root[data-host="vscode"] .diff-line-del .diff-prefix { color: var(--red) !important; }
+:root[data-host="vscode"] .diff-line-del .diff-prefix,
+:root[data-host="vscode"] .diff-split-cell--del .diff-prefix {
+  color: var(--red) !important;
+}
 
 /* The app button style assumes white text on a strong accent; VS Code's button
    foreground is theme-aware, so use it instead in the webview. */
@@ -1141,6 +1167,91 @@ body.is-resizing * {
   border-right: 1px solid var(--border);
 }
 .diff-sign { flex: 0 0 16px; text-align: center; color: var(--text-dim); }
+
+/* GIT-78 — Unified | Split segmented toggle (modal header + optional toolbar). */
+.diff-view-toggle {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.diff-view-toggle button {
+  padding: 4px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  font-family: inherit;
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.diff-view-toggle button + button { border-left: 1px solid var(--border); }
+.diff-view-toggle button:hover:not([aria-pressed="true"]) { background: var(--bg-row); color: var(--text); }
+.diff-view-toggle button[aria-pressed="true"] { background: var(--accent-soft); color: var(--text); }
+.diff-view-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  display: flex;
+  justify-content: flex-end;
+  padding: 4px 6px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+}
+/* Hunk action buttons sit on their own tinted bar above the diff lines. */
+.diff-hunk-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 10px;
+  background: var(--surface-2, #161b22);
+  border-bottom: 1px solid var(--border, #30363d);
+}
+
+/* Intraline word-diff tint, layered over syntax-colored text spans. */
+.word-diff-add,
+.word-diff-del { border-radius: 2px; }
+.word-diff-add {
+  background: rgba(63, 185, 80, 0.26);
+  background: color-mix(in srgb, var(--green) 26%, transparent);
+}
+.word-diff-del {
+  background: rgba(248, 81, 73, 0.26);
+  background: color-mix(in srgb, var(--red) 26%, transparent);
+}
+
+/* Lightweight syntax colors. Only colored tokens carry a class, so unmatched
+   text stays the normal diff foreground in every host theme. */
+.syn-keyword { color: var(--syn-keyword); }
+.syn-string { color: var(--syn-string); }
+.syn-comment { color: var(--syn-comment); font-style: italic; }
+.syn-number { color: var(--syn-number); }
+.syn-type { color: var(--syn-type); }
+.syn-fn { color: var(--syn-fn); }
+
+/* Side-by-side diff: two equal columns with their own gutters. Long lines
+   wrap inside their cell (and the cell clips overflow) so a wide left line
+   never paints over the divider; paired rows stay vertically aligned. */
+.diff-split-grid { width: 100%; }
+.diff-split-row { display: flex; width: 100%; }
+.diff-split-cell {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  overflow: hidden;
+  line-height: 18px;
+  white-space: pre;
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+.diff-split-cell + .diff-split-cell { border-left: 1px solid var(--border); }
+.diff-split-cell--empty { min-height: 18px; }
+/* Wrapping avoids a per-line horizontal scrollbar, which would distort the
+   18px row height. `anywhere` also breaks tokens with no natural breakpoints. */
+.diff-split-content { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .diff-line--addition, .diff-line.addition, .diff-line.add, .diff-line--add, .line-add {
   background: var(--green-soft);

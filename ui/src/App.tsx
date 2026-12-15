@@ -1942,6 +1942,7 @@ export default function App() {
                     files={visibleWorkingDiff}
                     loading={changesLoading}
                     repoPath={repoPath}
+                    viewMode="unified"
                     mode="working"
                     staged={workingStaged}
                     onApplyPatch={handleApplyPatch}

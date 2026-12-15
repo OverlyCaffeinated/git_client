@@ -622,7 +622,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
 
         {(summaries.length > 0 || loading) && (
           <div style={{ maxHeight: 360, overflow: 'auto', border: '1px solid var(--border, #30363d)', borderRadius: 6 }}>
-            <DiffView files={visibleFiles} loading={diffLoading} repoPath={snapshot.path} />
+            <DiffView files={visibleFiles} loading={diffLoading} repoPath={snapshot.path} viewMode="unified" />
           </div>
         )}
       </section>

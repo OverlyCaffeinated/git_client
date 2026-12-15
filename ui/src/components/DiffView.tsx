@@ -1,7 +1,15 @@
 import * as React from 'react';
+import { host } from '../host';
 import { OpenFileButton } from '../OpenFileButton';
-import { patchRequest, type PatchRequest } from './patchBuilder';
 import type { DiffLine, DiffHunk, FileDiff, LineOrigin } from '../types';
+import {
+  diffWordSpans,
+  pairSplitRows,
+  type SplitRow,
+  type TokenSpan,
+} from './diffLayout';
+import { highlightSyntaxLine, type SyntaxKind } from './syntaxHighlight';
+import { patchRequest, type PatchRequest } from './patchBuilder';
 
 export interface DiffViewProps {
   files: FileDiff[];
@@ -19,6 +27,16 @@ export interface DiffViewProps {
   /** Shows a collapse toggle and sticky header when provided. */
   onToggleCollapse?: (path: string) => void;
   /**
+   * Controlled diff layout. When omitted, an inline view without a toggle
+   * stays Unified; a view with `showViewToggle` follows the persisted
+   * preference. Line-level staging is only offered in Unified mode.
+   */
+  viewMode?: DiffViewMode;
+  /** Called when the in-view toggle is used (only when uncontrolled). */
+  onViewModeChange?: (mode: DiffViewMode) => void;
+  /** Render a compact Unified | Split toggle above the diff (narrow panes omit it). */
+  showViewToggle?: boolean;
+  /**
    * Working-tree diffs alone offer hunk/line mutations (GIT-70). Callers that
    * show commit diffs simply omit `onApplyPatch` / leave `mode` at 'commit'.
    */
@@ -27,6 +45,70 @@ export interface DiffViewProps {
   staged?: boolean;
   /** Receives a ready-to-send patch; App owns the RPC and confirmation. */
   onApplyPatch?: (request: PatchRequest) => void;
+}
+
+// ---------------------------------------------------------------------------
+// Persisted view mode (shared by the full-diff modal and standalone views)
+// ---------------------------------------------------------------------------
+
+export type DiffViewMode = 'unified' | 'split';
+
+/** Host storage key; localStorage in Tauri, webview state in VS Code. */
+export const DIFF_VIEW_MODE_KEY = 'git.diff.viewMode';
+
+export function readDiffViewMode(): DiffViewMode {
+  try {
+    return host.getStoredValue(DIFF_VIEW_MODE_KEY) === 'split' ? 'split' : 'unified';
+  } catch {
+    return 'unified';
+  }
+}
+
+export function writeDiffViewMode(mode: DiffViewMode): void {
+  try {
+    host.setStoredValue(DIFF_VIEW_MODE_KEY, mode);
+  } catch {
+    // Storage may be unavailable (private mode); the toggle still works.
+  }
+}
+
+export function useDiffViewMode(): [DiffViewMode, (mode: DiffViewMode) => void] {
+  const [mode, setMode] = React.useState<DiffViewMode>(readDiffViewMode);
+  const update = React.useCallback((next: DiffViewMode) => {
+    setMode(next);
+    writeDiffViewMode(next);
+  }, []);
+  return [mode, update];
+}
+
+/** The segmented Unified | Split control, reused in the modal and inline. */
+export function DiffViewModeToggle({
+  mode,
+  onChange,
+}: {
+  mode: DiffViewMode;
+  onChange: (mode: DiffViewMode) => void;
+}): React.ReactElement {
+  return (
+    <div className="diff-view-toggle" role="group" aria-label="Diff view mode">
+      <button
+        type="button"
+        aria-pressed={mode === 'unified'}
+        title="Show a single unified diff column"
+        onClick={() => onChange('unified')}
+      >
+        Unified
+      </button>
+      <button
+        type="button"
+        aria-pressed={mode === 'split'}
+        title="Show old and new lines side by side"
+        onClick={() => onChange('split')}
+      >
+        Split
+      </button>
+    </div>
+  );
 }
 
 type ChangeKind = 'add' | 'del' | 'ctx';
@@ -103,6 +185,12 @@ const GUTTER_STYLE: React.CSSProperties = {
   userSelect: 'none',
 };
 
+const SPLIT_GUTTER_STYLE: React.CSSProperties = {
+  ...GUTTER_STYLE,
+  flex: '0 0 40px',
+  width: 40,
+};
+
 const SHIMMER_CSS = `
 @keyframes git-diff-skeleton-pulse { 0%, 100% { opacity: 0.45; } 50% { opacity: 0.85; } }
 .git-diff-skeleton-block { animation: git-diff-skeleton-pulse 1.4s ease-in-out infinite; }
@@ -156,6 +244,193 @@ function EmptyState(): React.ReactElement {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Layered syntax + word-diff rendering
+// ---------------------------------------------------------------------------
+
+interface LayerSegment {
+  text: string;
+  syn: SyntaxKind | null;
+  changed: boolean;
+}
+
+/**
+ * Split a line at the union of syntax-token and changed-span boundaries so a
+ * word-diff tint can be layered over syntax-colored text without either
+ * clobbering the other.
+ */
+function layerSegments(
+  text: string,
+  tokens: readonly { start: number; end: number; kind: SyntaxKind }[] | null,
+  spans: readonly TokenSpan[],
+): LayerSegment[] {
+  const cuts = new Set<number>([0, text.length]);
+  if (tokens) {
+    for (const token of tokens) {
+      cuts.add(token.start);
+      cuts.add(token.end);
+    }
+  }
+  for (const span of spans) {
+    cuts.add(span.start);
+    cuts.add(span.end);
+  }
+  const boundaries = [...cuts].sort((a, b) => a - b);
+  const segments: LayerSegment[] = [];
+  for (let i = 0; i < boundaries.length - 1; i += 1) {
+    const start = boundaries[i];
+    const end = boundaries[i + 1];
+    if (start >= end) continue;
+    const token = tokens?.find((item) => item.start <= start && item.end >= end);
+    const changed = spans.some((span) => span.start <= start && span.end >= end);
+    segments.push({ text: text.slice(start, end), syn: token?.kind ?? null, changed });
+  }
+  return segments;
+}
+
+function LineContent({
+  content,
+  path,
+  spans,
+  side,
+}: {
+  content: string;
+  path: string;
+  spans?: readonly TokenSpan[];
+  side: 'add' | 'del' | 'ctx';
+}): React.ReactElement {
+  const tokens = React.useMemo(() => highlightSyntaxLine(content, path), [content, path]);
+  const segments = React.useMemo(
+    () => layerSegments(content, tokens, spans ?? []),
+    [content, tokens, spans],
+  );
+  if (segments.length === 1 && !segments[0].syn && !segments[0].changed) {
+    return <>{content}</>;
+  }
+  return (
+    <>
+      {segments.map((segment, index) => {
+        const className = [
+          segment.syn ? `syn-${segment.syn}` : '',
+          segment.changed && side !== 'ctx' ? `word-diff-${side}` : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+        return className ? (
+          <span key={index} className={className}>
+            {segment.text}
+          </span>
+        ) : (
+          <React.Fragment key={index}>{segment.text}</React.Fragment>
+        );
+      })}
+    </>
+  );
+}
+
+/** Map each paired DiffLine to the spans that should be tinted for its side. */
+function buildWordDiffMap(rows: readonly SplitRow[]): Map<DiffLine, TokenSpan[]> {
+  const map = new Map<DiffLine, TokenSpan[]>();
+  for (const row of rows) {
+    // Context rows have identical text on both sides: no word diff to compute.
+    if (row.kind !== 'modify' || !row.left || !row.right) continue;
+    const diff = diffWordSpans(row.left.content, row.right.content);
+    if (!diff.applied) continue;
+    map.set(row.left, diff.left);
+    map.set(row.right, diff.right);
+  }
+  return map;
+}
+
+function HunkHeader({ hunk }: { hunk: DiffHunk }): React.ReactElement {
+  const header =
+    hunk.header ||
+    `@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`;
+  return (
+    <div
+      className="diff-hunk-header"
+      style={{
+        fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
+        fontSize: 11,
+        color: 'var(--text-muted, #8b949e)',
+        background: 'var(--surface-2, #161b22)',
+        padding: '4px 10px',
+        borderBottom: '1px solid var(--border, #30363d)',
+        whiteSpace: 'pre',
+        overflowX: 'auto',
+      }}
+    >
+      {header}
+    </div>
+  );
+}
+
+function SplitCell({
+  line,
+  cellKind,
+  side,
+  path,
+  spans,
+}: {
+  line: DiffLine | null;
+  cellKind: ChangeKind;
+  side: 'left' | 'right';
+  path: string;
+  spans?: readonly TokenSpan[];
+}): React.ReactElement {
+  if (!line) {
+    return (
+      <div
+        className={`diff-split-cell diff-split-cell--empty diff-split-cell--${side}`}
+        style={{ background: 'var(--bg-row, rgba(127,127,127,0.06))' }}
+      />
+    );
+  }
+  const style = LINE_STYLES[cellKind];
+  const sign = side === 'left' ? '-' : '+';
+  return (
+    <div
+      className={`diff-split-cell diff-split-cell--${side} diff-split-cell--${cellKind}`}
+      style={{
+        display: 'flex',
+        minWidth: 0,
+        background: style.background,
+        boxShadow: `inset ${side === 'left' ? 2 : -2}px 0 0 ${style.border}`,
+      }}
+    >
+      <span
+        className={`diff-gutter ${side === 'left' ? 'diff-gutter-old' : 'diff-gutter-new'}`}
+        style={SPLIT_GUTTER_STYLE}
+      >
+        {side === 'left' ? line.oldNumber ?? '' : line.newNumber ?? ''}
+      </span>
+      <span
+        className="diff-prefix"
+        style={{
+          flex: '0 0 16px',
+          width: 16,
+          textAlign: 'center',
+          color: cellKind === 'add' ? 'var(--green, #7ee787)' : cellKind === 'del' ? 'var(--red, #ff7b72)' : 'var(--text-faint, #6e7681)',
+          userSelect: 'none',
+        }}
+      >
+        {cellKind === 'ctx' ? ' ' : sign}
+      </span>
+      <code
+        className="diff-content diff-split-content"
+        style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', paddingRight: 8, flex: '1 1 auto', minWidth: 0, color: 'var(--text, #c9d1d9)' }}
+      >
+        <LineContent
+          content={line.content}
+          path={path}
+          spans={spans}
+          side={cellKind === 'add' ? 'add' : cellKind === 'del' ? 'del' : 'ctx'}
+        />
+      </code>
+    </div>
+  );
+}
+
 const isChangeLine = (origin: LineOrigin | unknown): boolean => changeKind(origin) !== 'ctx';
 
 /** Only real, complete working-tree patches can be rebuilt and applied. */
@@ -186,29 +461,34 @@ const ACTION_STYLE: React.CSSProperties = {
 };
 const DANGER_STYLE: React.CSSProperties = { ...ACTION_STYLE, color: '#ff7b72' };
 
-interface HunkViewProps {
-  hunk: DiffHunk;
-  file?: FileDiff;
-  canMutate?: boolean;
-  staged?: boolean;
-  selected?: ReadonlySet<number>;
-  onApplyPatch?: (request: PatchRequest) => void;
-  onToggleLine?: (index: number, shift: boolean) => void;
-}
-
 function HunkView({
   hunk,
+  path,
+  mode,
   file,
   canMutate = false,
   staged = false,
   selected,
   onApplyPatch,
   onToggleLine,
-}: HunkViewProps): React.ReactElement {
-  const header =
-    hunk.header ||
-    `@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`;
+}: {
+  hunk: DiffHunk;
+  path: string;
+  mode: DiffViewMode;
+  file?: FileDiff;
+  canMutate?: boolean;
+  staged?: boolean;
+  selected?: ReadonlySet<number>;
+  onApplyPatch?: (request: PatchRequest) => void;
+  onToggleLine?: (index: number, shift: boolean) => void;
+}): React.ReactElement {
+  const rows = React.useMemo(() => pairSplitRows(hunk.lines ?? []), [hunk.lines]);
+  const wordMap = React.useMemo(() => buildWordDiffMap(rows), [rows]);
   const count = selected?.size ?? 0;
+  // Split cells do not expose line toggles; hide partial-line actions there so
+  // an invisible selection can never be staged/discarded. Whole-hunk actions
+  // remain available in both layouts.
+  const lineSelectionEnabled = mode === 'unified';
   const apply = (action: 'stage' | 'unstage' | 'discard', partial: boolean): void => {
     if (!file || !onApplyPatch) return;
     const label = partial ? `selected lines (${count})` : 'hunk';
@@ -222,137 +502,146 @@ function HunkView({
       ),
     );
   };
+  const actions = canMutate && onApplyPatch && (
+    <div className="diff-hunk-actions" style={{ whiteSpace: 'normal' }}>
+      {staged ? (
+        <>
+          <button type="button" className="diff-hunk-action" style={ACTION_STYLE} onClick={() => apply('unstage', false)}>
+            Unstage hunk
+          </button>
+          {lineSelectionEnabled && count > 0 && (
+            <button type="button" className="diff-hunk-action" style={ACTION_STYLE} onClick={() => apply('unstage', true)}>
+              Unstage selected lines ({count})
+            </button>
+          )}
+        </>
+      ) : (
+        <>
+          <button type="button" className="diff-hunk-action" style={ACTION_STYLE} onClick={() => apply('stage', false)}>
+            Stage hunk
+          </button>
+          <button type="button" className="diff-hunk-action diff-hunk-action--danger" style={DANGER_STYLE} onClick={() => apply('discard', false)}>
+            Discard hunk
+          </button>
+          {lineSelectionEnabled && count > 0 && (
+            <>
+              <button type="button" className="diff-hunk-action" style={ACTION_STYLE} onClick={() => apply('stage', true)}>
+                Stage selected lines ({count})
+              </button>
+              <button type="button" className="diff-hunk-action diff-hunk-action--danger" style={DANGER_STYLE} onClick={() => apply('discard', true)}>
+                Discard selected lines ({count})
+              </button>
+            </>
+          )}
+        </>
+      )}
+      <span style={{ color: 'var(--text-faint, #6e7681)', fontSize: 10 }}>
+        {lineSelectionEnabled
+          ? 'Click +/− lines to select; Shift-click selects a range.'
+          : 'Switch to Unified to select individual lines.'}
+      </span>
+    </div>
+  );
 
   return (
     <div className="diff-hunk" style={{ margin: '8px 0', border: '1px solid var(--border, #30363d)', borderRadius: 6, overflow: 'hidden' }}>
-      <div
-        className="diff-hunk-header"
-        style={{
-          fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
-          fontSize: 11,
-          color: 'var(--text-muted, #8b949e)',
-          background: 'var(--surface-2, #161b22)',
-          padding: '4px 10px',
-          borderBottom: '1px solid var(--border, #30363d)',
-          whiteSpace: 'pre',
-          overflowX: 'auto',
-        }}
-      >
-        <span>{header}</span>
-        {canMutate && onApplyPatch && (
-          <div
-            className="diff-hunk-actions"
-            style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginTop: 6, whiteSpace: 'normal' }}
-          >
-            {staged ? (
-              <>
-                <button type="button" className="diff-hunk-action" style={ACTION_STYLE} onClick={() => apply('unstage', false)}>
-                  Unstage hunk
-                </button>
-                {count > 0 && (
-                  <button type="button" className="diff-hunk-action" style={ACTION_STYLE} onClick={() => apply('unstage', true)}>
-                    Unstage selected lines ({count})
-                  </button>
-                )}
-              </>
-            ) : (
-              <>
-                <button type="button" className="diff-hunk-action" style={ACTION_STYLE} onClick={() => apply('stage', false)}>
-                  Stage hunk
-                </button>
-                <button type="button" className="diff-hunk-action diff-hunk-action--danger" style={DANGER_STYLE} onClick={() => apply('discard', false)}>
-                  Discard hunk
-                </button>
-                {count > 0 && (
-                  <>
-                    <button type="button" className="diff-hunk-action" style={ACTION_STYLE} onClick={() => apply('stage', true)}>
-                      Stage selected lines ({count})
-                    </button>
-                    <button type="button" className="diff-hunk-action diff-hunk-action--danger" style={DANGER_STYLE} onClick={() => apply('discard', true)}>
-                      Discard selected lines ({count})
-                    </button>
-                  </>
-                )}
-              </>
-            )}
-            <span style={{ color: 'var(--text-faint, #6e7681)', fontSize: 10 }}>
-              Click +/− lines to select; Shift-click selects a range.
-            </span>
-          </div>
-        )}
+      <div>
+        <HunkHeader hunk={hunk} />
+        {actions}
       </div>
-      <div style={{ overflowX: 'auto' }}>
-        {(hunk.lines ?? []).map((line: DiffLine, lineIndex: number) => {
-          const kind = changeKind(line.origin);
-          const style = LINE_STYLES[kind];
-          const selectable = canMutate && isChangeLine(line.origin);
-          const isSelected = selectable && selected?.has(lineIndex) === true;
-          return (
-            <div
-              key={lineIndex}
-              className={`diff-line diff-line-${kind}${isSelected ? ' diff-line-selected' : ''}`}
-              role={selectable ? 'button' : undefined}
-              tabIndex={selectable ? 0 : undefined}
-              aria-pressed={selectable ? isSelected : undefined}
-              title={selectable ? 'Select this line (Shift-click for a range)' : undefined}
-              onClick={selectable ? (event) => onToggleLine?.(lineIndex, event.shiftKey) : undefined}
-              onKeyDown={
-                selectable
-                  ? (event) => {
-                      if (event.key === 'Enter' || event.key === ' ') {
-                        event.preventDefault();
-                        onToggleLine?.(lineIndex, event.shiftKey);
+      {mode === 'split' ? (
+        <div className="diff-split-grid" style={{ overflowX: 'auto' }}>
+          {rows.map((row: SplitRow, rowIndex: number) => {
+            const leftKind: ChangeKind =
+              row.kind === 'add' ? 'ctx' : row.kind === 'del' || row.kind === 'modify' ? 'del' : 'ctx';
+            const rightKind: ChangeKind =
+              row.kind === 'del' ? 'ctx' : row.kind === 'add' || row.kind === 'modify' ? 'add' : 'ctx';
+            return (
+              <div
+                key={rowIndex}
+                className={`diff-split-row diff-split-row--${row.kind}`}
+                style={{ display: 'flex', minHeight: 18, lineHeight: '18px', fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)', fontSize: 12, whiteSpace: 'pre' }}
+              >
+                <SplitCell line={row.left} cellKind={leftKind} side="left" path={path} spans={row.left ? wordMap.get(row.left) : undefined} />
+                <SplitCell line={row.right} cellKind={rightKind} side="right" path={path} spans={row.right ? wordMap.get(row.right) : undefined} />
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div style={{ overflowX: 'auto' }}>
+          {(hunk.lines ?? []).map((line: DiffLine, lineIndex: number) => {
+            const kind = changeKind(line.origin);
+            const style = LINE_STYLES[kind];
+            const selectable = canMutate && isChangeLine(line.origin);
+            const isSelected = selectable && selected?.has(lineIndex) === true;
+            return (
+              <div
+                key={lineIndex}
+                className={`diff-line diff-line-${kind}${isSelected ? ' diff-line-selected' : ''}`}
+                role={selectable ? 'button' : undefined}
+                tabIndex={selectable ? 0 : undefined}
+                aria-pressed={selectable ? isSelected : undefined}
+                title={selectable ? 'Select this line (Shift-click for a range)' : undefined}
+                onClick={selectable ? (event) => onToggleLine?.(lineIndex, event.shiftKey) : undefined}
+                onKeyDown={
+                  selectable
+                    ? (event) => {
+                        if (event.key === 'Enter' || event.key === ' ') {
+                          event.preventDefault();
+                          onToggleLine?.(lineIndex, event.shiftKey);
+                        }
                       }
-                    }
-                  : undefined
-              }
-              style={{
-                display: 'flex',
-                width: 'max-content',
-                minWidth: '100%',
-                background: isSelected ? 'rgba(88, 166, 255, 0.18)' : style.background,
-                borderLeft: `2px solid ${isSelected ? '#58a6ff' : style.border}`,
-                cursor: selectable ? 'pointer' : undefined,
-                fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
-                fontSize: 12,
-                lineHeight: '18px',
-              }}
-            >
-              <span className="diff-gutter diff-gutter-old" style={GUTTER_STYLE}>
-                {line.oldNumber ?? ''}
-              </span>
-              <span className="diff-gutter diff-gutter-new" style={GUTTER_STYLE}>
-                {line.newNumber ?? ''}
-              </span>
-              <span
-                className="diff-prefix"
+                    : undefined
+                }
                 style={{
-                  flex: '0 0 16px',
-                  width: 16,
-                  textAlign: 'center',
-                  color: kind === 'add' ? '#7ee787' : kind === 'del' ? '#ff7b72' : 'var(--text-faint, #6e7681)',
-                  userSelect: 'none',
+                  display: 'flex',
+                  width: 'max-content',
+                  minWidth: '100%',
+                  background: isSelected ? 'rgba(88, 166, 255, 0.18)' : style.background,
+                  borderLeft: `2px solid ${isSelected ? '#58a6ff' : style.border}`,
+                  cursor: selectable ? 'pointer' : undefined,
+                  fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
+                  fontSize: 12,
+                  lineHeight: '18px',
                 }}
               >
-                {style.sign}
-              </span>
-              <code
-                className="diff-content"
-                style={{ whiteSpace: 'pre', paddingRight: 16, flex: '1 0 auto', color: 'var(--text, #c9d1d9)' }}
-              >
-                {line.content}
-              </code>
-            </div>
-          );
-        })}
-      </div>
+                <span className="diff-gutter diff-gutter-old" style={GUTTER_STYLE}>
+                  {line.oldNumber ?? ''}
+                </span>
+                <span className="diff-gutter diff-gutter-new" style={GUTTER_STYLE}>
+                  {line.newNumber ?? ''}
+                </span>
+                <span
+                  className="diff-prefix"
+                  style={{
+                    flex: '0 0 16px',
+                    width: 16,
+                    textAlign: 'center',
+                    color: kind === 'add' ? 'var(--green, #7ee787)' : kind === 'del' ? 'var(--red, #ff7b72)' : 'var(--text-faint, #6e7681)',
+                    userSelect: 'none',
+                  }}
+                >
+                  {style.sign}
+                </span>
+                <code
+                  className="diff-content"
+                  style={{ whiteSpace: 'pre', paddingRight: 16, flex: '1 0 auto', color: 'var(--text, #c9d1d9)' }}
+                >
+                  <LineContent content={line.content} path={path} spans={wordMap.get(line)} side={kind} />
+                </code>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }
 
 /**
- * Reusable unified diff viewer. Renders file headers with status badges and
- * +/- counts, notices, and color-tinted hunks with dual line-number gutters.
+ * Reusable diff viewer. Renders file headers with status badges and
+ * +/- counts, notices, and color-tinted hunks in unified or side-by-side mode.
  *
  * Truncation happens in git-core (MAX_DIFF_LINES): the omitted lines are never
  * generated, so there is nothing for a "Load full diff" button to fetch. A real
@@ -368,19 +657,33 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
     fileId,
     collapsedPaths,
     onToggleCollapse,
-    mode = 'commit',
+    viewMode,
+    onViewModeChange,
+    showViewToggle,
+    mode: mutationMode = 'commit',
     staged = false,
     onApplyPatch,
   } = props;
+  // Uncontrolled DiffView defaults to unified: a saved "split" preference from
+  // the full-diff modal must not leak into narrow sidebars with no toggle.
+  const [storedMode, setStoredMode] = useDiffViewMode();
+  const mode = viewMode ?? (showViewToggle ? storedMode : 'unified');
+  const handleModeChange = React.useCallback(
+    (next: DiffViewMode) => {
+      if (onViewModeChange) onViewModeChange(next);
+      else setStoredMode(next);
+    },
+    [onViewModeChange, setStoredMode],
+  );
 
   // Hooks must run on every render, including the loading/empty states.
   const [selectedLines, setSelectedLines] = React.useState<Record<string, ReadonlySet<number>>>({});
   const lastClickRef = React.useRef<{ key: string; index: number } | null>(null);
 
   // Line indices belong to the exact diff they were picked from. Clear them
-  // when the files, the staged/unstaged side, or the repository changes so a
-  // refresh or a branch switch cannot carry stale indices onto a different
-  // hunk (including an equal-length edit).
+  // when the files, the staged/unstaged side, the repository, or the layout
+  // changes: Split mode has no line toggles, so a selection made in Unified
+  // must not survive a switch and stay actionable while invisible.
   const filesSignature = (files ?? [])
     .map((file) =>
       [
@@ -395,7 +698,7 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
   React.useEffect(() => {
     setSelectedLines({});
     lastClickRef.current = null;
-  }, [filesSignature, staged, repoPath]);
+  }, [filesSignature, staged, repoPath, mode]);
 
   const toggleLine = React.useCallback(
     (key: string, index: number, shift: boolean, hunk: DiffHunk): void => {
@@ -444,6 +747,11 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
 
   return (
     <div className="diff-view" style={{ overflow: 'auto', height: '100%' }}>
+      {showViewToggle && (
+        <div className="diff-view-toolbar">
+          <DiffViewModeToggle mode={mode} onChange={handleModeChange} />
+        </div>
+      )}
       {safeFiles.map((file, fileIndex) => {
         const key = `${file.path}:${fileIndex}`;
         const badge = statusBadge(file.status);
@@ -557,7 +865,8 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
 
             {!collapsedPaths?.has(file.path) &&
               (file.hunks ?? []).map((hunk, hunkIndex) => {
-                const canMutate = mode === 'working' && Boolean(onApplyPatch) && canMutateFile(file);
+                const canMutate =
+                  mutationMode === 'working' && Boolean(onApplyPatch) && canMutateFile(file);
                 // Include the side and repo so stale indices from the staged
                 // view or a previous repository can never match this hunk.
                 const key = `${repoPath ?? ''}:${String(staged)}:${file.path}:${fileIndex}:${hunkIndex}:${hunk.header}:${hunk.lines?.length ?? 0}`;
@@ -565,6 +874,8 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
                   <HunkView
                     key={hunkIndex}
                     hunk={hunk}
+                    path={file.path}
+                    mode={mode}
                     file={canMutate ? file : undefined}
                     canMutate={canMutate}
                     staged={staged}
