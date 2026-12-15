@@ -35,10 +35,12 @@ import { BranchNameDialog } from './components/BranchNameDialog';
 import { StashDialog } from './components/StashDialog';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { FullDiffModal, type FullDiffSource } from './components/FullDiffModal';
+import { stashMessage } from './components/stashes';
 import type { PatchRequest } from './components/patchBuilder';
 import { useShortcuts } from './hooks/useShortcuts';
 
 interface ErrorLike {
+  kind?: unknown;
   message?: unknown;
   hint?: unknown;
   details?: unknown;
@@ -64,6 +66,12 @@ function errorMessage(error: unknown): string {
 
 function errorDetails(error: unknown): string | undefined {
   return errorText(asError(error).details);
+}
+
+/** A conflicting stash apply/pop still writes conflict markers and index entries. */
+function isConflictError(error: unknown): boolean {
+  const kind = asError(error).kind;
+  return typeof kind === 'string' && kind.toLowerCase() === 'conflict';
 }
 
 /** Staging commands return only WorkingTreeStatus (GIT-63). */
@@ -292,6 +300,10 @@ export default function App() {
   // state; switching repositories must never act on a stale stash selector.
   const [stashDialogOpen, setStashDialogOpen] = useState(false);
   const [stashDropReference, setStashDropReference] = useState<string | null>(null);
+  // Serialize every stash mutation: apply/pop shift `stash@{N}` indices, so
+  // concurrent requests could pop two different entries or hit index.lock.
+  const [stashBusy, setStashBusy] = useState(false);
+  const stashBusyRef = useRef(false);
   const [deleteDialog, setDeleteDialog] = useState<DeleteDialogState | null>(null);
   // Destructive discards are always confirmed; the two buckets are derived
   // from the displayed status before the dialog opens (GIT-69).
@@ -593,6 +605,10 @@ export default function App() {
         if (success) pushToast('success', success);
         return true;
       } catch (error) {
+        // A conflicting stash apply/pop is a failed command but the work tree
+        // and index were still changed (conflict markers, unmerged entries).
+        // Refresh the originating tab so the Changes pane is not stale.
+        if (isConflictError(error)) await refreshTab(originTabId);
         pushToast('error', errorMessage(error), errorDetails(error));
         return false;
       }
@@ -817,31 +833,46 @@ export default function App() {
 
   // GIT-72: each stash mutation goes through runMutation, so the watcher is
   // refreshed by the host and exactly one scoped snapshot reload follows it.
+  // A single in-flight guard covers all four mutations: apply/pop shift indices
+  // and every stash command takes the same .git/index.lock.
+  const runStashMutation = useCallback(
+    (action: (path: string) => Promise<unknown>, success: string): void => {
+      if (stashBusyRef.current) return;
+      stashBusyRef.current = true;
+      setStashBusy(true);
+      void runMutation(action, success).finally(() => {
+        stashBusyRef.current = false;
+        setStashBusy(false);
+      });
+    },
+    [runMutation],
+  );
+
   const handleOpenStash = useCallback(() => setStashDialogOpen(true), []);
 
   const handleStashConfirm = useCallback(
     (message: string | null, includeUntracked: boolean) => {
       setStashDialogOpen(false);
-      void runMutation(
+      runStashMutation(
         (path) => api.stashPush(path, message, includeUntracked),
         'Stash created.',
       );
     },
-    [runMutation],
+    [runStashMutation],
   );
 
   const handleStashApply = useCallback(
     (reference: string) => {
-      void runMutation((path) => api.stashApply(path, reference), 'Stash applied.');
+      runStashMutation((path) => api.stashApply(path, reference), 'Stash applied.');
     },
-    [runMutation],
+    [runStashMutation],
   );
 
   const handleStashPop = useCallback(
     (reference: string) => {
-      void runMutation((path) => api.stashPop(path, reference), 'Stash popped.');
+      runStashMutation((path) => api.stashPop(path, reference), 'Stash popped.');
     },
-    [runMutation],
+    [runStashMutation],
   );
 
   const handleStashDrop = useCallback((reference: string) => {
@@ -852,8 +883,8 @@ export default function App() {
     const reference = stashDropReference;
     setStashDropReference(null);
     if (!reference) return;
-    void runMutation((path) => api.stashDrop(path, reference), 'Stash dropped.');
-  }, [stashDropReference, runMutation]);
+    runStashMutation((path) => api.stashDrop(path, reference), 'Stash dropped.');
+  }, [stashDropReference, runStashMutation]);
 
   // Every remote sync captures its originating tab and path before the IPC
   // call, then refreshes that same tab after success. Switching tabs mid-flight
@@ -1148,15 +1179,25 @@ export default function App() {
     patchDialog !== null ||
     fullDiff !== null;
 
+  const expandedStash =
+    fullDiff?.kind === 'commit'
+      ? (snapshot?.stashes ?? []).find((stash) => stash.hash === fullDiff.hash) ?? null
+      : null;
   const fullDiffTitle =
     fullDiff?.kind === 'commit'
-      ? (() => {
-          const commit = snapshot?.commits.find((entry) => entry.hash === fullDiff.hash);
-          return `${commit?.shortHash ?? fullDiff.hash.slice(0, 7)} — ${commit?.subject ?? 'Commit'}`;
-        })()
+      ? expandedStash
+        ? `${expandedStash.reference} — ${stashMessage(expandedStash)}`
+        : (() => {
+            const commit = snapshot?.commits.find((entry) => entry.hash === fullDiff.hash);
+            return `${commit?.shortHash ?? fullDiff.hash.slice(0, 7)} — ${commit?.subject ?? 'Commit'}`;
+          })()
       : 'Working tree changes';
   const fullDiffSubtitle =
-    fullDiff?.kind === 'commit' ? `Commit ${fullDiff.hash}` : (repoPath ?? undefined);
+    fullDiff?.kind === 'commit'
+      ? expandedStash
+        ? `Stash ${expandedStash.shortHash}`
+        : `Commit ${fullDiff.hash}`
+      : (repoPath ?? undefined);
   const fullDiffSource: FullDiffSource | null =
     fullDiff && repoPath
       ? fullDiff.kind === 'commit'
@@ -1227,6 +1268,7 @@ export default function App() {
               onStashApply={handleStashApply}
               onStashPop={handleStashPop}
               onStashDrop={handleStashDrop}
+              stashBusy={stashBusy}
             />
           </aside>
 
