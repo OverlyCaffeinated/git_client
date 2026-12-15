@@ -719,7 +719,8 @@ body.is-resizing * {
   align-items: center;
   gap: 7px;
   width: 100%;
-  padding: 7px 12px;
+  /* The toggle button inside carries the vertical/left padding. */
+  padding: 0 8px 0 0;
   border: 0;
   background: transparent;
   color: var(--text-muted);
@@ -730,6 +731,34 @@ body.is-resizing * {
   text-align: left;
 }
 .section-header:hover { background: var(--bg-row); color: var(--text); }
+.section-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+  padding: 7px 0 7px 12px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.section-actions { display: flex; align-items: center; gap: 4px; }
+.section-action {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-dim);
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.section-action:hover { color: var(--text); background: var(--bg-elevated); }
 .section-chevron { width: 10px; color: var(--text-dim); font-size: 10px; }
 .section-title { flex: 1; }
 .section-count {
@@ -1305,6 +1334,22 @@ body.is-resizing * {
 .modal-field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
 .modal-field label { color: var(--text-muted); font-size: 11px; font-weight: 600; }
 .modal-field input { width: 100%; font-family: var(--mono); }
+.modal-field select { width: 100%; font-family: var(--mono); }
+.modal-label { color: var(--text-muted); font-size: 11px; font-weight: 600; }
+.modal-inline { display: flex; gap: 8px; align-items: center; }
+.modal-inline input { flex: 1; min-width: 0; }
+.modal-mode { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; }
+.modal-mode label, .modal-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+.modal-mode input, .modal-checkbox input { width: auto; margin: 0; }
+.modal-checkbox { margin-bottom: 12px; }
+.modal-error { margin: 0 0 8px; color: var(--red); font-size: 12px; }
 /* GIT-72: optional include-untracked toggle in the Create Stash dialog. */
 .modal-check {
   display: flex;

@@ -469,6 +469,23 @@ pub struct BranchOptions {
     pub checkout: bool,
 }
 
+/// Options accepted by `create_worktree` (GIT-77). Wired with camelCase keys
+/// (`targetPath`, `startPoint`, `newBranch`) across both hosts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateWorktreeOptions {
+    /// Destination directory path for the new worktree.
+    pub target_path: String,
+    /// Existing branch name or commit ref to check out (when `new_branch` is
+    /// absent), or start point when `new_branch` is set (defaults to HEAD).
+    pub start_point: Option<String>,
+    /// When present, create this branch with `-b <name>`.
+    pub new_branch: Option<String>,
+    /// Check out in detached HEAD mode when no branch is requested.
+    #[serde(default)]
+    pub detach: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GraphConnection {

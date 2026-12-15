@@ -9,7 +9,9 @@ import {
 import * as api from './api';
 import { host } from './host';
 import { useApp } from './store';
+import { rootKey } from './path';
 import type {
+  CreateWorktreeOptions,
   DiscardOptions,
   FileDiff,
   FileDiffSummary,
@@ -34,6 +36,7 @@ import { TabBar } from './components/TabBar';
 import { ErrorToasts } from './components/ErrorToasts';
 import { ShortcutsOverlay } from './components/ShortcutsOverlay';
 import { BranchNameDialog } from './components/BranchNameDialog';
+import { WorktreeCreateDialog } from './components/WorktreeCreateDialog';
 import { StashDialog } from './components/StashDialog';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { TagDialog } from './components/TagDialog';
@@ -314,6 +317,15 @@ export default function App() {
   const [stashBusy, setStashBusy] = useState(false);
   const stashBusyRef = useRef(false);
   const [deleteDialog, setDeleteDialog] = useState<DeleteDialogState | null>(null);
+  // Worktree lifecycle dialogs (GIT-77). A removal is always confirmed and
+  // records whether force is needed; locking takes an optional reason.
+  const [worktreeDialogOpen, setWorktreeDialogOpen] = useState(false);
+  const [lockDialog, setLockDialog] = useState<{ path: string; reason: string } | null>(null);
+  const [removeDialog, setRemoveDialog] = useState<{
+    path: string;
+    dirty: boolean;
+    locked: boolean;
+  } | null>(null);
   // GIT-74: commit-menu dialogs carry only the target hash; mutations capture
   // the originating tab/path before the async call.
   const [tagDialogHash, setTagDialogHash] = useState<string | null>(null);
@@ -394,6 +406,11 @@ export default function App() {
   activeTabIdRef.current = activeTabId;
   const repoPathRef = useRef(repoPath);
   repoPathRef.current = repoPath;
+  // Removal closes tabs pointing at the deleted directory; read the freshest
+  // list at completion instead of the render-captured `tabs` snapshot.
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const removeRequestRef = useRef(0);
   const deleteRequestRef = useRef(0);
 
   // Track the window so the panes can shrink (and later grow back) without
@@ -511,6 +528,12 @@ export default function App() {
     setStashDialogOpen(false);
     setStashDropReference(null);
     setDeleteDialog(null);
+    // Worktree dialogs belong to the tab they were opened from; never let a
+    // confirmation for repository A pop over repository B after a tab switch.
+    setWorktreeDialogOpen(false);
+    setLockDialog(null);
+    setRemoveDialog(null);
+    removeRequestRef.current += 1;
     setTagDialogHash(null);
     setCheckoutCommitHash(null);
     setResetDialogHash(null);
@@ -712,6 +735,134 @@ export default function App() {
       void openRepoInNewTab(path);
     },
     [openRepoInNewTab],
+  );
+
+  const handleNewWorktree = useCallback(() => {
+    setWorktreeDialogOpen(true);
+  }, []);
+
+  const handleCreateWorktree = useCallback(
+    (opts: CreateWorktreeOptions, openInNewTab: boolean) => {
+      setWorktreeDialogOpen(false);
+      if (!repoPath) return;
+      const originTabId = activeTabId;
+      const originPath = repoPath;
+      void (async () => {
+        try {
+          // The backend returns the canonical path so the new tab resolves to
+          // exactly the directory Git created (even via a symlinked TMPDIR).
+          const created = await api.createWorktree(originPath, opts);
+          await refreshTab(originTabId);
+          if (openInNewTab && created) void openRepoInNewTab(created);
+          pushToast('success', `Created worktree at ${created}.`);
+        } catch (error) {
+          pushToast('error', errorMessage(error), errorDetails(error));
+        }
+      })();
+    },
+    [repoPath, activeTabId, refreshTab, openRepoInNewTab, pushToast],
+  );
+
+  const handleLockWorktree = useCallback((path: string) => {
+    setLockDialog({ path, reason: '' });
+  }, []);
+
+  const handleConfirmLock = useCallback(() => {
+    const dialog = lockDialog;
+    setLockDialog(null);
+    if (!dialog) return;
+    void runMutation(
+      (path) => api.lockWorktree(path, dialog.path, dialog.reason.trim() || null),
+      'Worktree locked.',
+    );
+  }, [lockDialog, runMutation]);
+
+  const handleUnlockWorktree = useCallback(
+    (path: string) => {
+      void runMutation((repo) => api.unlockWorktree(repo, path), 'Worktree unlocked.');
+    },
+    [runMutation],
+  );
+
+  const handlePruneWorktrees = useCallback(() => {
+    void runMutation((path) => api.pruneWorktrees(path), 'Pruned missing worktrees.');
+  }, [runMutation]);
+
+  const handleRemoveWorktree = useCallback(
+    (path: string) => {
+      if (!repoPath) return;
+      const entry = snapshot?.worktrees?.find((wt) => rootKey(wt.path) === rootKey(path));
+      const originTabId = activeTabId;
+      const originPath = repoPath;
+      const request = ++removeRequestRef.current;
+      void (async () => {
+        let dirty = false;
+        try {
+          const status = await api.getStatus(path);
+          dirty =
+            status.staged.length > 0 ||
+            status.unstaged.length > 0 ||
+            status.untracked.length > 0;
+        } catch {
+          // A missing directory (prunable) still lets the user confirm.
+        }
+        // A tab switch or a newer click supersedes this confirmation.
+        if (
+          request !== removeRequestRef.current ||
+          activeTabIdRef.current !== originTabId ||
+          repoPathRef.current !== originPath
+        ) {
+          return;
+        }
+        setRemoveDialog({ path, dirty, locked: !!entry?.isLocked });
+      })();
+    },
+    [repoPath, snapshot?.worktrees, activeTabId],
+  );
+
+  const handleConfirmRemove = useCallback(
+    (force: boolean) => {
+      const dialog = removeDialog;
+      setRemoveDialog(null);
+      if (!dialog || !repoPath) return;
+      const originTabId = activeTabId;
+      const originPath = repoPath;
+      void (async () => {
+        let unlocked = false;
+        try {
+          // Git refuses to remove a locked worktree even with --force, so an
+          // explicit force removal unlocks it first.
+          if (force && dialog.locked) {
+            await api.unlockWorktree(originPath, dialog.path);
+            unlocked = true;
+          }
+          await api.removeWorktree(originPath, dialog.path, force);
+          // Close any tabs that pointed at the removed directory. closeTab
+          // safely replaces the last tab with a fresh one. Read tabsRef so tabs
+          // opened while removal was in flight are not missed.
+          const key = rootKey(dialog.path);
+          for (const tab of tabsRef.current) {
+            if (rootKey(tab.repoPath) === key || rootKey(tab.snapshot?.path) === key) {
+              closeTab(tab.id);
+            }
+          }
+          await refreshTab(originTabId);
+          pushToast('success', 'Removed worktree.');
+        } catch (error) {
+          // A failed remove after a successful unlock has already changed the
+          // worktree on disk: refresh so the locked badge does not go stale.
+          if (unlocked) {
+            try {
+              await refreshTab(originTabId);
+            } catch {
+              // Keep the original error as the user-facing message.
+            }
+          }
+          pushToast('error', errorMessage(error), errorDetails(error));
+        }
+      })();
+    },
+    [removeDialog, repoPath, activeTabId, closeTab, refreshTab, pushToast],
   );
 
   const handleSelect = useCallback(
@@ -1398,6 +1549,12 @@ export default function App() {
       setDiscardDialog(null);
     } else if (deleteDialog) {
       setDeleteDialog(null);
+    } else if (worktreeDialogOpen) {
+      setWorktreeDialogOpen(false);
+    } else if (lockDialog) {
+      setLockDialog(null);
+    } else if (removeDialog) {
+      setRemoveDialog(null);
     } else if (stashDropReference) {
       setStashDropReference(null);
     } else if (stashDialogOpen) {
@@ -1421,6 +1578,9 @@ export default function App() {
     closeFullDiff,
     discardDialog,
     deleteDialog,
+    worktreeDialogOpen,
+    lockDialog,
+    removeDialog,
     branchDialogOpen,
     renameDialog,
     mergeDialog,
@@ -1438,6 +1598,9 @@ export default function App() {
   const modalsOpen =
     shortcutsOpen ||
     branchDialogOpen ||
+    worktreeDialogOpen ||
+    lockDialog !== null ||
+    removeDialog !== null ||
     deleteDialog !== null ||
     discardDialog !== null ||
     renameDialog !== null ||
@@ -1623,6 +1786,11 @@ export default function App() {
               onCompareWithCurrent={compareWithCurrent}
               openWorktreePaths={openWorktreePaths}
               onOpenWorktree={handleOpenWorktree}
+              onNewWorktree={handleNewWorktree}
+              onPruneWorktrees={handlePruneWorktrees}
+              onLockWorktree={handleLockWorktree}
+              onUnlockWorktree={handleUnlockWorktree}
+              onRemoveWorktree={handleRemoveWorktree}
               onStashApply={handleStashApply}
               onStashPop={handleStashPop}
               onStashDrop={handleStashDrop}
@@ -1824,6 +1992,74 @@ export default function App() {
         />
       )}
 
+      {worktreeDialogOpen && (
+        <WorktreeCreateDialog
+          open
+          branches={snapshot?.branches ?? []}
+          worktrees={snapshot?.worktrees ?? []}
+          onConfirm={handleCreateWorktree}
+          onCancel={() => setWorktreeDialogOpen(false)}
+        />
+      )}
+
+      {lockDialog && (
+        <ConfirmDialog
+          open
+          title="Lock worktree?"
+          confirmLabel="Lock"
+          onConfirm={handleConfirmLock}
+          onCancel={() => setLockDialog(null)}
+        >
+          <p>
+            Lock <strong>{lockDialog.path}</strong> so it cannot be moved or
+            removed accidentally?
+          </p>
+          <div className="modal-field">
+            <label htmlFor="worktree-lock-reason">Reason (optional)</label>
+            <input
+              id="worktree-lock-reason"
+              type="text"
+              value={lockDialog.reason}
+              onChange={(event) =>
+                setLockDialog({ ...lockDialog, reason: event.target.value })
+              }
+              placeholder="Keep for QA"
+            />
+          </div>
+        </ConfirmDialog>
+      )}
+
+      {removeDialog && (
+        <ConfirmDialog
+          open
+          danger
+          key={removeDialog.path}
+          title="Remove worktree?"
+          confirmLabel="Remove worktree"
+          extraAction={
+            removeDialog.dirty || removeDialog.locked
+              ? { label: 'Force remove', onClick: () => handleConfirmRemove(true) }
+              : undefined
+          }
+          onConfirm={() => handleConfirmRemove(false)}
+          onCancel={() => setRemoveDialog(null)}
+        >
+          <p>
+            Remove the linked worktree at <strong>{removeDialog.path}</strong> and
+            delete its working directory?
+          </p>
+          {removeDialog.locked && (
+            <p>This worktree is locked. Force remove unlocks it first.</p>
+          )}
+          {removeDialog.dirty && (
+            <p>
+              It has uncommitted changes. Force remove discards them; otherwise
+              Git will refuse to remove it.
+            </p>
+          )}
+          <p>This cannot be undone.</p>
+        </ConfirmDialog>
+      )}
       {tagDialogHash && (
         <TagDialog
           key={tagDialogHash}

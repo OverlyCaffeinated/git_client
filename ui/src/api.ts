@@ -11,6 +11,7 @@ import type {
   BranchOptions,
   CommitOptions,
   CommitSummary,
+  CreateWorktreeOptions,
   FileDiff,
   FileDiffSummary,
   HistoryOptions,
@@ -227,6 +228,29 @@ export const unstageAll = (path: string): Promise<WorkingTreeStatus> =>
 export const commitChanges = (path: string, opts: CommitOptions): Promise<void> =>
   host.invoke<void>('commit', { path, opts });
 
+/** GIT-77: worktree lifecycle; each mutation is followed by one scoped refresh. */
+export const createWorktree = (
+  path: string,
+  opts: CreateWorktreeOptions,
+): Promise<string> => host.invoke<string>('create_worktree', { path, opts });
+
+export const removeWorktree = (
+  path: string,
+  worktreePath: string,
+  force: boolean,
+): Promise<void> => host.invoke<void>('remove_worktree', { path, worktreePath, force });
+
+export const lockWorktree = (
+  path: string,
+  worktreePath: string,
+  reason: string | null,
+): Promise<void> => host.invoke<void>('lock_worktree', { path, worktreePath, reason });
+
+export const unlockWorktree = (path: string, worktreePath: string): Promise<void> =>
+  host.invoke<void>('unlock_worktree', { path, worktreePath });
+
+export const pruneWorktrees = (path: string): Promise<void> =>
+  host.invoke<void>('prune_worktrees', { path });
 /** GIT-72: stash mutations return void; the UI does one scoped refresh. */
 export const stashPush = (
   path: string,
