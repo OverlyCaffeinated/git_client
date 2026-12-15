@@ -241,6 +241,13 @@ const textOf = (tokens: SyntaxToken[] | null, kind: SyntaxKind): string[] =>
   assert.deepEqual(textOf(tokens, 'type').filter((text) => text.startsWith("'")), ["'a", "'a", "'static"]);
 }
 {
+  // Non-BMP char literals are a single code point: the /u flag keeps the
+  // surrogate pair together so the closing quote is recognized.
+  const tokens = highlightSyntaxLine("let emoji = '😀';", 'src/main.rs');
+  assert.ok(tokens);
+  assert.deepEqual(textOf(tokens, 'string'), ["'😀'"]);
+}
+{
   // SQL keywords are conventionally uppercase.
   const tokens = highlightSyntaxLine('SELECT name FROM users WHERE id = 1', 'query.sql');
   assert.ok(tokens);
