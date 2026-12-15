@@ -1349,6 +1349,12 @@ body.is-resizing * {
   text-align: center;
   color: var(--text-muted);
 }
+/* GIT-79: recent repositories — the remove control stays subtle until the
+ * row is hovered or focused, so one-click reopening remains the primary action. */
+.recent-repo-item:hover { background: var(--bg-hover, rgba(255, 255, 255, 0.05)); }
+.recent-repo-remove { opacity: 0.35; transition: opacity 120ms ease; }
+.recent-repo-item:hover .recent-repo-remove,
+.recent-repo-item:focus-within .recent-repo-remove { opacity: 1; }
 .empty-state-icon {
   display: inline-grid;
   place-items: center;

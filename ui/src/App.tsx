@@ -279,6 +279,9 @@ export default function App() {
     applyStatus,
     applySnapshot,
     ensureStatus,
+    recentRepos,
+    removeRecentRepo,
+    clearRecentRepos,
     openRepo,
     openRepoInNewTab,
     newTab,
@@ -718,6 +721,15 @@ export default function App() {
       pushToast('error', errorMessage(error), errorDetails(error));
     }
   }, [openRepo, pushToast]);
+
+  // A recent repo opens in this empty tab; `openRepo` already focuses an
+  // existing tab instead of duplicating a repository that is still open.
+  const handleOpenRecent = useCallback(
+    (path: string) => {
+      void openRepo(path);
+    },
+    [openRepo],
+  );
 
   // Worktree rows need to know which linked directories already have a tab so
   // they can offer "Switch to tab" instead of duplicating it.
@@ -1954,7 +1966,13 @@ export default function App() {
         </div>
       ) : (
         <main className="empty-host">
-          <EmptyState onOpen={handleOpen} />
+          <EmptyState
+            onOpen={handleOpen}
+            recentRepos={recentRepos}
+            onOpenRecent={handleOpenRecent}
+            onRemoveRecent={removeRecentRepo}
+            onClearRecents={clearRecentRepos}
+          />
         </main>
       )}
 
