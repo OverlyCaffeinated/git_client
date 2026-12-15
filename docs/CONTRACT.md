@@ -274,7 +274,7 @@ and `get_history_page` (`Load more`). `query` and `author` are passed to git as
 `--fixed-strings --regexp-ignore-case --grep=<value>` /
 `--author=<value>`, so regex metacharacters (e.g. `[GIT-60]`) match literally and
 a value beginning with `-` cannot become another option. When `query` is a
-4–40 digit hex string that resolves to a commit it is an exact SHA lookup
+7–40 digit hex string that resolves to a commit it is an exact SHA lookup
 instead of a message grep; on `currentBranch` that commit must be reachable from
 the pinned anchor. `pathFilter` is passed as global `--literal-pathspecs` plus
 `-- <value>`, keeping dashes and glob characters literal. Filters compose with
