@@ -58,6 +58,40 @@ export const getCommitFileDiff = (
 ): Promise<FileDiff | null> =>
   host.invoke<FileDiff | null>('get_commit_file_diff', { path, hash, filePath, oldPath });
 
+/** GIT-75: lazy comparison endpoints (same pattern as GIT-64 commit diffs). */
+export const getCompareFiles = (
+  path: string,
+  base: string,
+  target: string,
+  threeDot: boolean,
+): Promise<FileDiffSummary[]> =>
+  host.invoke<FileDiffSummary[]>('get_compare_files', { path, base, target, threeDot });
+
+export const getCompareFileDiff = (
+  path: string,
+  base: string,
+  target: string,
+  threeDot: boolean,
+  filePath: string,
+  oldPath: string | null,
+): Promise<FileDiff | null> =>
+  host.invoke<FileDiff | null>('get_compare_file_diff', {
+    path,
+    base,
+    target,
+    threeDot,
+    filePath,
+    oldPath,
+  });
+
+export const getCompareDiff = (
+  path: string,
+  base: string,
+  target: string,
+  threeDot: boolean,
+): Promise<FileDiff[]> =>
+  host.invoke<FileDiff[]>('get_compare_diff', { path, base, target, threeDot });
+
 export const getWorkingDiff = (path: string, staged: boolean): Promise<FileDiff[]> =>
   host.invoke<FileDiff[]>('get_working_diff', { path, staged });
 

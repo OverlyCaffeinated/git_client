@@ -1270,6 +1270,56 @@ fn history_pages_and_on_detail_queries_work_across_the_public_api() {
 }
 
 // ---------------------------------------------------------------------------
+// GIT-75 — compare any two commits or branches through the public API
+// ---------------------------------------------------------------------------
+
+#[test]
+fn compare_endpoints_resolve_revisions_and_honor_two_vs_three_dot() {
+    let fixture = Fixture::new("compare-branches");
+    let root = fixture.path();
+    let repo = GitRepo::open(root).unwrap();
+
+    write_text(root, "shared.txt", "base\n");
+    let _base = commit_all(root, "base");
+
+    git(root, &["checkout", "-q", "-b", "topic"]);
+    write_text(root, "topic.txt", "topic work\n");
+    write_text(root, "shared.txt", "topic edit\n");
+    let topic = commit_all(root, "topic work");
+
+    git(root, &["checkout", "-q", &fixture.branch]);
+    write_text(root, "trunk.txt", "trunk work\n");
+    let trunk = commit_all(root, "trunk work");
+
+    // Two-dot sees both tips; three-dot starts at the merge base and therefore
+    // only reports what the target branch introduced.
+    let two = repo.get_compare_files(&trunk, &topic, false).unwrap();
+    assert_eq!(two.len(), 3);
+    let three = repo.get_compare_files(&trunk, &topic, true).unwrap();
+    assert_eq!(three.len(), 2);
+    assert!(three.iter().any(|file| file.path == "topic.txt"));
+    assert!(!three.iter().any(|file| file.path == "trunk.txt"));
+
+    // Ref names resolve just as safely as full OIDs.
+    let by_name = repo.get_compare_diff("HEAD", "topic", true).unwrap();
+    assert!(by_name.iter().any(|file| file.path == "topic.txt"));
+
+    // Literal pathspecs keep glob-looking file names exact.
+    write_text(root, "q?.txt", "odd\n");
+    let odd_commit = commit_all(root, "odd path");
+    let one = repo
+        .get_compare_file_diff(&trunk, &odd_commit, false, "q?.txt", None)
+        .unwrap()
+        .expect("odd path patch");
+    assert_eq!(one.path, "q?.txt");
+
+    // Injection attempts are rejected before git ever sees them.
+    assert!(repo
+        .get_compare_files("--output=/tmp/nope", &topic, false)
+        .is_err());
+    assert!(repo.get_compare_diff(&trunk, "missing-ref", true).is_err());
+}
+
 // GIT-73 — message/SHA/author/path search on the public paginated API
 // ---------------------------------------------------------------------------
 

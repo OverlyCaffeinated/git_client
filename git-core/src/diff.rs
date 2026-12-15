@@ -93,6 +93,72 @@ impl GitRepo {
         }
     }
 
+    // --- GIT-75: compare any two commits or branches -------------------------
+    //
+    // The three methods below mirror the GIT-64 lazy commit-diff endpoints:
+    // lightweight summaries first, single-file patches on demand, and a capped
+    // "All files" diff. Both revisions go through `resolve_commit`, so no raw
+    // user string ever reaches `git diff`.
+
+    /// Changed-file summaries between two commits/branches (no hunks yet).
+    /// `three_dot = true` diffs `merge-base(base, target)..target` (PR style);
+    /// `false` diffs the two trees directly (`base..target`).
+    pub fn get_compare_files(
+        &self,
+        base: &str,
+        target: &str,
+        three_dot: bool,
+    ) -> Result<Vec<FileDiffSummary>> {
+        let (from, to) = compare_revisions(self, base, target, three_dot)?;
+        let args: Vec<String> = vec![
+            "-c".into(),
+            "core.quotePath=false".into(),
+            "diff".into(),
+            "--raw".into(),
+            "--numstat".into(),
+            "-z".into(),
+            "--find-renames".into(),
+            from,
+            to,
+            "--".into(),
+        ];
+        let output = run_git(self.root(), args)?;
+        parse_file_summaries(&output.stdout)
+    }
+
+    /// One file's patch from a comparison; `oldPath` is supplied for renames.
+    /// Reuses `diff_one_path` so paths with globs/spaces/leading dashes stay
+    /// literal and only the exact requested file is returned.
+    pub fn get_compare_file_diff(
+        &self,
+        base: &str,
+        target: &str,
+        three_dot: bool,
+        file_path: &str,
+        old_path: Option<&str>,
+    ) -> Result<Option<FileDiff>> {
+        let (from, to) = compare_revisions(self, base, target, three_dot)?;
+        // Identical endpoints have no patch. Without revisions `git diff`
+        // would silently compare the index to the work tree instead.
+        if from == to {
+            return Ok(None);
+        }
+        self.diff_one_path(&from, &to, file_path, old_path)
+    }
+
+    /// Unified diffs for every changed file of a comparison ("All files").
+    /// Capped at `MAX_COMMIT_DIFF_LINES` like `commit_diff`.
+    pub fn get_compare_diff(
+        &self,
+        base: &str,
+        target: &str,
+        three_dot: bool,
+    ) -> Result<Vec<FileDiff>> {
+        let (from, to) = compare_revisions(self, base, target, three_dot)?;
+        let files = self.diff_between_resolved(&from, &to)?;
+        Ok(cap_total_lines(files, MAX_COMMIT_DIFF_LINES))
+    }
+
     /// Diff one path between two already-resolved tokens (commit OIDs or the
     /// empty tree of a root commit). Shared by commit single-file diffs.
     fn diff_one_path(
@@ -356,6 +422,40 @@ fn resolve_commit(repo: &GitRepo, revision: &str) -> Result<String> {
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Resolve both sides of a comparison (GIT-75) and pick the tree to diff from.
+///
+/// Both values are full commit OIDs, so `git diff` can never reinterpret a ref
+/// as an option or an ambiguous path. Three-dot mode uses the merge base of the
+/// two commits; when histories are unrelated `git merge-base` fails and we fall
+/// back to `base` so the command still yields a plain tree-to-tree diff.
+fn compare_revisions(
+    repo: &GitRepo,
+    base: &str,
+    target: &str,
+    three_dot: bool,
+) -> Result<(String, String)> {
+    let base = resolve_commit(repo, base)?;
+    let target = resolve_commit(repo, target)?;
+    if !three_dot {
+        return Ok((base, target));
+    }
+    let output = run_git_checked(
+        repo.root(),
+        ["merge-base", base.as_str(), target.as_str()],
+    )?;
+    let from = if output.status.success() {
+        let merge_base = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if merge_base.is_empty() {
+            base
+        } else {
+            merge_base
+        }
+    } else {
+        base
+    };
+    Ok((from, target))
 }
 
 /// Resolve one side of a diff: special tokens pass through, everything else
@@ -1796,5 +1896,224 @@ mod tests {
         );
         assert!(!capped[1].truncated, "a file with no hunks is not truncated");
         assert!(capped[1].hunks.is_empty());
+    }
+
+    #[test]
+    fn compare_two_dot_and_three_dot_diff_the_requested_trees() {
+        let t = TestRepo::new();
+        t.write("shared.txt", b"base\n");
+        t.write("keep.txt", b"stable\n");
+        t.commit("base");
+        let main_branch = t.default_branch();
+
+        t.git(&["checkout", "-q", "-b", "feature"]);
+        t.write("feature.txt", b"feature only\n");
+        t.write("shared.txt", b"feature edit\n");
+        let feature = t.commit("feature work").hash;
+
+        t.git(&["checkout", "-q", &main_branch]);
+        t.write("main.txt", b"main only\n");
+        t.write("shared.txt", b"main edit\n");
+        let main = t.commit("main work").hash;
+
+        // Two-dot compares the two tips: both sides' unique files appear.
+        let two = t
+            .repo
+            .get_compare_files(&main, &feature, false)
+            .expect("two-dot files");
+        assert_eq!(two.len(), 3);
+        let two_paths: std::collections::HashSet<_> = two.iter().map(|f| f.path.as_str()).collect();
+        assert!(two_paths.contains("feature.txt"));
+        assert!(two_paths.contains("main.txt"));
+        assert!(two_paths.contains("shared.txt"));
+        let two_diff = t
+            .repo
+            .get_compare_diff(&main, &feature, false)
+            .expect("two-dot diff");
+        let two_text = patch_text(&two_diff);
+        // main.txt exists only on the base side, so it is removed in the diff.
+        assert!(two_text.contains("-main only"), "{two_text}");
+
+        // Three-dot starts at merge-base(main, feature): only the changes
+        // introduced on the target branch are reported.
+        let three = t
+            .repo
+            .get_compare_files(&main, &feature, true)
+            .expect("three-dot files");
+        assert_eq!(three.len(), 2);
+        let three_paths: std::collections::HashSet<_> =
+            three.iter().map(|f| f.path.as_str()).collect();
+        assert!(three_paths.contains("feature.txt"));
+        assert!(three_paths.contains("shared.txt"));
+        assert!(!three_paths.contains("main.txt"));
+        let three_diff = t
+            .repo
+            .get_compare_diff(&main, &feature, true)
+            .expect("three-dot diff");
+        let three_text = patch_text(&three_diff);
+        assert!(three_text.contains("+feature only"), "{three_text}");
+        assert!(three_text.contains("+feature edit"), "{three_text}");
+        assert!(!three_text.contains("main only"), "{three_text}");
+
+        // Single-file patches follow the selected comparison, too.
+        let patch = t
+            .repo
+            .get_compare_file_diff(&main, &feature, true, "feature.txt", None)
+            .expect("feature patch")
+            .expect("feature changed");
+        assert!(patch_text(std::slice::from_ref(&patch)).contains("+feature only"));
+        assert!(t
+            .repo
+            .get_compare_file_diff(&main, &feature, true, "main.txt", None)
+            .expect("main-only patch")
+            .is_none());
+    }
+
+    #[test]
+    fn compare_renames_and_literal_paths() {
+        let odd = ["app/[id]/page.txt", "a*b.txt", ":odd.txt", "with space.txt"];
+        let t = TestRepo::new();
+        for &path in &odd {
+            t.write(path, b"base\n");
+        }
+        let base = t.commit("base").hash;
+
+        fs::rename(t.dir.join("with space.txt"), t.dir.join("renamed space.txt"))
+            .expect("rename");
+        for &path in &["app/[id]/page.txt", "a*b.txt", ":odd.txt"] {
+            t.write(path, b"changed\n");
+        }
+        let target = t.commit("change").hash;
+
+        let files = t
+            .repo
+            .get_compare_files(&base, &target, false)
+            .expect("compare files");
+        let renamed = files
+            .iter()
+            .find(|file| file.path == "renamed space.txt")
+            .expect("renamed summary");
+        assert_eq!(renamed.status, FileStatus::Renamed);
+        assert_eq!(renamed.old_path.as_deref(), Some("with space.txt"));
+
+        for &path in &["app/[id]/page.txt", "a*b.txt", ":odd.txt"] {
+            let one = t
+                .repo
+                .get_compare_file_diff(&base, &target, true, path, None)
+                .unwrap_or_else(|err| panic!("literal path {path:?}: {err}"))
+                .unwrap_or_else(|| panic!("no patch for {path:?}"));
+            assert_eq!(one.path, path, "literal path {path:?}");
+            assert!(patch_text(std::slice::from_ref(&one)).contains("+changed"));
+        }
+        let renamed_patch = t
+            .repo
+            .get_compare_file_diff(&base, &target, false, "renamed space.txt", Some("with space.txt"))
+            .expect("rename patch")
+            .expect("renamed file");
+        assert_eq!(renamed_patch.status, FileStatus::Renamed);
+        assert_eq!(renamed_patch.old_path.as_deref(), Some("with space.txt"));
+    }
+
+    #[test]
+    fn compare_three_dot_falls_back_to_base_for_unrelated_histories() {
+        let t = TestRepo::new();
+        t.write("a.txt", b"base\n");
+        let base = t.commit("base").hash;
+
+        t.git(&["checkout", "-q", "--orphan", "other"]);
+        t.git(&["rm", "-q", "-f", "a.txt"]);
+        t.write("other.txt", b"other\n");
+        let target = t.commit("unrelated").hash;
+
+        // `git merge-base` fails for unrelated histories; the comparison must
+        // still produce the plain base..target tree diff.
+        let files = t
+            .repo
+            .get_compare_files(&base, &target, true)
+            .expect("unrelated histories");
+        assert!(files
+            .iter()
+            .any(|f| f.path == "a.txt" && f.status == FileStatus::Deleted));
+        assert!(files
+            .iter()
+            .any(|f| f.path == "other.txt" && f.status == FileStatus::Added));
+        assert_eq!(
+            t.repo
+                .get_compare_diff(&base, &target, true)
+                .expect("unrelated full diff")
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn compare_rejects_invalid_and_injected_revisions() {
+        let t = TestRepo::new();
+        t.write("a.txt", b"base\n");
+        t.commit("base");
+        let marker = t.dir.join("injected-output");
+        let output_arg = format!("--output={}", marker.display());
+
+        for revision in ["--all", output_arg.as_str(), "no-such-revision"] {
+            assert!(t.repo.get_compare_files(revision, "HEAD", false).is_err());
+            assert!(t.repo.get_compare_files("HEAD", revision, true).is_err());
+            assert!(t
+                .repo
+                .get_compare_file_diff(revision, "HEAD", false, "a.txt", None)
+                .is_err());
+            assert!(t.repo.get_compare_diff("HEAD", revision, true).is_err());
+        }
+        assert!(!marker.exists(), "git must never see an injected --output");
+    }
+
+    #[test]
+    fn compare_identical_revisions_yield_no_patch() {
+        let t = TestRepo::new();
+        t.write("a.txt", b"base\n");
+        let head = t.commit("base").hash;
+
+        assert!(t
+            .repo
+            .get_compare_files(&head, &head, false)
+            .expect("same file list")
+            .is_empty());
+        assert!(t
+            .repo
+            .get_compare_diff(&head, "HEAD", true)
+            .expect("same full diff")
+            .is_empty());
+        assert!(t
+            .repo
+            .get_compare_file_diff(&head, &head, false, "a.txt", None)
+            .expect("same single patch")
+            .is_none());
+    }
+
+    #[test]
+    fn compare_diff_caps_total_lines_across_files() {
+        let t = TestRepo::new();
+        let content: String = (0..2600).map(|i| format!("line {i}\n")).collect();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            t.write(name, content.as_bytes());
+        }
+        let base = t.commit("base").hash;
+
+        let changed: String = (0..2600).map(|i| format!("changed {i}\n")).collect();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            t.write(name, changed.as_bytes());
+        }
+        let target = t.commit("change").hash;
+
+        let files = t
+            .repo
+            .get_compare_diff(&base, &target, false)
+            .expect("capped compare diff");
+        let kept: usize = files
+            .iter()
+            .map(|f| f.hunks.iter().map(|h| h.lines.len()).sum::<usize>())
+            .sum();
+        assert_eq!(kept, MAX_COMMIT_DIFF_LINES);
+        assert!(files[3].truncated);
+        assert!(files[3].hunks.is_empty());
     }
 }

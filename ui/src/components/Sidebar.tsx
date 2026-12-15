@@ -27,6 +27,8 @@ export interface SidebarProps {
   /** `startPoint` is the clicked ref's hash/name; omitted for the Cmd/Ctrl+B shortcut. */
   onNewBranch(startPoint?: string | null): void;
   onDelete(name: string): void;
+  /** GIT-75: compare a branch's tip against the current HEAD. */
+  onCompareWithCurrent(target: string, label: string): void;
   /** Canonical paths of other open tabs (this tab is excluded). */
   openWorktreePaths: string[];
   onOpenWorktree(path: string): void;
@@ -49,14 +51,17 @@ interface MenuState {
   openPath: string | null;
   openLabel: string;
   inspectHash: string | null;
+  /** GIT-75: branch tip to compare against HEAD, with its display label. */
+  compareHash: string | null;
+  compareLabel: string;
   stashReference: string | null;
 }
 
-// The menu is position:fixed and sized by its content (title + up to three
+// The menu is position:fixed and sized by its content (title + up to four
 // items). Estimate its footprint so a right-click near an edge cannot push it
 // off-screen and clip the actions.
 const MENU_WIDTH = 210;
-const MENU_HEIGHT = 150;
+const MENU_HEIGHT = 190;
 
 function clampMenuPosition(x: number, y: number): { left: number; top: number } {
   if (typeof window === 'undefined') return { left: x, top: y };
@@ -440,6 +445,7 @@ export function Sidebar({
   onCheckout,
   onNewBranch,
   onDelete,
+  onCompareWithCurrent,
   openWorktreePaths,
   onOpenWorktree,
   onStashApply,
@@ -569,6 +575,8 @@ export function Sidebar({
     checkoutName: string | null,
     deleteName: string | null,
     startPoint: string,
+    compareHash: string | null = null,
+    compareLabel: string = label,
   ) =>
     setMenu({
       x: event.clientX,
@@ -581,6 +589,8 @@ export function Sidebar({
       openPath: null,
       openLabel: '',
       inspectHash: null,
+      compareHash,
+      compareLabel,
       stashReference: null,
     });
 
@@ -600,6 +610,8 @@ export function Sidebar({
       openPath: worktree.path,
       openLabel: isOpen ? 'Switch to tab' : 'Open in new tab',
       inspectHash: worktree.headHash,
+      compareHash: null,
+      compareLabel: '',
       stashReference: null,
     });
 
@@ -617,7 +629,9 @@ export function Sidebar({
       startPoint: '',
       openPath: null,
       openLabel: '',
-      inspectHash: null,
+      inspectHash: stash.hash,
+      compareHash: null,
+      compareLabel: '',
       stashReference: stash.reference,
     });
 
@@ -692,6 +706,8 @@ export function Sidebar({
                         node.branch.isActive ? null : node.branch.name,
                         node.branch.isActive ? null : node.branch.name,
                         node.branch.tipHash ?? node.branch.name,
+                        node.branch.isActive ? null : node.branch.tipHash,
+                        node.branch.name,
                       )
                     }
                   />
@@ -746,6 +762,8 @@ export function Sidebar({
                         node.branch.fullName,
                         null,
                         node.branch.tipHash ?? node.branch.fullName,
+                        node.branch.tipHash,
+                        node.branch.fullName,
                       )
                     }
                   />
@@ -949,6 +967,18 @@ export function Sidebar({
                   }}
                 >
                   Checkout…
+                </button>
+              )}
+              {menu.compareHash && (
+                <button
+                  className="context-item"
+                  type="button"
+                  onClick={() => {
+                    onCompareWithCurrent(menu.compareHash as string, menu.compareLabel);
+                    setMenu(null);
+                  }}
+                >
+                  Compare with current branch
                 </button>
               )}
               <button

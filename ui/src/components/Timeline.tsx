@@ -23,6 +23,8 @@ export interface TimelineProps {
   hasMoreCommits?: boolean;
   loadingMore?: boolean;
   onLoadMore?(): void;
+  /** GIT-75: compare two selected commits (base first, target second). */
+  onCompareCommits?(base: string, target: string, baseLabel: string, targetLabel: string): void;
   /** GIT-74: right-click commit actions. The host owns mutations/dialogs. */
   onNewBranch?(startPoint?: string | null): void;
   onNewTag?(hash: string): void;
@@ -41,7 +43,14 @@ export interface TimelineProps {
   searchInputRef?: React.RefObject<HTMLInputElement>;
 }
 
+interface ComparePick {
+  hash: string;
+  label: string;
+}
+
 interface CommitMenuState {
+  /** Short display label for the compare flow (GIT-75). */
+  label: string;
   hash: string;
   shortHash: string;
   subject: string;
@@ -249,6 +258,7 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
     onClearSearch,
     searching = false,
     searchInputRef,
+    onCompareCommits,
   } = props;
 
   const scrollRef = React.useRef<HTMLDivElement | null>(null);
@@ -256,6 +266,10 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
   const [viewportHeight, setViewportHeight] = React.useState(600);
   // GIT-74: right-click commit menu. Same dismissal pattern as Sidebar.
   const [menu, setMenu] = React.useState<CommitMenuState | null>(null);
+  // GIT-75: an anchor and optional second commit, picked via the context menu
+  // ("Select for compare" / "Compare with <short>") or modifier-clicks.
+  const [compareAnchor, setCompareAnchor] = React.useState<ComparePick | null>(null);
+  const [compareTarget, setCompareTarget] = React.useState<ComparePick | null>(null);
 
   React.useEffect(() => {
     if (!menu) return;
@@ -348,6 +362,13 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
     if (scrollTop !== 0) setScrollTop(0);
   }, [total, scrollTop]);
 
+  // A new repository discards any half-built comparison (GIT-75).
+  React.useEffect(() => {
+    setCompareAnchor(null);
+    setCompareTarget(null);
+    setMenu(null);
+  }, [repoKey]);
+
   // Keep the selected row visible without relying on browser-level
   // scrollIntoView, which would also scroll ancestors of this pane. Only an
   // actual selection change may move the viewport: `indexByHash` also grows
@@ -407,7 +428,7 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
     // right-clicking a second row switches the menu instead of closing it.
     event.stopPropagation();
     onSelect(hash);
-    setMenu({ hash, shortHash, subject, x: event.clientX, y: event.clientY });
+    setMenu({ hash, shortHash, subject, label: shortHash, x: event.clientX, y: event.clientY });
   };
 
   const copySha = (value: string, label: string) => {
@@ -415,6 +436,32 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
       onToast?.(copied ? 'success' : 'error', copied ? `Copied ${label}.` : 'Could not copy to clipboard.');
     });
     setMenu(null);
+  };
+
+  // GIT-75: compare selection helpers.
+  const shortLabel = (hash: string): string =>
+    commitByHash.get(hash)?.shortHash ?? hash.slice(0, 7);
+
+  const clearCompare = (): void => {
+    setCompareAnchor(null);
+    setCompareTarget(null);
+    setMenu(null);
+  };
+
+  const launchCompare = (base: ComparePick, target: ComparePick): void => {
+    onCompareCommits?.(base.hash, target.hash, base.label, target.label);
+    clearCompare();
+  };
+
+  const pickForCompare = (hash: string): void => {
+    if (!onCompareCommits) return;
+    const pick = { hash, label: shortLabel(hash) };
+    if (!compareAnchor || compareAnchor.hash === hash) {
+      setCompareAnchor(pick);
+      setCompareTarget(null);
+      return;
+    }
+    setCompareTarget(pick);
   };
 
   return (
@@ -480,15 +527,24 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
               {visible.map((row, offset) => {
                 const commit = commitByHash.get(row.hash);
                 const selected = selectedHash === row.hash;
+                const isAnchor = compareAnchor?.hash === row.hash;
+                const isTarget = compareTarget?.hash === row.hash;
                 return (
                   <div
                     key={row.hash}
-                    className={`timeline-row${selected ? ' timeline-row-selected' : ''}`}
+                    className={`timeline-row${selected ? ' timeline-row-selected' : ''}${isAnchor ? ' timeline-row-compare-anchor' : ''}${isTarget ? ' timeline-row-compare-target' : ''}`}
                     role="button"
                     tabIndex={-1}
                     aria-selected={selected}
                     data-hash={row.hash}
-                    onClick={() => onSelect(row.hash)}
+                    onClick={(event) => {
+                      if (event.shiftKey || event.metaKey || event.ctrlKey) {
+                        event.preventDefault();
+                        pickForCompare(row.hash);
+                        return;
+                      }
+                      onSelect(row.hash);
+                    }}
                     onContextMenu={(event) =>
                       openMenu(
                         event,
@@ -510,7 +566,11 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
                       paddingLeft: graphWidth,
                       background: selected
                         ? 'var(--row-selected-bg, rgba(88, 166, 255, 0.14))'
-                        : undefined,
+                        : isAnchor
+                          ? 'var(--row-compare-anchor-bg, rgba(88, 166, 255, 0.12))'
+                          : isTarget
+                            ? 'var(--row-compare-target-bg, rgba(163, 113, 247, 0.14))'
+                            : undefined,
                       borderBottom: '1px solid var(--row-border, rgba(139, 148, 158, 0.1))',
                     }}
                   >
@@ -642,6 +702,26 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
           <button
             className="context-item"
             type="button"
+            onClick={() => {
+              setCompareAnchor({ hash: menu.hash, label: menu.label });
+              setCompareTarget(null);
+              setMenu(null);
+            }}
+          >
+            Select for compare
+          </button>
+          {compareAnchor && compareAnchor.hash !== menu.hash && (
+            <button
+              className="context-item"
+              type="button"
+              onClick={() => launchCompare(compareAnchor, { hash: menu.hash, label: menu.label })}
+            >
+              Compare with {compareAnchor.label}
+            </button>
+          )}
+          <button
+            className="context-item"
+            type="button"
             onClick={() => copySha(menu.hash, 'full SHA')}
           >
             Copy full SHA
@@ -716,6 +796,33 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
             }}
           >
             Reset current branch here…
+          </button>
+        </div>
+      )}
+
+      {compareAnchor && onCompareCommits && (
+        <div className="timeline-compare-bar">
+          <span>
+            {compareTarget
+              ? `Compare ${compareAnchor.label} → ${compareTarget.label}`
+              : `Selected ${compareAnchor.label} for compare — Shift/Cmd-click another commit`}
+          </span>
+          {compareTarget && (
+            <button
+              className="btn btn--ghost btn--small"
+              type="button"
+              onClick={() => launchCompare(compareAnchor, compareTarget)}
+            >
+              Compare 2 commits
+            </button>
+          )}
+          <button
+            className="btn btn--ghost btn--small"
+            type="button"
+            onClick={clearCompare}
+            title="Clear the comparison selection"
+          >
+            Clear
           </button>
         </div>
       )}

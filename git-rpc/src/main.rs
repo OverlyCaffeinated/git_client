@@ -476,6 +476,35 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             let old_path = param_opt_value::<String>(params, "oldPath")?;
             to_value(GitRepo::open(&path)?.commit_file_diff(&hash, &file_path, old_path.as_deref())?)
         }
+        "get_compare_files" => {
+            let path = param_string(params, "path")?;
+            let base = param_string(params, "base")?;
+            let target = param_string(params, "target")?;
+            let three_dot = param_bool(params, "threeDot")?;
+            to_value(GitRepo::open(&path)?.get_compare_files(&base, &target, three_dot)?)
+        }
+        "get_compare_file_diff" => {
+            let path = param_string(params, "path")?;
+            let base = param_string(params, "base")?;
+            let target = param_string(params, "target")?;
+            let three_dot = param_bool(params, "threeDot")?;
+            let file_path = param_string(params, "filePath")?;
+            let old_path = param_opt_value::<String>(params, "oldPath")?;
+            to_value(GitRepo::open(&path)?.get_compare_file_diff(
+                &base,
+                &target,
+                three_dot,
+                &file_path,
+                old_path.as_deref(),
+            )?)
+        }
+        "get_compare_diff" => {
+            let path = param_string(params, "path")?;
+            let base = param_string(params, "base")?;
+            let target = param_string(params, "target")?;
+            let three_dot = param_bool(params, "threeDot")?;
+            to_value(GitRepo::open(&path)?.get_compare_diff(&base, &target, three_dot)?)
+        }
         "get_working_diff" => {
             let path = param_string(params, "path")?;
             let staged = param_bool(params, "staged")?;

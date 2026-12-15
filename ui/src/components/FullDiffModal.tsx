@@ -2,18 +2,30 @@ import * as React from 'react';
 import {
   getCommitDiff,
   getCommitFileDiff,
+  getCompareDiff,
+  getCompareFileDiff,
   getWorkingDiff,
   getWorkingFileDiff,
 } from '../api';
 import { OpenFileButton } from '../OpenFileButton';
+import { swapCompare, withThreeDot, type CompareRequest } from '../compare';
 import type { FileDiff, FileDiffSummary } from '../types';
 import { DiffView, statusBadge } from './DiffView';
 import type { PatchRequest } from './patchBuilder';
 
-/** Where lazily requested patches come from (GIT-64). */
+/** Where lazily requested patches come from (GIT-64, compare in GIT-75). */
 export type FullDiffSource =
   | { kind: 'commit'; repoPath: string; hash: string }
-  | { kind: 'working'; repoPath: string; staged: boolean };
+  | { kind: 'working'; repoPath: string; staged: boolean }
+  | {
+      kind: 'compare';
+      repoPath: string;
+      base: string;
+      target: string;
+      baseLabel: string;
+      targetLabel: string;
+      threeDot: boolean;
+    };
 
 export interface FullDiffModalProps {
   open: boolean;
@@ -30,6 +42,14 @@ export interface FullDiffModalProps {
   initialPath?: string | null;
   /** When set, sidebar clicks fetch only that file's patch from this source. */
   source?: FullDiffSource | null;
+  /** Re-open a comparison after toggling three-dot mode or swapping sides. */
+  onCompareChange?(
+    base: string,
+    target: string,
+    baseLabel: string,
+    targetLabel: string,
+    threeDot: boolean,
+  ): void;
   /** GIT-70: working-tree patches are applied by App, which owns the RPC. */
   onApplyPatch?: (request: PatchRequest) => void;
   /** Bumped after a patch lands so cached patches are refetched. */
@@ -91,7 +111,20 @@ function placeholderFile(summary: FileDiffSummary): FileDiff {
  * The explicit "All files" action still uses the capped full-diff endpoints.
  */
 export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | null {
-  const { open, title, subtitle, files, loading, repoPath, initialPath, source, onApplyPatch, reloadToken, onClose } = props;
+  const {
+    open,
+    title,
+    subtitle,
+    files,
+    loading,
+    repoPath,
+    initialPath,
+    source,
+    onCompareChange,
+    onApplyPatch,
+    reloadToken,
+    onClose,
+  } = props;
   const [filter, setFilter] = React.useState('');
   const [selectedPath, setSelectedPath] = React.useState<string | null>(null);
   const [collapsed, setCollapsed] = React.useState<ReadonlySet<string>>(new Set());
@@ -110,6 +143,9 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
   // File B's result), while `allRequestRef` keeps "All files" independent of
   // single-file clicks (GIT-64 review).
   const pathRequestRef = React.useRef<Map<string, number>>(new Map());
+  // Monotonic across the whole modal lifetime: `pathRequestRef.clear()` on a
+  // swap/mode toggle must never reissue an id that an in-flight request holds.
+  const nextPathRequestIdRef = React.useRef(0);
   const allRequestRef = React.useRef(0);
   const loadPatchRef = React.useRef<(summary: FileDiffSummary, force?: boolean) => Promise<void>>(
     async () => {},
@@ -147,7 +183,7 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
   const loadPatch = React.useCallback(
     async (summary: FileDiffSummary, force = false): Promise<void> => {
       if (!source || (!force && (patches[summary.path] || loadingPaths.has(summary.path)))) return;
-      const requestId = (pathRequestRef.current.get(summary.path) ?? 0) + 1;
+      const requestId = ++nextPathRequestIdRef.current;
       pathRequestRef.current.set(summary.path, requestId);
       setLoadingPaths((previous) => new Set(previous).add(summary.path));
       setErrors((previous) => ({ ...previous, [summary.path]: '' }));
@@ -155,12 +191,21 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
         const patch =
           source.kind === 'commit'
             ? await getCommitFileDiff(source.repoPath, source.hash, summary.path, summary.oldPath)
-            : await getWorkingFileDiff(
-                source.repoPath,
-                source.staged,
-                summary.path,
-                summary.oldPath,
-              );
+            : source.kind === 'compare'
+              ? await getCompareFileDiff(
+                  source.repoPath,
+                  source.base,
+                  source.target,
+                  source.threeDot,
+                  summary.path,
+                  summary.oldPath,
+                )
+              : await getWorkingFileDiff(
+                  source.repoPath,
+                  source.staged,
+                  summary.path,
+                  summary.oldPath,
+                );
         if (requestId !== pathRequestRef.current.get(summary.path)) return;
         setPatches((previous) => ({
           ...previous,
@@ -252,7 +297,9 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
       const all =
         source.kind === 'commit'
           ? await getCommitDiff(source.repoPath, source.hash)
-          : await getWorkingDiff(source.repoPath, source.staged);
+          : source.kind === 'compare'
+            ? await getCompareDiff(source.repoPath, source.base, source.target, source.threeDot)
+            : await getWorkingDiff(source.repoPath, source.staged);
       if (requestId === allRequestRef.current) setAllPatches(all ?? []);
     } catch (reason) {
       if (requestId === allRequestRef.current) setAllError(formatError(reason));
@@ -262,6 +309,39 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
   }, [source, allPatches, allLoading]);
   const loadAllRef = React.useRef<(force?: boolean) => Promise<void>>(loadAll);
   loadAllRef.current = loadAll;
+
+  // Switching comparison direction or mode invalidates every cached patch:
+  // the same path can have a completely different diff on the new side.
+  const resetPatches = React.useCallback(() => {
+    pathRequestRef.current.clear();
+    allRequestRef.current += 1;
+    initialAppliedRef.current = false;
+    // A filter from the previous comparison must not hide the auto-selected
+    // first file or produce "No patch is available for this file".
+    setFilter('');
+    setSelectedPath(null);
+    setPatches({});
+    setLoadingPaths(new Set());
+    setErrors({});
+    setAllPatches(null);
+    setAllLoading(false);
+    setAllError(null);
+  }, []);
+
+  const changeCompare = (next: CompareRequest): void => {
+    if (!onCompareChange || !compare) return;
+    // Clicking the already-active mode button is a no-op: do not drop caches
+    // and refetch the same comparison for nothing.
+    if (
+      next.base === compare.base &&
+      next.target === compare.target &&
+      next.threeDot === compare.threeDot
+    ) {
+      return;
+    }
+    resetPatches();
+    onCompareChange(next.base, next.target, next.baseLabel, next.targetLabel, next.threeDot);
+  };
 
   const matchingFiles = React.useMemo(() => {
     const needle = filter.trim().toLowerCase();
@@ -309,6 +389,7 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
     (selectedPath !== null && loadingPaths.has(selectedPath)) ||
     (selectedPath === null && !allPatches && allLoading);
   const patchError = selectedPath ? errors[selectedPath] : null;
+  const compare = source?.kind === 'compare' ? source : null;
 
   // Scroll the right pane to the file selected in the left pane.
   React.useEffect(() => {
@@ -385,6 +466,37 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
             <div className="full-diff-title" title={title}>{title}</div>
             {subtitle && <div className="full-diff-subtitle">{subtitle}</div>}
           </div>
+          {compare && (
+            <div className="full-diff-compare-controls" role="group" aria-label="Comparison mode">
+              <button
+                type="button"
+                className={`compare-mode${compare.threeDot ? ' is-active' : ''}`}
+                aria-pressed={compare.threeDot}
+                title="Diff against the merge base (PR-style, ...)"
+                onClick={() => changeCompare(withThreeDot(compare, true))}
+              >
+                Branch changes (…)
+              </button>
+              <button
+                type="button"
+                className={`compare-mode${!compare.threeDot ? ' is-active' : ''}`}
+                aria-pressed={!compare.threeDot}
+                title="Direct tree diff (..)"
+                onClick={() => changeCompare(withThreeDot(compare, false))}
+              >
+                Direct diff (..)
+              </button>
+              <button
+                type="button"
+                className="compare-swap"
+                title="Swap comparison direction"
+                aria-label="Swap comparison direction"
+                onClick={() => changeCompare(swapCompare(compare))}
+              >
+                ⇄
+              </button>
+            </div>
+          )}
           {selectedPath && (
             <OpenFileButton repoPath={repoPath} relativePath={selectedPath} />
           )}

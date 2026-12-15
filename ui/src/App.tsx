@@ -342,7 +342,20 @@ export default function App() {
   const [showAllWorkingFiles, setShowAllWorkingFiles] = useState(false);
 
   // Full-size changed-files diff modal (GIT-47), scoped to the active tab.
-  type FullDiffTarget = { kind: 'commit'; hash: string } | { kind: 'working'; staged: boolean };
+  // GIT-75 adds a comparison target that the modal can re-open with a different
+  // direction / dot mode without losing its tab scope. The working variant
+  // keeps the `staged` flag captured when the modal opened (GIT-70).
+  type FullDiffTarget =
+    | { kind: 'commit'; hash: string }
+    | { kind: 'working'; staged: boolean }
+    | {
+        kind: 'compare';
+        base: string;
+        target: string;
+        baseLabel: string;
+        targetLabel: string;
+        threeDot: boolean;
+      };
   const [fullDiff, setFullDiff] = useState<FullDiffTarget | null>(null);
   const [fullDiffFiles, setFullDiffFiles] = useState<FileDiffSummary[]>([]);
   const [fullDiffLoading, setFullDiffLoading] = useState(false);
@@ -1156,6 +1169,56 @@ export default function App() {
     [],
   );
 
+  // GIT-75: open (or re-open, after a swap / dot-mode toggle) a comparison.
+  // The file list is fetched first; patches stay lazy inside the modal.
+  // `fullDiffRequestRef` discards a stale list if the user toggles quickly.
+  const openCompare = useCallback(
+    (
+      base: string,
+      target: string,
+      baseLabel: string,
+      targetLabel: string,
+      threeDot: boolean,
+    ) => {
+      if (!repoPath) return;
+      const requestId = ++fullDiffRequestRef.current;
+      setFullDiff({ kind: 'compare', base, target, baseLabel, targetLabel, threeDot });
+      setFullDiffFiles([]);
+      setFullDiffInitialPath(null);
+      setFullDiffLoading(true);
+      api.getCompareFiles(repoPath, base, target, threeDot)
+        .then((files) => {
+          if (requestId !== fullDiffRequestRef.current) return;
+          setFullDiffFiles(files ?? []);
+          setFullDiffLoading(false);
+        })
+        .catch((error: unknown) => {
+          if (requestId !== fullDiffRequestRef.current) return;
+          setFullDiffFiles([]);
+          setFullDiffLoading(false);
+          pushToast('error', errorMessage(error), errorDetails(error));
+        });
+    },
+    [repoPath, pushToast],
+  );
+
+  // Sidebar branch menu: compare the clicked branch against the current HEAD.
+  const compareWithCurrent = useCallback(
+    (target: string, targetLabel: string) => {
+      openCompare('HEAD', target, snapshot?.head.branch ?? 'HEAD', targetLabel, true);
+    },
+    [openCompare, snapshot?.head.branch],
+  );
+
+  // Timeline: two explicitly chosen commits use a direct (two-dot) diff; the
+  // user can switch to three-dot inside the modal if they want branch style.
+  const compareCommits = useCallback(
+    (base: string, target: string, baseLabel: string, targetLabel: string) => {
+      openCompare(base, target, baseLabel, targetLabel, false);
+    },
+    [openCompare],
+  );
+
   const openWorkingDiff = useCallback(() => {
     if (!repoPath || !status) return;
     fullDiffRequestRef.current += 1;
@@ -1285,25 +1348,39 @@ export default function App() {
       ? (snapshot?.stashes ?? []).find((stash) => stash.hash === fullDiff.hash) ?? null
       : null;
   const fullDiffTitle =
-    fullDiff?.kind === 'commit'
-      ? expandedStash
-        ? `${expandedStash.reference} — ${stashMessage(expandedStash)}`
-        : (() => {
-            const commit = snapshot?.commits.find((entry) => entry.hash === fullDiff.hash);
-            return `${commit?.shortHash ?? fullDiff.hash.slice(0, 7)} — ${commit?.subject ?? 'Commit'}`;
-          })()
-      : 'Working tree changes';
+    fullDiff?.kind === 'compare'
+      ? `${fullDiff.baseLabel} → ${fullDiff.targetLabel}`
+      : fullDiff?.kind === 'commit'
+        ? expandedStash
+          ? `${expandedStash.reference} — ${stashMessage(expandedStash)}`
+          : (() => {
+              const commit = snapshot?.commits.find((entry) => entry.hash === fullDiff.hash);
+              return `${commit?.shortHash ?? fullDiff.hash.slice(0, 7)} — ${commit?.subject ?? 'Commit'}`;
+            })()
+        : 'Working tree changes';
   const fullDiffSubtitle =
-    fullDiff?.kind === 'commit'
-      ? expandedStash
-        ? `Stash ${expandedStash.shortHash}`
-        : `Commit ${fullDiff.hash}`
-      : (repoPath ?? undefined);
+    fullDiff?.kind === 'compare'
+      ? `Compare · ${fullDiff.threeDot ? 'branch changes (…)' : 'direct diff (..)'}`
+      : fullDiff?.kind === 'commit'
+        ? expandedStash
+          ? `Stash ${expandedStash.shortHash}`
+          : `Commit ${fullDiff.hash}`
+        : (repoPath ?? undefined);
   const fullDiffSource: FullDiffSource | null =
     fullDiff && repoPath
       ? fullDiff.kind === 'commit'
         ? { kind: 'commit', repoPath, hash: fullDiff.hash }
-        : { kind: 'working', repoPath, staged: fullDiff.staged }
+        : fullDiff.kind === 'compare'
+          ? {
+              kind: 'compare',
+              repoPath,
+              base: fullDiff.base,
+              target: fullDiff.target,
+              baseLabel: fullDiff.baseLabel,
+              targetLabel: fullDiff.targetLabel,
+              threeDot: fullDiff.threeDot,
+            }
+          : { kind: 'working', repoPath, staged: fullDiff.staged }
       : null;
 
   const focusCommitSearch = useCallback(() => {
@@ -1372,6 +1449,7 @@ export default function App() {
               onCheckout={handleCheckout}
               onNewBranch={handleNewBranch}
               onDelete={handleDelete}
+              onCompareWithCurrent={compareWithCurrent}
               openWorktreePaths={openWorktreePaths}
               onOpenWorktree={handleOpenWorktree}
               onStashApply={handleStashApply}
@@ -1403,6 +1481,7 @@ export default function App() {
               hasMoreCommits={hasMoreCommits}
               loadingMore={loadingMore}
               onLoadMore={handleLoadMore}
+              onCompareCommits={compareCommits}
               onNewBranch={handleNewBranch}
               onNewTag={setTagDialogHash}
               onCheckoutCommit={setCheckoutCommitHash}
@@ -1543,7 +1622,14 @@ export default function App() {
       <ShortcutsOverlay open={shortcutsOpen} onClose={closeShortcuts} hostKind={host.kind} />
       {fullDiff && (
         <FullDiffModal
-          key={`${fullDiff.kind}:${fullDiff.kind === 'commit' ? fullDiff.hash : fullDiff.staged}`}
+          // A comparison keeps one identity while the user toggles the dot
+          // mode or swaps sides: the modal clears its own patch caches for
+          // those changes instead of remounting on every click.
+          key={
+            fullDiff.kind === 'compare'
+              ? `compare:${repoPath ?? ''}`
+              : `${fullDiff.kind}:${fullDiff.kind === 'commit' ? fullDiff.hash : fullDiff.staged}`
+          }
           open
           title={fullDiffTitle}
           subtitle={fullDiffSubtitle}
@@ -1552,6 +1638,7 @@ export default function App() {
           repoPath={repoPath}
           initialPath={fullDiffInitialPath}
           source={fullDiffSource}
+          onCompareChange={openCompare}
           onApplyPatch={handleApplyPatch}
           reloadToken={patchRevision}
           onClose={closeFullDiff}

@@ -280,6 +280,19 @@ export interface DiffHunk {
   lines: DiffLine[];
 }
 
+/**
+ * GIT-75: the five values that identify a comparison shown in FullDiffModal.
+ * These travel as flat camelCase command params on both hosts, not as a nested
+ * opts object.
+ */
+export interface CompareRequest {
+  base: string;
+  target: string;
+  baseLabel: string;
+  targetLabel: string;
+  threeDot: boolean;
+}
+
 /** Lightweight changed-file metadata: no hunks are generated or transferred. */
 export interface FileDiffSummary {
   path: string;
