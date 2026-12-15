@@ -430,6 +430,78 @@ const NO_NEWLINE = '\\ No newline at end of file';
   );
 }
 
+// Round 2: a converted context line that was the last line on its side keeps
+// its end-of-file marker. Unstaging line 1 of an added file "hello\nworld"
+// (no trailing newline) leaves " world" as a final context line.
+{
+  const added = file('new.txt', 'added', [
+    hunk('@@ -0,0 +1,2 @@', [
+      line('addition', 'hello', null, 1),
+      line('addition', 'world', null, 2, true),
+    ]),
+  ]);
+  assert.equal(
+    buildLineSelectionPatch(added, added.hunks[0], new Set([0]), true),
+    patchText([
+      'diff --git a/new.txt b/new.txt',
+      '--- a/new.txt',
+      '+++ b/new.txt',
+      '@@ -1,1 +1,2 @@',
+      '+hello',
+      ' world',
+      NO_NEWLINE,
+    ]),
+  );
+}
+
+// Round 2: staging the first deletion of a modified file whose tail had no
+// newline keeps the marker on the converted " line2" context line.
+{
+  const modified = file('m.txt', 'modified', [
+    hunk('@@ -1,2 +1,2 @@', [
+      line('deletion', 'line1', 1),
+      line('deletion', 'line2', 2, null, true),
+      line('addition', 'LINE1', null, 1),
+      line('addition', 'LINE2', null, 2, true),
+    ]),
+  ]);
+  assert.equal(
+    buildLineSelectionPatch(modified, modified.hunks[0], new Set([0]), false),
+    patchText([
+      'diff --git a/m.txt b/m.txt',
+      '--- a/m.txt',
+      '+++ b/m.txt',
+      '@@ -1,2 +1,1 @@',
+      '-line1',
+      ' line2',
+      NO_NEWLINE,
+    ]),
+  );
+}
+
+// Round 2: staging the first deletion of a deleted file whose tail had no
+// newline keeps the marker on the converted " two" context line.
+{
+  const deleted = file('gone.txt', 'deleted', [
+    hunk('@@ -1,2 +0,0 @@', [
+      line('deletion', 'one', 1),
+      line('deletion', 'two', 2, null, true),
+    ]),
+  ]);
+  assert.equal(
+    buildLineSelectionPatch(deleted, deleted.hunks[0], new Set([0]), false),
+    patchText([
+      'diff --git a/gone.txt b/gone.txt',
+      '--- a/gone.txt',
+      '+++ b/gone.txt',
+      '@@ -1,2 +1,1 @@',
+      '-one',
+      ' two',
+      NO_NEWLINE,
+    ]),
+  );
+}
+
 // Regression: paths with characters that are ambiguous in a patch header are
 // C-quoted on both the diff --git and ---/+++ lines.
 {
