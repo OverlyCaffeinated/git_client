@@ -29,6 +29,7 @@ ui/tests/.commitMenu.test.cjs
 ui/tests/.stashes.test.cjs
 ui/tests/.patchBuilder.test.cjs
 ui/tests/.interactiveRebase.test.cjs
+ui/tests/.paneLayout.test.cjs
 
 # VS Code extension build output (generated from ui/dist-vscode)
 vscode-ext/dist/

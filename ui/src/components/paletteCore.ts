@@ -48,7 +48,9 @@ export type PaletteAction =
         | 'shortcuts'
         | 'showChanges'
         | 'showInspector'
-        | 'openFullDiff';
+        | 'openFullDiff'
+        | 'toggleLeftSidebar'
+        | 'toggleRightSidebar';
     }
   | { type: 'setScope'; scope: HistoryScope }
   | { type: 'interactiveRebase' }
@@ -312,6 +314,9 @@ export interface PaletteState {
   detached?: boolean;
   /** A merge/rebase/cherry-pick/revert is already in progress (GIT-84). */
   operation?: boolean;
+  /** Current sidebar visibility, used to label the toggle commands (GIT-81). */
+  leftVisible?: boolean;
+  rightVisible?: boolean;
 }
 
 /** Capabilities that exist in some hosts but not in the core command set. */
@@ -368,6 +373,8 @@ export function buildCommands(input: PaletteBuildInput): PaletteCommand[] {
   const hasRepo = !!snapshot?.path;
   const busy = !!state.loading || !!state.syncing;
   const branchBlocked = !!state.unborn || !!state.detached;
+  const leftVisible = state.leftVisible !== false;
+  const rightVisible = state.rightVisible !== false;
 
   const push = (command: PaletteCommand) => commands.push(command);
 
@@ -462,6 +469,26 @@ export function buildCommands(input: PaletteBuildInput): PaletteCommand[] {
     keywords: ['view', 'commit'],
     disabled: !hasRepo,
     action: { type: 'showInspector' },
+  });
+  push({
+    id: 'action:toggleLeftSidebar',
+    category: 'action',
+    label: `${leftVisible ? 'Hide' : 'Show'} left sidebar`,
+    detail: 'Branches, tags, stashes and worktrees pane',
+    shortcut: isShortcutEnabled(hostKind, 'toggleLeftSidebar') ? `${mod}[` : undefined,
+    keywords: ['panel', 'pane', 'sidebar', 'branches', 'inspector', 'changes', 'layout'],
+    disabled: !hasRepo,
+    action: { type: 'toggleLeftSidebar' },
+  });
+  push({
+    id: 'action:toggleRightSidebar',
+    category: 'action',
+    label: `${rightVisible ? 'Hide' : 'Show'} right sidebar`,
+    detail: 'Inspector and Changes pane',
+    shortcut: isShortcutEnabled(hostKind, 'toggleRightSidebar') ? `${mod}]` : undefined,
+    keywords: ['panel', 'pane', 'sidebar', 'branches', 'inspector', 'changes', 'layout'],
+    disabled: !hasRepo,
+    action: { type: 'toggleRightSidebar' },
   });
   push({
     id: 'action:openFullDiff',
