@@ -485,10 +485,11 @@ mod tests {
         merge.write("file.txt", b"base\n");
         merge.git(&["add", "-A"]);
         merge.git(&["commit", "-q", "-m", "base"]);
+        let merge_default = merge.default_branch();
         merge.git(&["checkout", "-q", "-b", "feature"]);
         merge.write("file.txt", b"theirs\n");
         merge.git(&["commit", "-qam", "theirs"]);
-        merge.git(&["checkout", "-q", "main"]);
+        merge.git(&["checkout", "-q", &merge_default]);
         merge.write("file.txt", b"ours\n");
         merge.git(&["commit", "-qam", "ours"]);
         assert_eq!(merge.repo.current_operation().expect("operation"), None);
@@ -505,10 +506,11 @@ mod tests {
         pick.write("file.txt", b"base\n");
         pick.git(&["add", "-A"]);
         pick.git(&["commit", "-q", "-m", "base"]);
+        let pick_default = pick.default_branch();
         pick.git(&["checkout", "-q", "-b", "feature"]);
         pick.write("file.txt", b"theirs\n");
         pick.git(&["commit", "-qam", "theirs"]);
-        pick.git(&["checkout", "-q", "main"]);
+        pick.git(&["checkout", "-q", &pick_default]);
         pick.write("file.txt", b"ours\n");
         pick.git(&["commit", "-qam", "ours"]);
         pick.git_allow_fail(&["cherry-pick", "feature"]);
@@ -542,10 +544,11 @@ mod tests {
         t.write("file.txt", b"base\n");
         t.git(&["add", "-A"]);
         t.git(&["commit", "-q", "-m", "base"]);
+        let default_branch = t.default_branch();
         t.git(&["checkout", "-q", "-b", "feature"]);
         t.write("file.txt", b"theirs\n");
         t.git(&["commit", "-qam", "theirs"]);
-        t.git(&["checkout", "-q", "main"]);
+        t.git(&["checkout", "-q", &default_branch]);
         t.write("file.txt", b"ours\n");
         t.git(&["commit", "-qam", "ours"]);
 
