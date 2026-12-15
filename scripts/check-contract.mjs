@@ -212,6 +212,9 @@ for (const [method, key] of [
   ['get_commit_file_diff', 'oldPath'],
   ['get_working_file_diff', 'filePath'],
   ['get_working_file_diff', 'oldPath'],
+  // GIT-69: discard keeps tracked restores and untracked deletions separate.
+  ['discard_files', 'trackedPaths'],
+  ['discard_files', 'untrackedPaths'],
 ]) {
   if (!ui.get(method)?.params.has(key)) fail(`${method}: UI does not send camelCase key '${key}'`);
   if (!tauri.get(method)?.has(key)) fail(`${method}: Tauri does not accept camelCase key '${key}'`);
@@ -308,6 +311,15 @@ requireFields(
 );
 if (!hasCamelCaseSerde(sources.model, 'FileDiffSummary')) {
   fail('FileDiffSummary (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]');
+}
+
+// GIT-69: the UI pairs the two discard buckets explicitly. They travel as flat
+// camelCase params (checked above), never as a nested opts object.
+const discardTs = block(sources.types, 'export interface DiscardOptions {');
+for (const key of ['trackedPaths', 'untrackedPaths']) {
+  if (!new RegExp(`^\\s*${key}\\s*:`, 'm').test(discardTs)) {
+    fail(`DiscardOptions (ui/src/types.ts) is missing field '${key}'`);
+  }
 }
 requireFields(
   sources.types,

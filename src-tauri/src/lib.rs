@@ -93,6 +93,7 @@ pub fn run() {
             commands::push_remote,
             commands::stage_files,
             commands::unstage_files,
+            commands::discard_files,
             commands::stage_all,
             commands::unstage_all,
             commands::commit,

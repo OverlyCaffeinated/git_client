@@ -184,8 +184,20 @@ history/ref/sync mutations return `void` and the UI performs a single scoped
 `get_working_file_diff(path, staged, filePath, oldPath)`,
 `checkout_branch(path, name)`, `create_branch(path, opts)`,
 `delete_branch(path, name, force, delete_remote)`, `stage_files(path, paths)`,
-`unstage_files(path, paths)`, `stage_all(path)`, `unstage_all(path)`,
-`commit(path, opts)`, `head_label(path)`.
+`unstage_files(path, paths)`, `discard_files(path, trackedPaths, untrackedPaths)`,
+`stage_all(path)`, `unstage_all(path)`, `commit(path, opts)`, `head_label(path)`.
+
+`discard_files` (GIT-69) restores tracked work-tree changes with
+`git --literal-pathspecs restore --worktree -- <trackedPaths>` and deletes the
+`untrackedPaths` from disk. The two lists are explicit: before touching the
+filesystem every untracked candidate is re-verified as `??` via
+`git --literal-pathspecs status --porcelain=v1 -z --untracked-files=normal -- <path>`.
+Absolute paths, `..`, `.git` components and symlinked parent directories are
+rejected; the untracked symlink itself is unlinked with `fs::remove_file`
+(never followed), while a collapsed untracked `dir/` is removed with
+`remove_dir_all` only after `symlink_metadata` confirms a real directory inside
+the repo root. Like staging, it returns `WorkingTreeStatus` and refreshes
+`WatcherState` via `blocking_with_clean`.
 
 `opts` on `open_repository`/`get_snapshot` is an optional `SnapshotOptions`
 object; an omitted or JSON `null` value keeps the old defaults
@@ -267,7 +279,7 @@ Also export `openRepository`, `validatePath`, `getCommitDiff`,
 `getCommitFiles`, `getCommitFileDiff`, `getWorkingDiff`, `getWorkingFileDiff`,
 `getHistoryPage`, `getCommitDetail`, `getBranchDeleteInfo`,
 `checkoutBranch`, `createBranch`, `deleteBranch`, `stageFiles`, `unstageFiles`,
-`stageAll`, `unstageAll`, `commitChanges`, `headLabel`.
+`discardFiles`, `stageAll`, `unstageAll`, `commitChanges`, `headLabel`.
 
 `store.ts` (Worker D) exports a small React context/hook:
 ```ts
@@ -293,7 +305,7 @@ Components (props fixed so owners stay independent):
 - `Timeline` + `GraphCanvas` (E): `{ snapshot: RepoSnapshot; layout: GraphLayout; selectedHash: string|null; onSelect(hash:string):void }`
 - `Inspector` (E): `{ snapshot: RepoSnapshot; hash: string|null; onSelect(hash:string):void }`
 - `DiffView` (E): `{ files: FileDiff[]; loading: boolean }` — reusable for commits and working tree.
-- `StagingPanel` (F): `{ snapshot: RepoSnapshot; onStage(paths:string[]):void; onUnstage(paths:string[]):void; onStageAll():void; onUnstageAll():void; onSelectFile(path:string,staged:boolean,oldPath:string|null):void }`
+- `StagingPanel` (F): `{ snapshot: RepoSnapshot; onStage(paths:string[]):void; onUnstage(paths:string[]):void; onDiscard(paths:string[]):void; onDiscardAll():void; onStageAll():void; onUnstageAll():void; onSelectFile(path:string,staged:boolean,oldPath:string|null):void }`. Discard is offered only on unstaged/untracked rows and always goes through a `ConfirmDialog` in `App`.
 - `CommitComposer` (F): `{ stagedCount: number; identityOk: boolean; onCommit(summary:string, description:string):void }`
 - `EmptyState`, `ErrorToasts`, `ShortcutsOverlay`, `useShortcuts` (F).
 
@@ -371,7 +383,7 @@ pushRemote(path: string): Promise<void>   // invoke('push_remote', { path })
 - **`git-core`** is UI- and host-agnostic. It owns `GitRepo`, every view model,
   `GitError`, and — since GIT-53 — the shared watcher lifecycle
   (`git_core::WatcherState`, re-exported from `git-core/src/lib.rs`).
-- **Desktop host:** `src-tauri` registers the 25 commands below with Tauri and
+- **Desktop host:** `src-tauri` registers the 26 commands below with Tauri and
   manages one `git_core::WatcherState` via `State`. The UI calls them through
   `@tauri-apps/api/core`'s `invoke`.
 - **VS Code host (planned):** a long-lived `git-rpc` process speaks the
@@ -450,7 +462,7 @@ spec: no `jsonrpc` version field, no `error.code`/`error.message` object, no
 notifications, and no batch requests. See `docs/adr/0002-dual-host-vscode.md`
 for the decision and rationale.
 
-### Command registry (all 25, names and params from `ui/src/api.ts`)
+### Command registry (all 26, names and params from `ui/src/api.ts`)
 
 | `method` | JS export (`ui/src/api.ts`) | `params` keys (camelCase) | `result` |
 | --- | --- | --- | --- |
@@ -475,6 +487,7 @@ for the decision and rationale.
 | `push_remote` | `pushRemote` | `path` | `void` |
 | `stage_files` | `stageFiles` | `path`, `paths` | `WorkingTreeStatus` |
 | `unstage_files` | `unstageFiles` | `path`, `paths` | `WorkingTreeStatus` |
+| `discard_files` | `discardFiles` | `path`, `trackedPaths`, `untrackedPaths` | `WorkingTreeStatus` |
 | `stage_all` | `stageAll` | `path` | `WorkingTreeStatus` |
 | `unstage_all` | `unstageAll` | `path` | `WorkingTreeStatus` |
 | `commit` | `commitChanges` | `path`, `opts` | `void` |
@@ -499,6 +512,12 @@ interface FileDiffSummary {
   isBinary: boolean;
 }
 ```
+
+`discardFiles(path, trackedPaths, untrackedPaths)` passes two flat string
+arrays (not a nested `opts` object). `trackedPaths` entries are restored from
+the index with literal pathspecs; `untrackedPaths` entries are re-checked as
+`??` and only then removed, with strict repo-root containment. The UI's
+`DiscardOptions` interface mirrors the pairing but is not a wire object.
 
 Note the one intentional name mismatch: the Rust command and wire method are
 `commit`, while the JS export is `commitChanges` to avoid shadowing. Unknown

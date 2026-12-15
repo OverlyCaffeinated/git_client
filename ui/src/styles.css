@@ -810,6 +810,10 @@ body.is-resizing * {
 }
 .row-action:hover { background: var(--bg-elevated); color: var(--accent); }
 .row-action--danger:hover { color: var(--red); background: var(--red-soft); }
+/* Staging rows keep the destructive action visible for touch/keyboard users,
+ * including while the row has focus; hover/focus styling comes from the shared
+ * .row-action rules above. */
+.staging-row .row-actions { opacity: 1; }
 
 .context-menu {
   position: fixed;
@@ -1233,6 +1237,8 @@ body.is-resizing * {
 .modal-message p { margin: 0 0 8px; }
 .modal-message p:last-child { margin-bottom: 0; }
 .modal-message strong { color: var(--text); font-family: var(--mono); }
+.modal-message ul { margin: 0 0 8px; padding-left: 18px; max-height: 120px; overflow: auto; }
+.modal-message li { margin: 0 0 2px; font-family: var(--mono); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
 .shortcuts-list { display: grid; grid-template-columns: auto 1fr; gap: 8px 18px; font-size: 12px; }
 .shortcut-key {
