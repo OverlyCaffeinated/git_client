@@ -32,6 +32,7 @@ import { TabBar } from './components/TabBar';
 import { ErrorToasts } from './components/ErrorToasts';
 import { ShortcutsOverlay } from './components/ShortcutsOverlay';
 import { BranchNameDialog } from './components/BranchNameDialog';
+import { StashDialog } from './components/StashDialog';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { FullDiffModal, type FullDiffSource } from './components/FullDiffModal';
 import { useShortcuts } from './hooks/useShortcuts';
@@ -286,6 +287,10 @@ export default function App() {
   const [focusCommitSummary, setFocusCommitSummary] = useState(false);
   const [branchDialogOpen, setBranchDialogOpen] = useState(false);
   const [branchStartPoint, setBranchStartPoint] = useState<string | null | undefined>(undefined);
+  // GIT-72: create-stash dialog and the confirmed drop target are per-tab UI
+  // state; switching repositories must never act on a stale stash selector.
+  const [stashDialogOpen, setStashDialogOpen] = useState(false);
+  const [stashDropReference, setStashDropReference] = useState<string | null>(null);
   const [deleteDialog, setDeleteDialog] = useState<DeleteDialogState | null>(null);
   // Destructive discards are always confirmed; the two buckets are derived
   // from the displayed status before the dialog opens (GIT-69).
@@ -437,6 +442,8 @@ export default function App() {
     setSelectedPatchLoading(false);
     setBranchDialogOpen(false);
     setBranchStartPoint(undefined);
+    setStashDialogOpen(false);
+    setStashDropReference(null);
     setDeleteDialog(null);
     setDiscardDialog(null);
     setFocusCommitSummary(false);
@@ -733,6 +740,46 @@ export default function App() {
     [repoPath, activeTabId, hasConflicts, statusLoading, runMutation],
   );
 
+  // GIT-72: each stash mutation goes through runMutation, so the watcher is
+  // refreshed by the host and exactly one scoped snapshot reload follows it.
+  const handleOpenStash = useCallback(() => setStashDialogOpen(true), []);
+
+  const handleStashConfirm = useCallback(
+    (message: string | null, includeUntracked: boolean) => {
+      setStashDialogOpen(false);
+      void runMutation(
+        (path) => api.stashPush(path, message, includeUntracked),
+        'Stash created.',
+      );
+    },
+    [runMutation],
+  );
+
+  const handleStashApply = useCallback(
+    (reference: string) => {
+      void runMutation((path) => api.stashApply(path, reference), 'Stash applied.');
+    },
+    [runMutation],
+  );
+
+  const handleStashPop = useCallback(
+    (reference: string) => {
+      void runMutation((path) => api.stashPop(path, reference), 'Stash popped.');
+    },
+    [runMutation],
+  );
+
+  const handleStashDrop = useCallback((reference: string) => {
+    setStashDropReference(reference);
+  }, []);
+
+  const handleStashDropConfirm = useCallback(() => {
+    const reference = stashDropReference;
+    setStashDropReference(null);
+    if (!reference) return;
+    void runMutation((path) => api.stashDrop(path, reference), 'Stash dropped.');
+  }, [stashDropReference, runMutation]);
+
   // Every remote sync captures its originating tab and path before the IPC
   // call, then refreshes that same tab after success. Switching tabs mid-flight
   // therefore cannot retarget a response to a different repository.
@@ -995,12 +1042,16 @@ export default function App() {
       setDiscardDialog(null);
     } else if (deleteDialog) {
       setDeleteDialog(null);
+    } else if (stashDropReference) {
+      setStashDropReference(null);
+    } else if (stashDialogOpen) {
+      setStashDialogOpen(false);
     } else if (branchDialogOpen) {
       setBranchDialogOpen(false);
     } else {
       setShortcutsOpen(false);
     }
-  }, [fullDiff, closeFullDiff, discardDialog, deleteDialog, branchDialogOpen]);
+  }, [fullDiff, closeFullDiff, discardDialog, deleteDialog, stashDropReference, stashDialogOpen, branchDialogOpen]);
 
   // Background shortcuts must not fire behind an open modal or shortcuts overlay.
   // Esc stays active via handleEscape so the dialog can always be dismissed.
@@ -1009,6 +1060,8 @@ export default function App() {
     branchDialogOpen ||
     deleteDialog !== null ||
     discardDialog !== null ||
+    stashDropReference !== null ||
+    stashDialogOpen ||
     fullDiff !== null;
 
   const fullDiffTitle =
@@ -1087,6 +1140,9 @@ export default function App() {
               onDelete={handleDelete}
               openWorktreePaths={openWorktreePaths}
               onOpenWorktree={handleOpenWorktree}
+              onStashApply={handleStashApply}
+              onStashPop={handleStashPop}
+              onStashDrop={handleStashDrop}
             />
           </aside>
 
@@ -1177,6 +1233,7 @@ export default function App() {
                     onDiscardAll={handleDiscardAll}
                     onStageAll={handleStageAll}
                     onUnstageAll={handleUnstageAll}
+                    onStash={handleOpenStash}
                     onSelectFile={handleSelectFile}
                   />
                   <CommitComposer
@@ -1237,6 +1294,29 @@ export default function App() {
           onConfirm={handleCreateBranch}
           onCancel={() => setBranchDialogOpen(false)}
         />
+      )}
+
+      {stashDialogOpen && (
+        <StashDialog
+          open
+          onConfirm={handleStashConfirm}
+          onCancel={() => setStashDialogOpen(false)}
+        />
+      )}
+
+      {stashDropReference && (
+        <ConfirmDialog
+          open
+          danger
+          title="Drop stash?"
+          confirmLabel="Drop stash"
+          onConfirm={handleStashDropConfirm}
+          onCancel={() => setStashDropReference(null)}
+        >
+          <p>
+            Permanently delete <strong>{stashDropReference}</strong>? This cannot be undone.
+          </p>
+        </ConfirmDialog>
       )}
 
       {deleteDialog && (

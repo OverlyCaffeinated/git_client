@@ -268,6 +268,29 @@ pub struct WorktreeInfo {
     pub is_prunable: bool,
 }
 
+/// One entry from `git stash list --format=...` (GIT-72).
+///
+/// Mirrored field-for-field in `ui/src/types.ts`; both hosts receive it on
+/// `RepoSnapshot` without a dedicated RPC command.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StashEntry {
+    /// Zero-based index (`0` for `stash@{0}`).
+    pub index: usize,
+    /// Ref selector (`stash@{0}`).
+    pub reference: String,
+    /// Full commit OID of the stash commit.
+    pub hash: String,
+    /// Shortened OID.
+    pub short_hash: String,
+    /// Stash message / subject.
+    pub message: String,
+    /// Branch name parsed from the reflog entry if available.
+    pub branch: Option<String>,
+    /// Unix timestamp in milliseconds.
+    pub timestamp: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoSnapshot {
@@ -282,6 +305,9 @@ pub struct RepoSnapshot {
     pub tags: Vec<TagInfo>,
     /// Linked worktrees of this repository, main worktree first (GIT-68).
     pub worktrees: Vec<WorktreeInfo>,
+    /// Stash entries, newest first (`stash@{0}`), loaded from the reflog
+    /// metadata only (GIT-72). Present on status-free snapshots too.
+    pub stashes: Vec<StashEntry>,
     /// `None` when the snapshot skipped the working-tree scan (`includeStatus:
     /// false`); the UI then loads it asynchronously via `get_status`.
     pub status: Option<WorkingTreeStatus>,

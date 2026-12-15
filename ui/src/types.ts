@@ -203,6 +203,24 @@ export interface WorktreeInfo {
   isPrunable: boolean;
 }
 
+/** One entry from `git stash list` (GIT-72), newest first. */
+export interface StashEntry {
+  /** Zero-based index (`0` for `stash@{0}`). */
+  index: number;
+  /** Ref selector (`stash@{0}`). */
+  reference: string;
+  /** Full commit OID of the stash commit. */
+  hash: string;
+  /** Shortened OID. */
+  shortHash: string;
+  /** Stash message / subject. */
+  message: string;
+  /** Branch name parsed from the reflog entry if available. */
+  branch: string | null;
+  /** Unix timestamp in milliseconds. */
+  timestamp: number;
+}
+
 export interface RepoSnapshot {
   path: string;
   root: string;
@@ -215,6 +233,8 @@ export interface RepoSnapshot {
   tags: TagInfo[];
   /** Linked worktrees, main first; travels on every snapshot (GIT-68). */
   worktrees: WorktreeInfo[];
+  /** Stashes, newest first; reflog metadata travels on every snapshot (GIT-72). */
+  stashes: StashEntry[];
   /** Null when the snapshot skipped the scan (`includeStatus: false`); it is
    * filled in right after paint by `getStatus`. */
   status: WorkingTreeStatus | null;
