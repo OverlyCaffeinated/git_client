@@ -24,6 +24,8 @@ export type ShortcutId =
   | 'navigateDown'
   | 'search'
   | 'toggleShortcuts'
+  | 'toggleLeftSidebar'
+  | 'toggleRightSidebar'
   | 'palette'
   | 'paletteFallback'
   | 'escape';
@@ -41,6 +43,8 @@ export const SHORTCUT_IDS: readonly ShortcutId[] = [
   'navigateDown',
   'search',
   'toggleShortcuts',
+  'toggleLeftSidebar',
+  'toggleRightSidebar',
   'palette',
   'paletteFallback',
   'escape',
@@ -123,4 +127,28 @@ export function isPaletteShortcut(
   return !mod && !otherMod && !event.shiftKey && !!event.altKey && altKeyK
     ? isShortcutEnabled(hostKind, 'paletteFallback')
     : false;
+}
+
+/**
+ * Mod+[ / Mod+] toggle the sidebars (GIT-81). Unlike Mod+B (already bound to
+ * newBranch in Tauri and owned by the workbench in VS Code), these brackets
+ * reach the webview in both hosts, so both shortcuts stay enabled everywhere.
+ * The exact `event.key` is required: Shift/Alt alter the produced character on
+ * many layouts and must never trigger a layout toggle.
+ */
+export function isPaneToggleShortcut(
+  event: KeyState,
+  hostKind: ShortcutHostKind,
+  isMac = detectMacPlatform(),
+): 'toggleLeftSidebar' | 'toggleRightSidebar' | null {
+  const mod = isMac ? !!event.metaKey : !!event.ctrlKey;
+  const otherMod = isMac ? !!event.ctrlKey : !!event.metaKey;
+  if (!mod || otherMod || event.shiftKey || event.altKey) return null;
+  if (event.key === '[' && isShortcutEnabled(hostKind, 'toggleLeftSidebar')) {
+    return 'toggleLeftSidebar';
+  }
+  if (event.key === ']' && isShortcutEnabled(hostKind, 'toggleRightSidebar')) {
+    return 'toggleRightSidebar';
+  }
+  return null;
 }
