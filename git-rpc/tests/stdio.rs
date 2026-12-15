@@ -812,3 +812,237 @@ fn discard_files_handles_odd_filenames_over_stdio() {
         assert!(!repo.path.join(name).exists(), "untracked {name:?} survives");
     }
 }
+
+/* GIT-74: commit-level actions over the shared NDJSON contract. */
+
+fn status_has(status: &Value, bucket: &str, path: &str) -> bool {
+    status[bucket]
+        .as_array()
+        .is_some_and(|entries| entries.iter().any(|entry| entry["path"] == path))
+}
+
+#[test]
+fn checkout_commit_detaches_head_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    let first = commit_with_message(&repo, "a.txt", "first");
+    commit_with_message(&repo, "b.txt", "second");
+
+    let result = assert_ok(&client.send(
+        "checkout_commit",
+        json!({ "path": path, "hash": first.clone() }),
+    ));
+    assert_eq!(result, Value::Null, "mutations return void");
+
+    let snapshot = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
+    assert_eq!(snapshot["head"]["detached"], true);
+    assert_eq!(snapshot["head"]["commitHash"], first);
+    assert_eq!(snapshot["head"]["branch"], Value::Null);
+    assert!(!repo.path.join("b.txt").exists());
+
+    let bad = client.send(
+        "checkout_commit",
+        json!({ "path": path, "hash": "no-such-commit" }),
+    );
+    assert_eq!(bad["ok"], false);
+    assert_eq!(bad["error"]["kind"], "branchNotFound");
+}
+
+#[test]
+fn create_tag_lightweight_and_annotated_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    let hash = commit_with_message(&repo, "a.txt", "base");
+
+    let result = assert_ok(&client.send(
+        "create_tag",
+        json!({ "path": path, "name": "v-light", "target": hash.clone(), "message": Value::Null }),
+    ));
+    assert_eq!(result, Value::Null);
+    let result = assert_ok(&client.send(
+        "create_tag",
+        json!({
+            "path": path,
+            "name": "v-ann",
+            "target": hash.clone(),
+            "message": "release one",
+        }),
+    ));
+    assert_eq!(result, Value::Null);
+
+    let snapshot = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
+    let tags = snapshot["tags"].as_array().expect("tags array");
+    assert_eq!(tags.len(), 2);
+    let light = tags.iter().find(|tag| tag["name"] == "v-light").expect("v-light");
+    assert_eq!(light["annotated"], false);
+    assert_eq!(light["targetHash"], hash);
+    let annotated = tags.iter().find(|tag| tag["name"] == "v-ann").expect("v-ann");
+    assert_eq!(annotated["annotated"], true);
+    assert_eq!(annotated["targetHash"], hash);
+
+    let bad_name = client.send(
+        "create_tag",
+        json!({ "path": path, "name": "bad name", "target": hash, "message": Value::Null }),
+    );
+    assert_eq!(bad_name["ok"], false);
+    assert_eq!(bad_name["error"]["kind"], "other");
+    let bad_target = client.send(
+        "create_tag",
+        json!({ "path": path, "name": "v-missing", "target": "no-such-commit", "message": null }),
+    );
+    assert_eq!(bad_target["ok"], false);
+    assert_eq!(bad_target["error"]["kind"], "branchNotFound");
+}
+
+#[test]
+fn cherry_pick_applies_and_reports_conflicts_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    commit_with_message(&repo, "base.txt", "base");
+    git(&repo.path, &["checkout", "-q", "-b", "feature"]);
+    let tip = commit_with_message(&repo, "feature.txt", "feature");
+    git(&repo.path, &["checkout", "-q", "main"]);
+
+    let result = assert_ok(&client.send("cherry_pick", json!({ "path": path, "hash": tip })));
+    assert_eq!(result, Value::Null);
+    assert!(repo.path.join("feature.txt").exists());
+    assert_eq!(git(&repo.path, &["log", "-1", "--format=%s"]), "feature");
+
+    // A conflicting cherry-pick stops mid-sequence with a Conflict error.
+    let conflict = TempRepo::new();
+    let mut conflict_client = RpcClient::spawn();
+    let conflict_path = conflict.path();
+    conflict.write("file.txt", "base\n");
+    git(&conflict.path, &["add", "-A"]);
+    git(&conflict.path, &["commit", "-q", "-m", "base"]);
+    git(&conflict.path, &["checkout", "-q", "-b", "other"]);
+    conflict.write("file.txt", "other\n");
+    git(&conflict.path, &["commit", "-qam", "other"]);
+    let other = git(&conflict.path, &["rev-parse", "HEAD"]);
+    git(&conflict.path, &["checkout", "-q", "main"]);
+    conflict.write("file.txt", "main\n");
+    git(&conflict.path, &["commit", "-qam", "main"]);
+
+    let response = conflict_client.send(
+        "cherry_pick",
+        json!({ "path": conflict_path, "hash": other }),
+    );
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["error"]["kind"], "conflict");
+    assert!(response["error"]["message"]
+        .as_str()
+        .expect("message")
+        .to_lowercase()
+        .contains("resolve"));
+    git(&conflict.path, &["cherry-pick", "--abort"]);
+}
+
+#[test]
+fn revert_commit_creates_an_inverse_commit_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    commit_with_message(&repo, "a.txt", "a");
+    let second = commit_with_message(&repo, "b.txt", "b");
+
+    let result = assert_ok(&client.send(
+        "revert_commit",
+        json!({ "path": path, "hash": second.clone() }),
+    ));
+    assert_eq!(result, Value::Null);
+    assert!(!repo.path.join("b.txt").exists());
+    assert!(git(&repo.path, &["log", "-1", "--format=%s"]).contains("Revert"));
+
+    // A merge commit cannot be reverted without choosing a parent.
+    let merge_repo = TempRepo::new();
+    merge_repo.write("base.txt", "base\n");
+    git(&merge_repo.path, &["add", "-A"]);
+    git(&merge_repo.path, &["commit", "-q", "-m", "base"]);
+    git(&merge_repo.path, &["checkout", "-q", "-b", "topic"]);
+    merge_repo.write("topic.txt", "topic\n");
+    git(&merge_repo.path, &["add", "-A"]);
+    git(&merge_repo.path, &["commit", "-q", "-m", "topic"]);
+    git(&merge_repo.path, &["checkout", "-q", "main"]);
+    merge_repo.write("main.txt", "main\n");
+    git(&merge_repo.path, &["add", "-A"]);
+    git(&merge_repo.path, &["commit", "-q", "-m", "main"]);
+    git(
+        &merge_repo.path,
+        &["merge", "-q", "--no-ff", "topic", "-m", "merge topic"],
+    );
+    let merge = git(&merge_repo.path, &["rev-parse", "HEAD"]);
+    let response = client.send(
+        "revert_commit",
+        json!({ "path": merge_repo.path(), "hash": merge }),
+    );
+    assert_eq!(response["ok"], false);
+    assert!(response["error"]["message"]
+        .as_str()
+        .expect("message")
+        .contains("parent"));
+}
+
+#[test]
+fn reset_branch_soft_mixed_and_hard_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    repo.write("file.txt", "A\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "A"]);
+    let first = git(&repo.path, &["rev-parse", "HEAD"]);
+    repo.write("file.txt", "B\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "B"]);
+
+    // A dirty tracked edit plus a staged new file separates all three modes.
+    // Only the new file is staged: file.txt stays unstaged so `--soft` still
+    // shows a work-tree change after HEAD moves.
+    repo.write("file.txt", "dirty\n");
+    repo.write("staged.txt", "new\n");
+    git(&repo.path, &["add", "staged.txt"]);
+
+    let result = assert_ok(&client.send(
+        "reset_branch",
+        json!({ "path": path, "hash": first.clone(), "mode": "soft" }),
+    ));
+    assert_eq!(result, Value::Null);
+    let soft = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
+    assert_eq!(soft["head"]["commitHash"], first);
+    assert_eq!(status_has(&soft["status"], "staged", "file.txt"), true);
+    assert_eq!(status_has(&soft["status"], "staged", "staged.txt"), true);
+    assert_eq!(status_has(&soft["status"], "unstaged", "file.txt"), true);
+
+    assert_ok(&client.send(
+        "reset_branch",
+        json!({ "path": path, "hash": first.clone(), "mode": "mixed" }),
+    ));
+    let mixed = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
+    assert_eq!(mixed["status"]["staged"].as_array().map(Vec::len), Some(0));
+    assert_eq!(status_has(&mixed["status"], "unstaged", "file.txt"), true);
+    assert_eq!(status_has(&mixed["status"], "untracked", "staged.txt"), true);
+
+    assert_ok(&client.send(
+        "reset_branch",
+        json!({ "path": path, "hash": first.clone(), "mode": "hard" }),
+    ));
+    let hard = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
+    assert_eq!(hard["status"]["staged"].as_array().map(Vec::len), Some(0));
+    assert_eq!(hard["status"]["unstaged"].as_array().map(Vec::len), Some(0));
+    assert_eq!(
+        std::fs::read_to_string(repo.path.join("file.txt")).expect("restored file"),
+        "A\n"
+    );
+    assert!(repo.path.join("staged.txt").exists(), "untracked files survive");
+
+    let bad_mode = client.send(
+        "reset_branch",
+        json!({ "path": path, "hash": first, "mode": "sideways" }),
+    );
+    assert_eq!(bad_mode["ok"], false);
+    assert_eq!(bad_mode["error"]["kind"], "other");
+}

@@ -1,6 +1,7 @@
 import * as React from 'react';
 import type { CommitSummary, GraphLayout, HistoryScope, RepoSnapshot } from '../types';
 import { GraphCanvas, GRAPH_ROW_HEIGHT, graphContentWidth } from './GraphCanvas';
+import { clampCommitMenuPosition, copyCommitText } from './commitMenu';
 import { computeWindowBounds } from './graphWindow';
 
 export interface TimelineProps {
@@ -14,6 +15,22 @@ export interface TimelineProps {
   hasMoreCommits?: boolean;
   loadingMore?: boolean;
   onLoadMore?(): void;
+  /** GIT-74: right-click commit actions. The host owns mutations/dialogs. */
+  onNewBranch?(startPoint?: string | null): void;
+  onNewTag?(hash: string): void;
+  onCheckoutCommit?(hash: string): void;
+  onCherryPick?(hash: string): void;
+  onRevertCommit?(hash: string): void;
+  onReset?(hash: string): void;
+  onToast?(kind: string, message: string): void;
+}
+
+interface CommitMenuState {
+  hash: string;
+  shortHash: string;
+  subject: string;
+  x: number;
+  y: number;
 }
 
 const OVERSCAN = 8;
@@ -53,11 +70,36 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
     hasMoreCommits = false,
     loadingMore = false,
     onLoadMore,
+    onNewBranch,
+    onNewTag,
+    onCheckoutCommit,
+    onCherryPick,
+    onRevertCommit,
+    onReset,
+    onToast,
   } = props;
 
   const scrollRef = React.useRef<HTMLDivElement | null>(null);
   const [scrollTop, setScrollTop] = React.useState(0);
   const [viewportHeight, setViewportHeight] = React.useState(600);
+  // GIT-74: right-click commit menu. Same dismissal pattern as Sidebar.
+  const [menu, setMenu] = React.useState<CommitMenuState | null>(null);
+
+  React.useEffect(() => {
+    if (!menu) return;
+    const close = () => setMenu(null);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMenu(null);
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('contextmenu', close);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('contextmenu', close);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [menu]);
 
   const rows = React.useMemo(
     () => (layout && Array.isArray(layout.rows) ? layout.rows : []),
@@ -162,6 +204,33 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
 
   const loadedCount = snapshot.commits.length;
   const scopeLabel = historyScope === 'allRefs' ? 'all branches' : 'current branch';
+  const headUnborn = snapshot.head?.unborn ?? false;
+  const menuPosition = menu
+    ? typeof window === 'undefined'
+      ? { left: menu.x, top: menu.y }
+      : clampCommitMenuPosition(menu.x, menu.y, window.innerWidth, window.innerHeight)
+    : null;
+
+  const openMenu = (
+    event: React.MouseEvent<HTMLDivElement>,
+    hash: string,
+    shortHash: string,
+    subject: string,
+  ) => {
+    event.preventDefault();
+    // Keep the event from reaching the window-level dismiss listener, so
+    // right-clicking a second row switches the menu instead of closing it.
+    event.stopPropagation();
+    onSelect(hash);
+    setMenu({ hash, shortHash, subject, x: event.clientX, y: event.clientY });
+  };
+
+  const copySha = (value: string, label: string) => {
+    void copyCommitText(value).then((copied) => {
+      onToast?.(copied ? 'success' : 'error', copied ? `Copied ${label}.` : 'Could not copy to clipboard.');
+    });
+    setMenu(null);
+  };
 
   return (
     <div
@@ -205,6 +274,14 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
                 aria-selected={selected}
                 data-hash={row.hash}
                 onClick={() => onSelect(row.hash)}
+                onContextMenu={(event) =>
+                  openMenu(
+                    event,
+                    row.hash,
+                    commit?.shortHash ?? row.hash.slice(0, 7),
+                    commit?.subject ?? row.hash,
+                  )
+                }
                 style={{
                   position: 'absolute',
                   top: offset * ROW_HEIGHT,
@@ -331,6 +408,97 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
             title="Append the next page of commit history"
           >
             {loadingMore ? 'Loading…' : 'Load more commits'}
+          </button>
+        </div>
+      )}
+
+      {/* GIT-74: fixed-position so the timeline's own overflow cannot clip it. */}
+      {menu && (
+        <div
+          className="context-menu"
+          style={{ left: menuPosition?.left, top: menuPosition?.top }}
+          onClick={(event) => event.stopPropagation()}
+        >
+          <div className="context-menu-title">
+            {menu.subject ? `${menu.shortHash} — ${menu.subject}` : menu.shortHash}
+          </div>
+          <button
+            className="context-item"
+            type="button"
+            onClick={() => copySha(menu.hash, 'full SHA')}
+          >
+            Copy full SHA
+          </button>
+          <button
+            className="context-item"
+            type="button"
+            onClick={() => copySha(menu.shortHash, 'short SHA')}
+          >
+            Copy short SHA
+          </button>
+          <button
+            className="context-item"
+            type="button"
+            onClick={() => {
+              onNewBranch?.(menu.hash);
+              setMenu(null);
+            }}
+          >
+            Create branch here…
+          </button>
+          <button
+            className="context-item"
+            type="button"
+            onClick={() => {
+              onNewTag?.(menu.hash);
+              setMenu(null);
+            }}
+          >
+            Create tag here…
+          </button>
+          <button
+            className="context-item"
+            type="button"
+            onClick={() => {
+              onCheckoutCommit?.(menu.hash);
+              setMenu(null);
+            }}
+          >
+            Checkout commit (detached)…
+          </button>
+          <button
+            className="context-item"
+            type="button"
+            disabled={headUnborn}
+            title={headUnborn ? 'No HEAD to apply onto yet' : undefined}
+            onClick={() => {
+              onCherryPick?.(menu.hash);
+              setMenu(null);
+            }}
+          >
+            Cherry-pick onto current branch
+          </button>
+          <button
+            className="context-item"
+            type="button"
+            disabled={headUnborn}
+            title={headUnborn ? 'No HEAD to revert onto yet' : undefined}
+            onClick={() => {
+              onRevertCommit?.(menu.hash);
+              setMenu(null);
+            }}
+          >
+            Revert commit
+          </button>
+          <button
+            className="context-item context-item--danger"
+            type="button"
+            onClick={() => {
+              onReset?.(menu.hash);
+              setMenu(null);
+            }}
+          >
+            Reset current branch here…
           </button>
         </div>
       )}

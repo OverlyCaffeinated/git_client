@@ -149,6 +149,14 @@ function hasCamelCaseSerde(source, structName) {
   return /#\[serde\([^\]]*rename_all\s*=\s*"camelCase"[^\]]*\)\]\s*$/m.test(before);
 }
 
+/** Same parity guard as `hasCamelCaseSerde`, for a unit-variant enum. */
+function hasCamelCaseSerdeEnum(source, enumName) {
+  const position = source.indexOf(`pub enum ${enumName} {`);
+  if (position === -1) return false;
+  const before = source.slice(Math.max(0, position - 200), position);
+  return /#\[serde\([^\]]*rename_all\s*=\s*"camelCase"[^\]]*\)\]\s*$/m.test(before);
+}
+
 const ui = extractUiCommands(sources.ui);
 const tauri = extractTauriCommands(sources.tauri);
 const rpc = extractRpcCommands(sources.rpc);
@@ -215,6 +223,16 @@ for (const [method, key] of [
   // GIT-69: discard keeps tracked restores and untracked deletions separate.
   ['discard_files', 'trackedPaths'],
   ['discard_files', 'untrackedPaths'],
+  // GIT-74: commit actions are flat params; `message` is always sent (null for
+  // a lightweight tag) and `mode` is a ResetMode string on every surface.
+  ['checkout_commit', 'hash'],
+  ['create_tag', 'name'],
+  ['create_tag', 'target'],
+  ['create_tag', 'message'],
+  ['cherry_pick', 'hash'],
+  ['revert_commit', 'hash'],
+  ['reset_branch', 'hash'],
+  ['reset_branch', 'mode'],
 ]) {
   if (!ui.get(method)?.params.has(key)) fail(`${method}: UI does not send camelCase key '${key}'`);
   if (!tauri.get(method)?.has(key)) fail(`${method}: Tauri does not accept camelCase key '${key}'`);
@@ -320,6 +338,24 @@ for (const key of ['trackedPaths', 'untrackedPaths']) {
   if (!new RegExp(`^\\s*${key}\\s*:`, 'm').test(discardTs)) {
     fail(`DiscardOptions (ui/src/types.ts) is missing field '${key}'`);
   }
+}
+
+// GIT-74: ResetMode travels as a flat string on all three surfaces. The TS
+// union and the serde enum must list the same three camelCase wire values.
+const resetModeTs = sources.types.match(/export type ResetMode = [^;]+;/)?.[0] ?? '';
+for (const variant of ['soft', 'mixed', 'hard']) {
+  if (!resetModeTs.includes(`'${variant}'`)) {
+    fail(`ResetMode (ui/src/types.ts) is missing wire value '${variant}'`);
+  }
+}
+const resetModeRs = block(sources.model, 'pub enum ResetMode {');
+for (const variant of ['Soft', 'Mixed', 'Hard']) {
+  if (!new RegExp(`^\\s*${variant}\\s*,`, 'm').test(resetModeRs)) {
+    fail(`ResetMode (git-core/src/model.rs) is missing variant '${variant}'`);
+  }
+}
+if (!hasCamelCaseSerdeEnum(sources.model, 'ResetMode')) {
+  fail('ResetMode (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]');
 }
 requireFields(
   sources.types,

@@ -29,6 +29,30 @@ pub struct HeadInfo {
     pub unborn: bool,
 }
 
+/// How far `reset_branch` moves HEAD (GIT-74). The wire values are camelCase
+/// (`soft`, `mixed`, `hard`) on both hosts.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ResetMode {
+    /// Move HEAD only; leave the index and working tree untouched.
+    Soft,
+    /// Move HEAD and reset the index; leave the working tree untouched.
+    Mixed,
+    /// Move HEAD, reset the index and discard all tracked working-tree changes.
+    Hard,
+}
+
+impl ResetMode {
+    /// The `git reset` flag for this mode.
+    pub fn as_arg(self) -> &'static str {
+        match self {
+            Self::Soft => "--soft",
+            Self::Mixed => "--mixed",
+            Self::Hard => "--hard",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitSummary {

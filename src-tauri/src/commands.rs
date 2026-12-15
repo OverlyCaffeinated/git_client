@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use tauri::State;
 
 use git_core::{
-    BranchDeleteInfo, BranchOptions, CommitOptions, CommitSummary, FileDiff, FileDiffSummary,
-    root_and_fingerprint, GitError, GitErrorKind, GitRepo, HistoryOptions, HistoryPage,
-    RepoSnapshot, RepoValidation, RepoWatcher, Result, SnapshotOptions, WatcherState,
+    root_and_fingerprint, BranchDeleteInfo, BranchOptions, CommitOptions, CommitSummary, FileDiff,
+    FileDiffSummary, GitError, GitErrorKind, GitRepo, HistoryOptions, HistoryPage, RepoSnapshot,
+    RepoValidation, RepoWatcher, ResetMode, Result, SnapshotOptions, WatcherState,
     WorkingTreeStatus,
 };
 
@@ -230,6 +230,83 @@ pub async fn delete_branch(
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
         r.delete_branch(&name, force, delete_remote)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+/* Commit-level history actions (GIT-74). All mutate refs and/or the work tree,
+ * so they use `blocking_with_clean` and return void; the UI performs exactly
+ * one scoped `get_snapshot` refresh after success (GIT-63). */
+
+#[tauri::command]
+pub async fn checkout_commit(
+    path: String,
+    hash: String,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.checkout_commit(&hash)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn create_tag(
+    path: String,
+    name: String,
+    target: String,
+    message: Option<String>,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.create_tag(&name, &target, message.as_deref())?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn cherry_pick(
+    path: String,
+    hash: String,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.cherry_pick(&hash)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn revert_commit(
+    path: String,
+    hash: String,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.revert_commit(&hash)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn reset_branch(
+    path: String,
+    hash: String,
+    mode: ResetMode,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.reset_branch(&hash, mode)?;
         Ok((r.root().to_path_buf(), ()))
     })
     .await

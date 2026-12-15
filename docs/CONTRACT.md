@@ -278,7 +278,8 @@ export const getSnapshot = (path: string): Promise<RepoSnapshot> =>
 Also export `openRepository`, `validatePath`, `getCommitDiff`,
 `getCommitFiles`, `getCommitFileDiff`, `getWorkingDiff`, `getWorkingFileDiff`,
 `getHistoryPage`, `getCommitDetail`, `getBranchDeleteInfo`,
-`checkoutBranch`, `createBranch`, `deleteBranch`, `stageFiles`, `unstageFiles`,
+`checkoutBranch`, `createBranch`, `checkoutCommit`, `createTag`, `cherryPick`,
+`revertCommit`, `resetBranch`, `deleteBranch`, `stageFiles`, `unstageFiles`,
 `discardFiles`, `stageAll`, `unstageAll`, `commitChanges`, `headLabel`.
 
 `store.ts` (Worker D) exports a small React context/hook:
@@ -383,7 +384,7 @@ pushRemote(path: string): Promise<void>   // invoke('push_remote', { path })
 - **`git-core`** is UI- and host-agnostic. It owns `GitRepo`, every view model,
   `GitError`, and — since GIT-53 — the shared watcher lifecycle
   (`git_core::WatcherState`, re-exported from `git-core/src/lib.rs`).
-- **Desktop host:** `src-tauri` registers the 26 commands below with Tauri and
+- **Desktop host:** `src-tauri` registers the 31 commands below with Tauri and
   manages one `git_core::WatcherState` via `State`. The UI calls them through
   `@tauri-apps/api/core`'s `invoke`.
 - **VS Code host (planned):** a long-lived `git-rpc` process speaks the
@@ -462,7 +463,7 @@ spec: no `jsonrpc` version field, no `error.code`/`error.message` object, no
 notifications, and no batch requests. See `docs/adr/0002-dual-host-vscode.md`
 for the decision and rationale.
 
-### Command registry (all 26, names and params from `ui/src/api.ts`)
+### Command registry (all 31, names and params from `ui/src/api.ts`)
 
 | `method` | JS export (`ui/src/api.ts`) | `params` keys (camelCase) | `result` |
 | --- | --- | --- | --- |
@@ -481,6 +482,11 @@ for the decision and rationale.
 | `get_branch_delete_info` | `getBranchDeleteInfo` | `path`, `name` | `BranchDeleteInfo` |
 | `checkout_branch` | `checkoutBranch` | `path`, `name` | `void` |
 | `create_branch` | `createBranch` | `path`, `opts` | `void` |
+| `checkout_commit` | `checkoutCommit` | `path`, `hash` | `void` |
+| `create_tag` | `createTag` | `path`, `name`, `target`, `message` | `void` |
+| `cherry_pick` | `cherryPick` | `path`, `hash` | `void` |
+| `revert_commit` | `revertCommit` | `path`, `hash` | `void` |
+| `reset_branch` | `resetBranch` | `path`, `hash`, `mode` | `void` |
 | `delete_branch` | `deleteBranch` | `path`, `name`, `force`, `deleteRemote` | `void` |
 | `fetch_remote` | `fetchRemote` | `path` | `void` |
 | `pull_remote` | `pullRemote` | `path` | `void` |
@@ -527,6 +533,39 @@ methods, malformed lines, missing/invalid `params`, and duplicate in-flight
 Adding a command means updating `ui/src/api.ts`, this registry, the Tauri
 handler list, and the `git-rpc` dispatcher together — the wire contract is the
 shared source of truth for both hosts.
+
+### Commit-level actions (GIT-74)
+
+Five mutations complement the Timeline's right-click commit menu. Every one
+resolves `hash`/`target` to a full commit OID through `resolve_commit` (leading
+dashes rejected, `rev-parse --verify --end-of-options`) before running git, so
+a user-supplied revision can never become an option or an ambiguous path.
+Tag names are validated with `git check-ref-format refs/tags/<name>` and may
+not begin with `-`. Conflicts from cherry-pick/revert are mapped to
+`GitErrorKind::Conflict` with resolution/abort instructions; merge commits get
+an explicit "choose a parent with `-m`" message.
+
+```rust
+impl GitRepo {
+    pub fn checkout_commit(&self, hash: &str) -> Result<()>;        // git checkout --detach <oid> --
+    pub fn create_tag(&self, name: &str, target: &str,
+                      message: Option<&str>) -> Result<()>;         // lightweight or -a -m annotated
+    pub fn cherry_pick(&self, hash: &str) -> Result<()>;            // git cherry-pick <oid>
+    pub fn revert_commit(&self, hash: &str) -> Result<()>;          // git revert --no-edit <oid>
+    pub fn reset_branch(&self, hash: &str, mode: ResetMode) -> Result<()>;
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ResetMode { Soft, Mixed, Hard }  // "soft" | "mixed" | "hard"
+```
+
+`create_tag`'s `message` is sent explicitly (`null` for a lightweight tag) on
+all three surfaces. `reset_branch` takes a flat `mode` string, not a nested
+opts object. All five commands run via `blocking_with_clean` on both hosts,
+return `void`, and are followed by exactly one scoped UI `refreshTab`; the
+destructive `checkout --detach` and `reset --hard` paths are confirmed in the
+UI before the command is invoked.
 
 ### Webview ↔ extension messages (GIT-55)
 
