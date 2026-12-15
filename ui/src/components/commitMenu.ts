@@ -5,9 +5,9 @@
  * tested without mounting the virtualized timeline.
  */
 
-/** Rough footprint of the menu (title + eight actions); used to keep it on-screen. */
+/** Rough footprint of the menu (title + nine actions); used to keep it on-screen. */
 export const COMMIT_MENU_WIDTH = 230;
-export const COMMIT_MENU_HEIGHT = 360;
+export const COMMIT_MENU_HEIGHT = 400;
 
 /** Clamp a fixed-position menu to the viewport, mirroring `Sidebar.tsx`. */
 export function clampCommitMenuPosition(

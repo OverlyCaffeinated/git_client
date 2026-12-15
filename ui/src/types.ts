@@ -373,6 +373,42 @@ export interface OperationResult {
   snapshot: RepoSnapshot | null;
 }
 
+// --- GIT-84: interactive rebase --------------------------------------------
+
+/** Wire values of `git_core::RebaseAction` (serde camelCase). */
+export type RebaseAction = 'pick' | 'reword' | 'edit' | 'squash' | 'fixup' | 'drop';
+
+/** One commit offered for interactive rebasing, oldest first (apply order). */
+export interface RebaseTodoItem {
+  oid: string;
+  shortOid: string;
+  summary: string;
+  author: string;
+  date: string;
+  action: RebaseAction;
+}
+
+/** Capped todo listing; `truncated` means more commits exist than `items`. */
+export interface RebaseTodo {
+  items: RebaseTodoItem[];
+  truncated: boolean;
+  total: number;
+}
+
+/** One edited todo row sent to `runInteractiveRebase`. */
+export interface RebasePlanEntry {
+  action: RebaseAction;
+  oid: string;
+  /** Required for reword, optional for squash; `null` keeps git's template. */
+  newMessage: string | null;
+}
+
+/** `git_core::OperationOutcome`, adjacently tagged as `{ type, message }`. */
+export type OperationOutcome =
+  | { type: 'completed'; message: string }
+  | { type: 'stoppedForEdit'; message: string }
+  | { type: 'conflicts'; message: string };
+
 /** Notification shown by `ErrorToasts`. */
 export interface Toast {
   id: string;

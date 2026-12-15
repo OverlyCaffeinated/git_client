@@ -12,8 +12,9 @@ use tauri::State;
 use git_core::{
     root_and_fingerprint, BranchDeleteInfo, BranchOptions, CommitOptions, CommitSummary,
     CreateWorktreeOptions, FileDiff, FileDiffSummary, GitError, GitErrorKind, GitRepo,
-    HistoryOptions, HistoryPage, PatchTarget, RepoSnapshot, RepoValidation, RepoWatcher, ResetMode,
-    Result, SnapshotOptions, WatcherState, WorkingTreeStatus,
+    HistoryOptions, HistoryPage, OperationOutcome, PatchTarget, RebasePlanEntry, RebaseTodo,
+    RepoSnapshot, RepoValidation, RepoWatcher, ResetMode, Result, SnapshotOptions, WatcherState,
+    WorkingTreeStatus,
 };
 
 fn repo(path: &str) -> Result<GitRepo> {
@@ -65,9 +66,10 @@ where
 /// and returned *after* the watcher baseline is refreshed, so a conflict still
 /// shows the in-progress banner and unmerged files on the next UI refresh
 /// (GIT-76).
-async fn blocking_with_clean_result<F>(state: &WatcherState, func: F) -> Result<()>
+async fn blocking_with_clean_result<T, F>(state: &WatcherState, func: F) -> Result<T>
 where
-    F: FnOnce() -> Result<(PathBuf, Result<()>)> + Send + 'static,
+    F: FnOnce() -> Result<(PathBuf, Result<T>)> + Send + 'static,
+    T: Send + 'static,
 {
     let (root, result, fingerprint) = blocking(move || {
         let (root, result) = func()?;
@@ -357,6 +359,31 @@ pub async fn rebase_branch(path: String, onto: String, state: State<'_, WatcherS
     blocking_with_clean_result(&state, move || {
         let r = repo(&path)?;
         let result = r.rebase_branch(&onto);
+        Ok((r.root().to_path_buf(), result))
+    })
+    .await
+}
+
+/// GIT-84: chronological `onto..HEAD` commit list for the rebase planner.
+/// Read-only, so no watcher baseline is taken here.
+#[tauri::command]
+pub async fn get_rebase_todo(path: String, onto_oid: String) -> Result<RebaseTodo> {
+    blocking(move || GitRepo::open(&path)?.get_rebase_todo(&onto_oid)).await
+}
+
+/// GIT-84: apply a reordered/edited plan. Like merge/rebase (GIT-76), the
+/// watcher baseline must be refreshed even when the operation stops at a
+/// conflict or `edit`, so the in-progress banner appears on the next refresh.
+#[tauri::command]
+pub async fn run_interactive_rebase(
+    path: String,
+    onto_oid: String,
+    entries: Vec<RebasePlanEntry>,
+    state: State<'_, WatcherState>,
+) -> Result<OperationOutcome> {
+    blocking_with_clean_result(&state, move || {
+        let r = repo(&path)?;
+        let result = r.run_interactive_rebase(&onto_oid, entries);
         Ok((r.root().to_path_buf(), result))
     })
     .await

@@ -16,7 +16,10 @@ import type {
   FileDiffSummary,
   HistoryOptions,
   HistoryPage,
+  OperationOutcome,
   PatchTarget,
+  RebasePlanEntry,
+  RebaseTodo,
   RepoSnapshot,
   RepoValidation,
   ResetMode,
@@ -169,6 +172,17 @@ export const mergeBranch = (
 
 export const rebaseBranch = (path: string, onto: string): Promise<void> =>
   host.invoke<void>('rebase_branch', { path, onto });
+
+/** GIT-84: todo read is pure; applying a plan refreshes both hosts' watchers. */
+export const getRebaseTodo = (path: string, ontoOid: string): Promise<RebaseTodo> =>
+  host.invoke<RebaseTodo>('get_rebase_todo', { path, ontoOid });
+
+export const runInteractiveRebase = (
+  path: string,
+  ontoOid: string,
+  entries: RebasePlanEntry[],
+): Promise<OperationOutcome> =>
+  host.invoke<OperationOutcome>('run_interactive_rebase', { path, ontoOid, entries });
 
 export const renameBranch = (
   path: string,

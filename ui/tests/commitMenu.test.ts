@@ -8,7 +8,7 @@ import {
 
 // GIT-74: the Timeline menu shares Sidebar's viewport-clamping policy.
 assert.equal(COMMIT_MENU_WIDTH, 230);
-assert.equal(COMMIT_MENU_HEIGHT, 360);
+assert.equal(COMMIT_MENU_HEIGHT, 400);
 
 // Interior clicks keep the cursor position; edges clamp to the viewport.
 assert.deepEqual(clampCommitMenuPosition(100, 120, 1280, 800), { left: 100, top: 120 });

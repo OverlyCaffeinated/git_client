@@ -212,6 +212,7 @@ history/ref/sync mutations return `void` and the UI performs a single scoped
 `checkout_branch(path, name)`, `create_branch(path, opts)`,
 `delete_branch(path, name, force, delete_remote)`, `merge_branch(path, name,
 noFastForward)`, `rebase_branch(path, onto)`,
+`get_rebase_todo(path, ontoOid)`, `run_interactive_rebase(path, ontoOid, entries)`,
 `rename_branch(path, oldName, newName)`, `continue_operation(path)`,
 `abort_operation(path)`, `stage_files(path, paths)`,
 `unstage_files(path, paths)`, `discard_files(path, trackedPaths, untrackedPaths)`,
@@ -254,6 +255,46 @@ conflict-safe variant of `blocking_with_clean`), and refresh `WatcherState`
 captured inside the closure instead of being propagated with `?`.
 Conflicts surface as `GitErrorKind::Conflict`; the UI also refreshes on that
 error so the banner and conflicted files appear immediately.
+
+### Interactive rebase (GIT-84)
+
+`get_rebase_todo(path, ontoOid)` resolves `ontoOid` with
+`git rev-parse --verify --end-of-options <oid>^{commit}` (leading dashes are
+rejected), rejects ranges containing merge commits, and returns
+`git log --reverse --no-merges <onto>..HEAD` as `RebaseTodo { items, total,
+truncated }`. Each `RebaseTodoItem` is camelCase (`oid`, `shortOid`, `summary`,
+`author`, `date`, `action: 'pick'`) and the list is capped at 200 commits;
+`truncated`/`total` let the UI explain that only the oldest 200 were returned.
+
+`run_interactive_rebase(path, ontoOid, entries)` takes flat camelCase
+`RebasePlanEntry { action, oid, newMessage }` objects (`action` is `pick`,
+`reword`, `edit`, `squash`, `fixup` or `drop`). It refuses a dirty worktree, an
+operation already in progress, unknown OIDs, duplicate commits, empty reword
+messages and a first non-dropped entry of `squash`/`fixup`, then runs
+`git rebase -i <onto>` with:
+
+- `GIT_SEQUENCE_EDITOR` pointing at a helper that overwrites git's todo file
+  with the generated plan;
+- `GIT_EDITOR` pointing at the same helper with a static `--message` flag; it
+  consumes a length-prefixed message queue (one record per `reword`/`squash`
+  with a supplied message, in apply order) and leaves git's template untouched
+  when no message is queued;
+- `GIT_TERMINAL_PROMPT=0`, null stdin and the shared C locale on every git call.
+
+The helper is **the host executable itself**: both `src-tauri/src/main.rs` and
+`git-rpc/src/main.rs` call `git_core::maybe_run_editor_helper()` before any GUI
+or daemon startup, and the private `GIT84_EDITOR_MODE` flag is set only on the
+`git rebase` child. No `sh -c`, script file, TTY or user-controlled text appears
+in an editor command; commit messages never pass through a shell. The generated
+todo, queue and counter live in one `tempfile::TempDir` removed on drop (RAII).
+Integration tests point `GIT84_EDITOR_BIN` at the `git84-editor-helper` binary
+Cargo builds for `git-core` because libtest owns the test binary's `main`.
+
+The result is `OperationOutcome` tagged `completed`, `stoppedForEdit` or
+`conflicts`. The latter two are *normal* outcomes: `rebase-merge` state is left
+in place for the existing Continue/Abort banner. Like GIT-76, both hosts wrap
+the mutation in `blocking_with_clean_result` so the watcher baseline is
+refreshed even when rebase stops.
 
 `RepoSnapshot.operation` is `null` or one of `merge`, `rebase`, `cherryPick`,
 `revert`. It is detected cheaply from the worktree's **private** `git_dir`
@@ -641,7 +682,7 @@ spec: no `jsonrpc` version field, no `error.code`/`error.message` object, no
 notifications, and no batch requests. See `docs/adr/0002-dual-host-vscode.md`
 for the decision and rationale.
 
-### Command registry (all 49, names and params from `ui/src/api.ts`)
+### Command registry (all 51, names and params from `ui/src/api.ts`)
 
 | `method` | JS export (`ui/src/api.ts`) | `params` keys (camelCase) | `result` |
 | --- | --- | --- | --- |
@@ -671,6 +712,8 @@ for the decision and rationale.
 | `delete_branch` | `deleteBranch` | `path`, `name`, `force`, `deleteRemote` | `void` |
 | `merge_branch` | `mergeBranch` | `path`, `name`, `noFastForward` | `void` |
 | `rebase_branch` | `rebaseBranch` | `path`, `onto` | `void` |
+| `get_rebase_todo` | `getRebaseTodo` | `path`, `ontoOid` | `RebaseTodo` |
+| `run_interactive_rebase` | `runInteractiveRebase` | `path`, `ontoOid`, `entries` | `OperationOutcome` |
 | `rename_branch` | `renameBranch` | `path`, `oldName`, `newName` | `void` |
 | `continue_operation` | `continueOperation` | `path` | `void` |
 | `abort_operation` | `abortOperation` | `path` | `void` |

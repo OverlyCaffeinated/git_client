@@ -8,6 +8,7 @@
 pub mod branches;
 pub mod commit;
 pub mod diff;
+pub mod editor_helper;
 pub mod error;
 pub mod graph;
 pub mod history;
@@ -22,6 +23,7 @@ pub mod util;
 pub mod watcher;
 pub mod worktrees;
 
+pub use editor_helper::{maybe_run as maybe_run_editor_helper, run_editor_helper};
 pub use error::{GitError, GitErrorKind, Result};
 pub use model::*;
 pub use watcher::{root_and_fingerprint, RepoWatcher, WatcherState};
