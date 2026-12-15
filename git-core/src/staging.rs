@@ -27,6 +27,20 @@ enum Removal {
     Directory(PathBuf),
 }
 
+/// A removal that fails because the entry already vanished is a success: the
+/// work tree has already reached the requested state. This also makes duplicate
+/// paths in the input harmless.
+fn remove_ignoring_not_found<F>(remove: F) -> Result<()>
+where
+    F: FnOnce() -> std::io::Result<()>,
+{
+    match remove() {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(GitError::io(err)),
+    }
+}
+
 impl GitRepo {
     /// Stage exactly the given paths. `--literal-pathspecs` stops Git from
     /// interpreting `[id]`, `*`, `?` or a leading `:` as pathspec magic;
@@ -110,7 +124,8 @@ impl GitRepo {
         let root = fs::canonicalize(self.root()).map_err(GitError::io)?;
 
         // Normalize and validate tracked paths too. They are literal pathspecs,
-        // so leading `./` and names with globs/dashes are preserved exactly.
+        // so names with globs/dashes are preserved exactly; a leading `./` is
+        // stripped so the result matches porcelain's repo-relative form.
         let mut tracked: Vec<String> = Vec::with_capacity(tracked_paths.len());
         for path in tracked_paths {
             let (_, relative) = self.safe_discard_path(&root, path)?;
@@ -169,10 +184,29 @@ impl GitRepo {
 
         for removal in removals {
             match removal {
-                Removal::File(path) | Removal::Symlink(path) => {
-                    fs::remove_file(path).map_err(GitError::io)?;
+                Removal::File(path) => {
+                    remove_ignoring_not_found(|| fs::remove_file(path))?;
                 }
-                Removal::Directory(path) => fs::remove_dir_all(path).map_err(GitError::io)?,
+                Removal::Symlink(path) => {
+                    #[cfg(windows)]
+                    {
+                        // On Windows a directory symlink (symlink_dir) cannot be
+                        // unlinked with remove_file: it fails with PermissionDenied.
+                        // remove_dir removes the link itself, never its target.
+                        if fs::metadata(&path).map(|meta| meta.is_dir()).unwrap_or(false) {
+                            remove_ignoring_not_found(|| fs::remove_dir(path))?;
+                        } else {
+                            remove_ignoring_not_found(|| fs::remove_file(path))?;
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        remove_ignoring_not_found(|| fs::remove_file(path))?;
+                    }
+                }
+                Removal::Directory(path) => {
+                    remove_ignoring_not_found(|| fs::remove_dir_all(path))?;
+                }
             }
         }
         Ok(())
@@ -192,7 +226,12 @@ impl GitRepo {
             ));
         }
 
+        // `relative` is used for OS filesystem operations (via `root.join`),
+        // while `display_parts` is joined with '/' for Git. Git's porcelain
+        // output always uses '/' even on Windows, so a platform-native
+        // PathBuf-to-string conversion would fail every nested-path lookup.
         let mut relative = PathBuf::new();
+        let mut display_parts: Vec<String> = Vec::new();
         for component in raw.components() {
             match component {
                 Component::CurDir => {}
@@ -204,6 +243,7 @@ impl GitRepo {
                         ));
                     }
                     relative.push(part);
+                    display_parts.push(part.to_string_lossy().into_owned());
                 }
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                     return Err(GitError::new(
@@ -236,7 +276,9 @@ impl GitRepo {
             }
         }
 
-        let mut display = relative.to_string_lossy().into_owned();
+        // Always use forward slashes, matching Git's porcelain output on every
+        // platform. Keep `relative` (a native PathBuf) for filesystem ops.
+        let mut display = display_parts.join("/");
         // `--untracked-files=normal` reports a whole untracked directory as
         // `dir/`, so keep the trailing slash in the status lookup key.
         if path.ends_with('/') {

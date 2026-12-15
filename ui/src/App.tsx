@@ -693,7 +693,10 @@ export default function App() {
     setDiscardDialog(null);
     const discarded = new Set([...dialog.trackedPaths, ...dialog.untrackedPaths]);
     const previewed = selectedWorkingFile?.path;
-    if (previewed && discarded.has(previewed)) {
+    // A partially staged (`MM`) file can be viewed from its staged side. The
+    // discard only touches unstaged content, which leaves the HEAD -> index
+    // preview intact, so keep it open rather than clearing the selection.
+    if (previewed && discarded.has(previewed) && !selectedWorkingFile?.staged) {
       // Invalidate an in-flight patch fetch before clearing the preview so a
       // deleted path cannot resurrect a stale diff after the status merge.
       workingFileRequestRef.current += 1;
