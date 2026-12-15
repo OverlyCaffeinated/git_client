@@ -406,6 +406,11 @@ export default function App() {
   activeTabIdRef.current = activeTabId;
   const repoPathRef = useRef(repoPath);
   repoPathRef.current = repoPath;
+  // Removal closes tabs pointing at the deleted directory; read the freshest
+  // list at completion instead of the render-captured `tabs` snapshot.
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const removeRequestRef = useRef(0);
   const deleteRequestRef = useRef(0);
 
   // Track the window so the panes can shrink (and later grow back) without
@@ -523,6 +528,12 @@ export default function App() {
     setStashDialogOpen(false);
     setStashDropReference(null);
     setDeleteDialog(null);
+    // Worktree dialogs belong to the tab they were opened from; never let a
+    // confirmation for repository A pop over repository B after a tab switch.
+    setWorktreeDialogOpen(false);
+    setLockDialog(null);
+    setRemoveDialog(null);
+    removeRequestRef.current += 1;
     setTagDialogHash(null);
     setCheckoutCommitHash(null);
     setResetDialogHash(null);
@@ -781,6 +792,9 @@ export default function App() {
     (path: string) => {
       if (!repoPath) return;
       const entry = snapshot?.worktrees?.find((wt) => rootKey(wt.path) === rootKey(path));
+      const originTabId = activeTabId;
+      const originPath = repoPath;
+      const request = ++removeRequestRef.current;
       void (async () => {
         let dirty = false;
         try {
@@ -792,10 +806,18 @@ export default function App() {
         } catch {
           // A missing directory (prunable) still lets the user confirm.
         }
+        // A tab switch or a newer click supersedes this confirmation.
+        if (
+          request !== removeRequestRef.current ||
+          activeTabIdRef.current !== originTabId ||
+          repoPathRef.current !== originPath
+        ) {
+          return;
+        }
         setRemoveDialog({ path, dirty, locked: !!entry?.isLocked });
       })();
     },
-    [repoPath, snapshot?.worktrees],
+    [repoPath, snapshot?.worktrees, activeTabId],
   );
 
   const handleConfirmRemove = useCallback(
@@ -806,17 +828,20 @@ export default function App() {
       const originTabId = activeTabId;
       const originPath = repoPath;
       void (async () => {
+        let unlocked = false;
         try {
           // Git refuses to remove a locked worktree even with --force, so an
           // explicit force removal unlocks it first.
           if (force && dialog.locked) {
             await api.unlockWorktree(originPath, dialog.path);
+            unlocked = true;
           }
           await api.removeWorktree(originPath, dialog.path, force);
           // Close any tabs that pointed at the removed directory. closeTab
-          // safely replaces the last tab with a fresh one.
+          // safely replaces the last tab with a fresh one. Read tabsRef so tabs
+          // opened while removal was in flight are not missed.
           const key = rootKey(dialog.path);
-          for (const tab of tabs) {
+          for (const tab of tabsRef.current) {
             if (rootKey(tab.repoPath) === key || rootKey(tab.snapshot?.path) === key) {
               closeTab(tab.id);
             }
@@ -824,11 +849,20 @@ export default function App() {
           await refreshTab(originTabId);
           pushToast('success', 'Removed worktree.');
         } catch (error) {
+          // A failed remove after a successful unlock has already changed the
+          // worktree on disk: refresh so the locked badge does not go stale.
+          if (unlocked) {
+            try {
+              await refreshTab(originTabId);
+            } catch {
+              // Keep the original error as the user-facing message.
+            }
+          }
           pushToast('error', errorMessage(error), errorDetails(error));
         }
       })();
     },
-    [removeDialog, repoPath, activeTabId, tabs, closeTab, refreshTab, pushToast],
+    [removeDialog, repoPath, activeTabId, closeTab, refreshTab, pushToast],
   );
 
   const handleSelect = useCallback(

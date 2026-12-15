@@ -70,6 +70,8 @@ interface MenuState {
   wtLocked: boolean;
   wtPrunable: boolean;
   wtCurrent: boolean;
+  /** The main worktree cannot be locked or removed. */
+  wtMain: boolean;
   /** GIT-75: branch tip to compare against HEAD, with its display label. */
   compareHash: string | null;
   compareLabel: string;
@@ -628,6 +630,7 @@ export function Sidebar({
       wtLocked: false,
       wtPrunable: false,
       wtCurrent: false,
+      wtMain: false,
       compareHash,
       compareLabel,
       stashReference: null,
@@ -642,7 +645,21 @@ export function Sidebar({
     event: { clientX: number; clientY: number },
     worktree: WorktreeInfo,
     isOpen: boolean,
-  ) =>
+  ) => {
+    // Open-in-tab only applies to a live, non-current worktree: a missing
+    // (prunable) directory would produce a dangling tab and an error toast, and
+    // the current worktree is already open in this tab.
+    const openPath =
+      !worktree.isCurrent && !worktree.isPrunable ? worktree.path : null;
+    const hasAction =
+      openPath !== null ||
+      worktree.headHash !== null ||
+      worktree.isPrunable ||
+      (!worktree.isMain && !worktree.isPrunable);
+    if (!hasAction) {
+      setMenu(null);
+      return;
+    }
     setMenu({
       x: event.clientX,
       y: event.clientY,
@@ -654,17 +671,19 @@ export function Sidebar({
       mergeName: null,
       rebaseName: null,
       renameName: null,
-      openPath: worktree.path,
+      openPath,
       openLabel: isOpen ? 'Switch to tab' : 'Open in new tab',
       inspectHash: worktree.headHash,
       wtPath: worktree.path,
       wtLocked: worktree.isLocked,
       wtPrunable: worktree.isPrunable,
       wtCurrent: worktree.isCurrent,
+      wtMain: worktree.isMain,
       compareHash: null,
       compareLabel: '',
       stashReference: null,
     });
+  };
 
   const openStashMenu = (
     event: { clientX: number; clientY: number },
@@ -688,6 +707,7 @@ export function Sidebar({
       wtLocked: false,
       wtPrunable: false,
       wtCurrent: false,
+      wtMain: false,
       compareHash: null,
       compareLabel: '',
       stashReference: stash.reference,
@@ -1065,7 +1085,7 @@ export function Sidebar({
                   Prune missing worktrees
                 </button>
               )}
-              {menu.wtPath && !menu.wtPrunable && (
+              {menu.wtPath && !menu.wtPrunable && !menu.wtMain && (
                 <button
                   className="context-item"
                   type="button"
@@ -1078,7 +1098,7 @@ export function Sidebar({
                   {menu.wtLocked ? 'Unlock' : 'Lock…'}
                 </button>
               )}
-              {menu.wtPath && !menu.wtPrunable && !menu.wtCurrent && (
+              {menu.wtPath && !menu.wtPrunable && !menu.wtMain && !menu.wtCurrent && (
                 <button
                   className="context-item context-item--danger"
                   type="button"
