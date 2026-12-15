@@ -1601,11 +1601,8 @@ export default function App() {
     resetDialogHash,
     tagDialogHash,
     checkoutCommitHash,
-    discardDialog,
-    deleteDialog,
     stashDropReference,
     stashDialogOpen,
-    branchDialogOpen,
   ]);
 
   // Background shortcuts must not fire behind an open modal or shortcuts overlay.
@@ -1622,20 +1619,10 @@ export default function App() {
     mergeDialog !== null ||
     rebaseDialog !== null ||
     abortDialog ||
-    fullDiff !== null;
-    renameDialog !== null ||
-    mergeDialog !== null ||
-    rebaseDialog !== null ||
-    abortDialog ||
-    stashDropReference !== null ||
-    stashDialogOpen ||
-    tagDialogHash !== null ||
-    checkoutCommitHash !== null ||
-    resetDialogHash !== null ||
+    fullDiff !== null ||
     stashDropReference !== null ||
     stashDialogOpen ||
     patchDialog !== null ||
-    fullDiff !== null ||
     tagDialogHash !== null ||
     checkoutCommitHash !== null ||
     resetDialogHash !== null;
