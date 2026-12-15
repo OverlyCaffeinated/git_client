@@ -279,8 +279,12 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
       void loadAllRef.current(true);
       return;
     }
-    const target = selected ?? initial ?? summaries[0]?.path ?? null;
-    const summary = summaries.find((candidate) => candidate.path === target);
+    const summary =
+      summaries.find((candidate) => candidate.path === selected) ??
+      summaries.find((candidate) => candidate.path === initial) ??
+      summaries[0] ??
+      null;
+    setSelectedPath(summary?.path ?? null);
     if (summary) void loadPatchRef.current(summary, true);
   }, [reloadToken]);
 
