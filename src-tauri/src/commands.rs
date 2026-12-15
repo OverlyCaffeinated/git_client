@@ -60,6 +60,27 @@ where
     Ok(value)
 }
 
+/// Like [`blocking_with_clean`], for ref-mutating commands whose operation can
+/// legitimately fail (a merge/rebase conflict). The inner `Result` is captured
+/// and returned *after* the watcher baseline is refreshed, so a conflict still
+/// shows the in-progress banner and unmerged files on the next UI refresh
+/// (GIT-76).
+async fn blocking_with_clean_result<F>(state: &WatcherState, func: F) -> Result<()>
+where
+    F: FnOnce() -> Result<(PathBuf, Result<()>)> + Send + 'static,
+{
+    let (root, result, fingerprint) = blocking(move || {
+        let (root, result) = func()?;
+        let fingerprint = RepoWatcher::new(&root).fingerprint().ok();
+        Ok((root, result, fingerprint))
+    })
+    .await?;
+    if let Some(current) = fingerprint {
+        state.observe(&root, current);
+    }
+    result
+}
+
 #[tauri::command]
 pub async fn check_external_changes(
     path: String,
@@ -231,6 +252,74 @@ pub async fn delete_branch(
         let r = repo(&path)?;
         r.delete_branch(&name, force, delete_remote)?;
         Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+/// Branch integration and conflict recovery (GIT-76). All five return `void`:
+/// the UI performs one scoped refresh after success, and also refreshes on a
+/// conflict error so the in-progress banner and conflicted files appear at once.
+///
+/// The operation result is captured inside `blocking_with_clean_result` rather
+/// than propagated with `?`: that way the watcher baseline is refreshed even
+/// when a merge/rebase stops mid-conflict, so the next external-change poll is
+/// not confused by our own mutation.
+#[tauri::command]
+pub async fn merge_branch(
+    path: String,
+    name: String,
+    no_fast_forward: bool,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean_result(&state, move || {
+        let r = repo(&path)?;
+        let result = r.merge_branch(&name, no_fast_forward);
+        Ok((r.root().to_path_buf(), result))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn rebase_branch(path: String, onto: String, state: State<'_, WatcherState>) -> Result<()> {
+    blocking_with_clean_result(&state, move || {
+        let r = repo(&path)?;
+        let result = r.rebase_branch(&onto);
+        Ok((r.root().to_path_buf(), result))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn rename_branch(
+    path: String,
+    old_name: String,
+    new_name: String,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean_result(&state, move || {
+        let r = repo(&path)?;
+        let result = r.rename_branch(&old_name, &new_name);
+        Ok((r.root().to_path_buf(), result))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn continue_operation(path: String, state: State<'_, WatcherState>) -> Result<()> {
+    blocking_with_clean_result(&state, move || {
+        let r = repo(&path)?;
+        let result = r.continue_operation();
+        Ok((r.root().to_path_buf(), result))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn abort_operation(path: String, state: State<'_, WatcherState>) -> Result<()> {
+    blocking_with_clean_result(&state, move || {
+        let r = repo(&path)?;
+        let result = r.abort_operation();
+        Ok((r.root().to_path_buf(), result))
     })
     .await
 }

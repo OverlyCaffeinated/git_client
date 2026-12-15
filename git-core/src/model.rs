@@ -29,6 +29,18 @@ pub struct HeadInfo {
     pub unborn: bool,
 }
 
+/// In-progress multi-step operation detected from the worktree's private
+/// `git_dir` state files (GIT-76). Linked worktrees each have their own
+/// `git_dir`, so one worktree's conflict never leaks into another's snapshot.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum RepoOperation {
+    Merge,
+    Rebase,
+    CherryPick,
+    Revert,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitSummary {
@@ -282,6 +294,9 @@ pub struct RepoSnapshot {
     pub tags: Vec<TagInfo>,
     /// Linked worktrees of this repository, main worktree first (GIT-68).
     pub worktrees: Vec<WorktreeInfo>,
+    /// In-progress operation for *this worktree* (GIT-76), or `None`. Detected
+    /// from private `git_dir` state files, never the shared `common_dir`.
+    pub operation: Option<RepoOperation>,
     /// `None` when the snapshot skipped the working-tree scan (`includeStatus:
     /// false`); the UI then loads it asynchronously via `get_status`.
     pub status: Option<WorkingTreeStatus>,

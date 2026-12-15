@@ -344,6 +344,20 @@ where
     Ok(value)
 }
 
+/// Mirror of `blocking_with_clean_result` in `src-tauri/src/commands.rs`:
+/// refresh the watcher baseline even when the captured operation failed with a
+/// conflict, then return that operation's result (GIT-76).
+fn blocking_with_clean_result<F>(watchers: &WatcherState, func: F) -> Result<()>
+where
+    F: FnOnce() -> Result<(PathBuf, Result<()>)>,
+{
+    let (root, result) = func()?;
+    if let Ok(fingerprint) = RepoWatcher::new(&root).fingerprint() {
+        watchers.observe(&root, fingerprint);
+    }
+    result
+}
+
 fn to_value<T: Serialize>(value: T) -> Result<Value> {
     serde_json::to_value(value).map_err(|err| {
         GitError::with_details(
@@ -537,6 +551,55 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
                 let repo = GitRepo::open(&path)?;
                 repo.delete_branch(&name, force, delete_remote)?;
                 Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        // GIT-76: branch integration and conflict recovery. The operation
+        // result is captured inside blocking_with_clean_result so the watcher
+        // baseline is refreshed even when the operation stops at a conflict.
+        "merge_branch" => {
+            let path = param_string(params, "path")?;
+            let name = param_string(params, "name")?;
+            let no_fast_forward = param_bool(params, "noFastForward")?;
+            blocking_with_clean_result(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let result = repo.merge_branch(&name, no_fast_forward);
+                Ok((repo.root().to_path_buf(), result))
+            })?;
+            to_value(())
+        }
+        "rebase_branch" => {
+            let path = param_string(params, "path")?;
+            let onto = param_string(params, "onto")?;
+            blocking_with_clean_result(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let result = repo.rebase_branch(&onto);
+                Ok((repo.root().to_path_buf(), result))
+            })?;
+            to_value(())
+        }
+        "rename_branch" => {
+            let path = param_string(params, "path")?;
+            let old_name = param_string(params, "oldName")?;
+            let new_name = param_string(params, "newName")?;
+            blocking_with_clean_result(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let result = repo.rename_branch(&old_name, &new_name);
+                Ok((repo.root().to_path_buf(), result))
+            })?;
+            to_value(())
+        }
+        "continue_operation" | "abort_operation" => {
+            let path = param_string(params, "path")?;
+            let continuing = method == "continue_operation";
+            blocking_with_clean_result(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let result = if continuing {
+                    repo.continue_operation()
+                } else {
+                    repo.abort_operation()
+                };
+                Ok((repo.root().to_path_buf(), result))
             })?;
             to_value(())
         }

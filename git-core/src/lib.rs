@@ -12,6 +12,7 @@ pub mod error;
 pub mod graph;
 pub mod history;
 pub mod model;
+pub mod operations;
 pub mod remotes;
 pub mod repository;
 pub mod staging;

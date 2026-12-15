@@ -142,11 +142,15 @@ function block(source, header) {
   return end === -1 ? '' : source.slice(start, end);
 }
 
-function hasCamelCaseSerde(source, structName) {
-  const position = source.indexOf(`pub struct ${structName} {`);
+function hasCamelCaseSerdeDecl(source, declaration) {
+  const position = source.indexOf(declaration);
   if (position === -1) return false;
   const before = source.slice(Math.max(0, position - 200), position);
   return /#\[serde\([^\]]*rename_all\s*=\s*"camelCase"[^\]]*\)\]\s*$/m.test(before);
+}
+
+function hasCamelCaseSerde(source, structName) {
+  return hasCamelCaseSerdeDecl(source, `pub struct ${structName} {`);
 }
 
 const ui = extractUiCommands(sources.ui);
@@ -215,6 +219,11 @@ for (const [method, key] of [
   // GIT-69: discard keeps tracked restores and untracked deletions separate.
   ['discard_files', 'trackedPaths'],
   ['discard_files', 'untrackedPaths'],
+  // GIT-76: merge/rename use multi-word camelCase keys on all three surfaces.
+  ['merge_branch', 'noFastForward'],
+  ['rebase_branch', 'onto'],
+  ['rename_branch', 'oldName'],
+  ['rename_branch', 'newName'],
 ]) {
   if (!ui.get(method)?.params.has(key)) fail(`${method}: UI does not send camelCase key '${key}'`);
   if (!tauri.get(method)?.has(key)) fail(`${method}: Tauri does not accept camelCase key '${key}'`);
@@ -387,6 +396,39 @@ requireFields(
 );
 if (!/WorktreeInfo/.test(sources.doc) || !/RepoSnapshot\.worktrees/.test(sources.doc)) {
   fail('docs/CONTRACT.md must document WorktreeInfo and RepoSnapshot.worktrees (GIT-68)');
+}
+
+// GIT-76: operation state travels on RepoSnapshot in both languages, and the
+// RepoOperation enum must serialize camelCase (cherryPick, not cherry_pick).
+requireFields(
+  sources.types,
+  'export interface RepoSnapshot {',
+  ['operation'],
+  'RepoSnapshot (ui/src/types.ts) operation',
+);
+requireFields(
+  sources.model,
+  'pub struct RepoSnapshot {',
+  ['pub operation'],
+  'RepoSnapshot (git-core/src/model.rs) operation',
+);
+const operationTs = sources.types.match(/export type RepoOperation\s*=\s*([^;]+);/)?.[1] ?? '';
+for (const variant of ['merge', 'rebase', 'cherryPick', 'revert']) {
+  if (!new RegExp(`'${variant}'`).test(operationTs)) {
+    fail(`RepoOperation (ui/src/types.ts) is missing variant '${variant}'`);
+  }
+}
+if (!hasCamelCaseSerdeDecl(sources.model, 'pub enum RepoOperation {')) {
+  fail('RepoOperation (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]');
+}
+const operationRs = block(sources.model, 'pub enum RepoOperation {');
+for (const variant of ['Merge', 'Rebase', 'CherryPick', 'Revert']) {
+  if (!new RegExp(`^\\s*${variant}\\b`, 'm').test(operationRs)) {
+    fail(`RepoOperation (git-core/src/model.rs) is missing variant '${variant}'`);
+  }
+}
+if (!/RepoSnapshot\.operation/.test(sources.doc) || !/GIT-76/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document RepoSnapshot.operation (GIT-76)');
 }
 
 if (problems.length > 0) {

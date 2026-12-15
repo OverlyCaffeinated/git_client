@@ -203,6 +203,9 @@ export interface WorktreeInfo {
   isPrunable: boolean;
 }
 
+/** In-progress operation for the worktree behind a snapshot (GIT-76). */
+export type RepoOperation = 'merge' | 'rebase' | 'cherryPick' | 'revert';
+
 export interface RepoSnapshot {
   path: string;
   root: string;
@@ -215,6 +218,8 @@ export interface RepoSnapshot {
   tags: TagInfo[];
   /** Linked worktrees, main first; travels on every snapshot (GIT-68). */
   worktrees: WorktreeInfo[];
+  /** In-progress operation for this worktree, or null (GIT-76). */
+  operation: RepoOperation | null;
   /** Null when the snapshot skipped the scan (`includeStatus: false`); it is
    * filled in right after paint by `getStatus`. */
   status: WorkingTreeStatus | null;

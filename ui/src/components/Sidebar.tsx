@@ -21,6 +21,10 @@ export interface SidebarProps {
   /** `startPoint` is the clicked ref's hash/name; omitted for the Cmd/Ctrl+B shortcut. */
   onNewBranch(startPoint?: string | null): void;
   onDelete(name: string): void;
+  /** GIT-76: integrate a branch into the checked-out one. */
+  onMerge(name: string): void;
+  onRebase(onto: string): void;
+  onRename(name: string): void;
   /** Canonical paths of other open tabs (this tab is excluded). */
   openWorktreePaths: string[];
   onOpenWorktree(path: string): void;
@@ -34,16 +38,26 @@ interface MenuState {
   checkoutName: string | null;
   deleteName: string | null;
   startPoint: string;
+  /** GIT-76: set only when the ref can be merged / rebased / renamed here. */
+  mergeName: string | null;
+  rebaseName: string | null;
+  renameName: string | null;
   openPath: string | null;
   openLabel: string;
   inspectHash: string | null;
 }
 
-// The menu is position:fixed and sized by its content (title + up to three
+interface MenuActions {
+  mergeName: string | null;
+  rebaseName: string | null;
+  renameName: string | null;
+}
+
+// The menu is position:fixed and sized by its content (title + up to six
 // items). Estimate its footprint so a right-click near an edge cannot push it
 // off-screen and clip the actions.
-const MENU_WIDTH = 210;
-const MENU_HEIGHT = 150;
+const MENU_WIDTH = 240;
+const MENU_HEIGHT = 230;
 
 function clampMenuPosition(x: number, y: number): { left: number; top: number } {
   if (typeof window === 'undefined') return { left: x, top: y };
@@ -353,6 +367,9 @@ export function Sidebar({
   onCheckout,
   onNewBranch,
   onDelete,
+  onMerge,
+  onRebase,
+  onRename,
   openWorktreePaths,
   onOpenWorktree,
 }: SidebarProps) {
@@ -472,6 +489,7 @@ export function Sidebar({
     checkoutName: string | null,
     deleteName: string | null,
     startPoint: string,
+    actions: MenuActions,
   ) =>
     setMenu({
       x: event.clientX,
@@ -481,10 +499,16 @@ export function Sidebar({
       checkoutName,
       deleteName,
       startPoint,
+      ...actions,
       openPath: null,
       openLabel: '',
       inspectHash: null,
     });
+
+  // Merging/rebasing needs a real checked-out branch and no other operation in
+  // progress. Renaming a local branch is always available, including active.
+  const canIntegrate =
+    !snapshot.head.unborn && !snapshot.head.detached && !snapshot.operation;
 
   const openWorktreeMenu = (
     event: { clientX: number; clientY: number },
@@ -499,12 +523,16 @@ export function Sidebar({
       checkoutName: null,
       deleteName: null,
       startPoint: '',
+      mergeName: null,
+      rebaseName: null,
+      renameName: null,
       openPath: worktree.path,
       openLabel: isOpen ? 'Switch to tab' : 'Open in new tab',
       inspectHash: worktree.headHash,
     });
 
   const menuPosition = menu ? clampMenuPosition(menu.x, menu.y) : null;
+  const currentBranch = snapshot.head.branch ?? 'HEAD';
 
   return (
     <div className="sidebar">
@@ -575,6 +603,13 @@ export function Sidebar({
                         node.branch.isActive ? null : node.branch.name,
                         node.branch.isActive ? null : node.branch.name,
                         node.branch.tipHash ?? node.branch.name,
+                        {
+                          mergeName:
+                            canIntegrate && !node.branch.isActive ? node.branch.name : null,
+                          rebaseName:
+                            canIntegrate && !node.branch.isActive ? node.branch.name : null,
+                          renameName: node.branch.name,
+                        },
                       )
                     }
                   />
@@ -629,6 +664,11 @@ export function Sidebar({
                         node.branch.fullName,
                         null,
                         node.branch.tipHash ?? node.branch.fullName,
+                        {
+                          mergeName: canIntegrate ? node.branch.fullName : null,
+                          rebaseName: canIntegrate ? node.branch.fullName : null,
+                          renameName: null,
+                        },
                       )
                     }
                   />
@@ -666,7 +706,11 @@ export function Sidebar({
                     onNewBranch={onNewBranch}
                     onDelete={() => undefined}
                     onMenu={(x, y) =>
-                      openMenu({ clientX: x, clientY: y }, tag.name, null, null, hash ?? tag.name)
+                      openMenu({ clientX: x, clientY: y }, tag.name, null, null, hash ?? tag.name, {
+                        mergeName: null,
+                        rebaseName: null,
+                        renameName: null,
+                      })
                     }
                   />
                 );
@@ -767,6 +811,32 @@ export function Sidebar({
                   Checkout…
                 </button>
               )}
+              {menu.mergeName && (
+                <button
+                  className="context-item"
+                  type="button"
+                  title={`Merge ${menu.mergeName} into ${currentBranch}`}
+                  onClick={() => {
+                    onMerge(menu.mergeName as string);
+                    setMenu(null);
+                  }}
+                >
+                  Merge into {currentBranch}…
+                </button>
+              )}
+              {menu.rebaseName && (
+                <button
+                  className="context-item"
+                  type="button"
+                  title={`Rebase ${currentBranch} onto ${menu.rebaseName}`}
+                  onClick={() => {
+                    onRebase(menu.rebaseName as string);
+                    setMenu(null);
+                  }}
+                >
+                  Rebase {currentBranch} onto {menu.rebaseName}…
+                </button>
+              )}
               <button
                 className="context-item"
                 type="button"
@@ -777,6 +847,18 @@ export function Sidebar({
               >
                 New branch from here…
               </button>
+              {menu.renameName && (
+                <button
+                  className="context-item"
+                  type="button"
+                  onClick={() => {
+                    onRename(menu.renameName as string);
+                    setMenu(null);
+                  }}
+                >
+                  Rename…
+                </button>
+              )}
               {menu.deleteName && (
                 <button
                   className="context-item context-item--danger"
