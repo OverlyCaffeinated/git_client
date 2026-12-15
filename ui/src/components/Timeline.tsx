@@ -567,9 +567,9 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
                       background: selected
                         ? 'var(--row-selected-bg, rgba(88, 166, 255, 0.14))'
                         : isAnchor
-                          ? 'rgba(88, 166, 255, 0.12)'
+                          ? 'var(--row-compare-anchor-bg, rgba(88, 166, 255, 0.12))'
                           : isTarget
-                            ? 'rgba(163, 113, 247, 0.14)'
+                            ? 'var(--row-compare-target-bg, rgba(163, 113, 247, 0.14))'
                             : undefined,
                       borderBottom: '1px solid var(--row-border, rgba(139, 148, 158, 0.1))',
                     }}

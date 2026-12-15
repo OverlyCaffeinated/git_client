@@ -143,6 +143,9 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
   // File B's result), while `allRequestRef` keeps "All files" independent of
   // single-file clicks (GIT-64 review).
   const pathRequestRef = React.useRef<Map<string, number>>(new Map());
+  // Monotonic across the whole modal lifetime: `pathRequestRef.clear()` on a
+  // swap/mode toggle must never reissue an id that an in-flight request holds.
+  const nextPathRequestIdRef = React.useRef(0);
   const allRequestRef = React.useRef(0);
   const loadPatchRef = React.useRef<(summary: FileDiffSummary, force?: boolean) => Promise<void>>(
     async () => {},
@@ -180,7 +183,7 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
   const loadPatch = React.useCallback(
     async (summary: FileDiffSummary, force = false): Promise<void> => {
       if (!source || (!force && (patches[summary.path] || loadingPaths.has(summary.path)))) return;
-      const requestId = (pathRequestRef.current.get(summary.path) ?? 0) + 1;
+      const requestId = ++nextPathRequestIdRef.current;
       pathRequestRef.current.set(summary.path, requestId);
       setLoadingPaths((previous) => new Set(previous).add(summary.path));
       setErrors((previous) => ({ ...previous, [summary.path]: '' }));
@@ -309,6 +312,9 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
     pathRequestRef.current.clear();
     allRequestRef.current += 1;
     initialAppliedRef.current = false;
+    // A filter from the previous comparison must not hide the auto-selected
+    // first file or produce "No patch is available for this file".
+    setFilter('');
     setSelectedPath(null);
     setPatches({});
     setLoadingPaths(new Set());
@@ -319,7 +325,16 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
   }, []);
 
   const changeCompare = (next: CompareRequest): void => {
-    if (!onCompareChange) return;
+    if (!onCompareChange || !compare) return;
+    // Clicking the already-active mode button is a no-op: do not drop caches
+    // and refetch the same comparison for nothing.
+    if (
+      next.base === compare.base &&
+      next.target === compare.target &&
+      next.threeDot === compare.threeDot
+    ) {
+      return;
+    }
     resetPatches();
     onCompareChange(next.base, next.target, next.baseLabel, next.targetLabel, next.threeDot);
   };

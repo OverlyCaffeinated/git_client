@@ -706,7 +706,7 @@ export function Sidebar({
                         node.branch.isActive ? null : node.branch.name,
                         node.branch.isActive ? null : node.branch.name,
                         node.branch.tipHash ?? node.branch.name,
-                        node.branch.tipHash,
+                        node.branch.isActive ? null : node.branch.tipHash,
                         node.branch.name,
                       )
                     }
@@ -763,7 +763,7 @@ export function Sidebar({
                         null,
                         node.branch.tipHash ?? node.branch.fullName,
                         node.branch.tipHash,
-                        node.branch.name,
+                        node.branch.fullName,
                       )
                     }
                   />
