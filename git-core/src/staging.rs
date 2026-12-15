@@ -6,8 +6,8 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::diff::{cap_total_lines, parse_unified_diff, MAX_COMMIT_DIFF_LINES, MAX_DIFF_LINES};
 use crate::error::{GitError, GitErrorKind, Result};
-use crate::model::{DiffHunk, DiffLine, FileDiff, FileStatus, LineOrigin};
-use crate::util::run_git;
+use crate::model::{DiffHunk, DiffLine, FileDiff, FileStatus, LineOrigin, PatchTarget};
+use crate::util::{run_git, run_git_stdin};
 use crate::GitRepo;
 
 /// Only the first 8 KiB of an untracked file are examined for NUL bytes.
@@ -90,6 +90,27 @@ impl GitRepo {
                 ["--literal-pathspecs", "restore", "--staged", "--", "."],
             )?;
         }
+        Ok(())
+    }
+
+    /// Apply a unified patch to the index or the work tree (GIT-70).
+    ///
+    /// The patch is streamed to `git apply -` through a piped stdin, so no
+    /// temporary file or shell is involved. `--cached` targets the index,
+    /// `--reverse` turns a forward patch into an unstage/discard operation, and
+    /// `--whitespace=nowarn` keeps harmless trailing whitespace from blocking
+    /// an otherwise valid hunk. Failures carry Git's stderr on the structured
+    /// `GitError`, so the UI can show an actionable message with raw details.
+    pub fn apply_patch(&self, patch: &str, target: PatchTarget, reverse: bool) -> Result<()> {
+        let mut args: Vec<&str> = vec!["apply", "--whitespace=nowarn"];
+        if target == PatchTarget::Index {
+            args.push("--cached");
+        }
+        if reverse {
+            args.push("--reverse");
+        }
+        args.push("-");
+        run_git_stdin(self.root(), &args, patch.as_bytes())?;
         Ok(())
     }
 
@@ -444,6 +465,7 @@ impl GitRepo {
                 old_number: None,
                 new_number: Some(i + 1),
                 content,
+                no_newline: false,
             })
             .collect();
         let hunk = DiffHunk {
@@ -1537,5 +1559,157 @@ mod tests {
             "keep\n"
         );
         let _ = fs::remove_file(&outside);
+    }
+
+    /// A patch in the same shape the UI's patchBuilder emits (context included,
+    /// no `index` line needed by `git apply`).
+    fn one_change_patch() -> &'static str {
+        concat!(
+            "diff --git a/file.txt b/file.txt\n",
+            "--- a/file.txt\n",
+            "+++ b/file.txt\n",
+            "@@ -1,3 +1,3 @@\n",
+            " a\n",
+            "-b\n",
+            "+B\n",
+            " c\n",
+        )
+    }
+
+    #[test]
+    fn apply_patch_stages_unstages_and_discards_a_hunk() {
+        let t = TestRepo::new();
+        t.write("file.txt", b"a\nb\nc\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "base"]);
+
+        t.write("file.txt", b"a\nB\nc\n");
+        // Stage: patch from the unstaged diff goes to the index.
+        t.repo
+            .apply_patch(one_change_patch(), PatchTarget::Index, false)
+            .expect("stage hunk");
+        let status = t.repo.worktree_status().expect("status after stage");
+        assert_eq!(status.staged.len(), 1);
+        assert_eq!(status.staged[0].path, "file.txt");
+        assert!(status.unstaged.is_empty());
+
+        // Unstage: the same patch applied in reverse removes it from the index.
+        t.repo
+            .apply_patch(one_change_patch(), PatchTarget::Index, true)
+            .expect("unstage hunk");
+        let status = t.repo.worktree_status().expect("status after unstage");
+        assert!(status.staged.is_empty());
+        assert_eq!(status.unstaged.len(), 1);
+
+        // Discard: reverse-apply to the work tree, leaving the index intact.
+        t.repo
+            .apply_patch(one_change_patch(), PatchTarget::Worktree, true)
+            .expect("discard hunk");
+        assert_eq!(
+            fs::read_to_string(t.dir.join("file.txt")).expect("restored file"),
+            "a\nb\nc\n"
+        );
+        let status = t.repo.worktree_status().expect("status after discard");
+        assert!(status.staged.is_empty());
+        assert!(status.unstaged.is_empty());
+    }
+
+    #[test]
+    fn apply_patch_supports_partial_hunks_and_no_newline_markers() {
+        let t = TestRepo::new();
+        t.write("file.txt", b"a\nb\nc\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "base"]);
+
+        // Only the first of two changes: the unselected deletion becomes a
+        // context line so the resulting index keeps `b` (not `B`).
+        t.write("file.txt", b"A\nB\nc\n");
+        let partial = concat!(
+            "diff --git a/file.txt b/file.txt\n",
+            "--- a/file.txt\n",
+            "+++ b/file.txt\n",
+            "@@ -1,3 +1,3 @@\n",
+            "-a\n",
+            "+A\n",
+            " b\n",
+            " c\n",
+        );
+        t.repo
+            .apply_patch(partial, PatchTarget::Index, false)
+            .expect("stage selected line");
+        let staged = t
+            .repo
+            .working_file_diff(true, "file.txt", None)
+            .expect("staged diff")
+            .expect("staged file");
+        let staged_text: String = staged.hunks[0]
+            .lines
+            .iter()
+            .map(|line| {
+                let marker = match line.origin {
+                    LineOrigin::Context => ' ',
+                    LineOrigin::Deletion => '-',
+                    LineOrigin::Addition => '+',
+                };
+                format!("{marker}{}", line.content)
+            })
+            .collect();
+        assert!(staged_text.contains("+A"), "{staged_text}");
+        assert!(!staged_text.contains("+B"), "{staged_text}");
+
+        // A file without a trailing newline needs the marker on both sides.
+        let u = TestRepo::new();
+        u.write("tail.txt", b"one");
+        u.git(&["add", "-A"]);
+        u.git(&["commit", "-q", "-m", "base"]);
+        u.write("tail.txt", b"two");
+        let no_newline = concat!(
+            "diff --git a/tail.txt b/tail.txt\n",
+            "--- a/tail.txt\n",
+            "+++ b/tail.txt\n",
+            "@@ -1 +1 @@\n",
+            "-one\n",
+            "\\ No newline at end of file\n",
+            "+two\n",
+            "\\ No newline at end of file\n",
+        );
+        u.repo
+            .apply_patch(no_newline, PatchTarget::Index, false)
+            .expect("stage no-newline hunk");
+        let staged = u
+            .repo
+            .working_file_diff(true, "tail.txt", None)
+            .expect("staged diff")
+            .expect("staged file");
+        assert!(staged.hunks[0]
+            .lines
+            .iter()
+            .any(|line| line.content == "two" && line.no_newline));
+    }
+
+    #[test]
+    fn apply_patch_reports_stale_patches_as_structured_errors() {
+        let t = TestRepo::new();
+        t.write("file.txt", b"a\nb\nc\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "base"]);
+
+        // The work tree no longer matches the patch's preimage.
+        let err = t
+            .repo
+            .apply_patch(one_change_patch(), PatchTarget::Worktree, true)
+            .expect_err("stale patch must fail");
+        assert_eq!(err.kind, GitErrorKind::GitCommand);
+        assert!(
+            err.details
+                .as_deref()
+                .is_some_and(|details| details.contains("git apply") && details.contains("patch failed")),
+            "details should carry git's stderr: {:?}",
+            err.details
+        );
+        assert_eq!(
+            fs::read_to_string(t.dir.join("file.txt")).expect("file unchanged"),
+            "a\nb\nc\n"
+        );
     }
 }

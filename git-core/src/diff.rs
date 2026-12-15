@@ -450,6 +450,7 @@ impl FileBuilder {
                     old_number: Some(hunk.old_cursor),
                     new_number: Some(hunk.new_cursor),
                     content: content.to_string(),
+                    no_newline: false,
                 });
                 hunk.old_cursor += 1;
                 hunk.new_cursor += 1;
@@ -462,6 +463,7 @@ impl FileBuilder {
                     old_number: Some(hunk.old_cursor),
                     new_number: None,
                     content: content.to_string(),
+                    no_newline: false,
                 });
                 hunk.old_cursor += 1;
                 hunk.old_remaining = hunk.old_remaining.saturating_sub(1);
@@ -472,9 +474,20 @@ impl FileBuilder {
                     old_number: None,
                     new_number: Some(hunk.new_cursor),
                     content: content.to_string(),
+                    no_newline: false,
                 });
                 hunk.new_cursor += 1;
                 hunk.new_remaining = hunk.new_remaining.saturating_sub(1);
+            }
+        }
+    }
+
+    /// `\ No newline at end of file` belongs to the line just before it. Keep
+    /// that bit so the UI can rebuild an applicable patch (GIT-70).
+    fn mark_no_newline(&mut self) {
+        if let Some(hunk) = self.current_hunk.as_mut() {
+            if let Some(line) = hunk.lines.last_mut() {
+                line.no_newline = true;
             }
         }
     }
@@ -630,7 +643,9 @@ pub(crate) fn parse_unified_diff(repo: &GitRepo, text: &str) -> Result<Vec<FileD
             .is_some_and(|h| h.old_remaining > 0 || h.new_remaining > 0);
         if in_hunk {
             if line.starts_with('\\') {
-                // "\ No newline at end of file": metadata, not a diff line.
+                // "\ No newline at end of file": metadata, not a diff line,
+                // but the patch builder needs to know which line it belongs to.
+                builder.mark_no_newline();
                 continue;
             }
             if line.starts_with(' ') || line.starts_with('-') || line.starts_with('+') {
@@ -673,7 +688,7 @@ pub(crate) fn parse_unified_diff(repo: &GitRepo, text: &str) -> Result<Vec<FileD
         } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
             builder.is_binary = true;
         } else if line.starts_with('\\') {
-            continue;
+            builder.mark_no_newline();
         } else {
             builder.append_line(line);
         }
@@ -1707,6 +1722,7 @@ mod tests {
             old_number: None,
             new_number: Some(1),
             content: "x".to_string(),
+            no_newline: false,
         };
         let big = FileDiff {
             path: "big.txt".to_string(),

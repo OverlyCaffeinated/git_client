@@ -34,6 +34,7 @@ import { ShortcutsOverlay } from './components/ShortcutsOverlay';
 import { BranchNameDialog } from './components/BranchNameDialog';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { FullDiffModal, type FullDiffSource } from './components/FullDiffModal';
+import type { PatchRequest } from './components/patchBuilder';
 import { useShortcuts } from './hooks/useShortcuts';
 
 interface ErrorLike {
@@ -290,6 +291,12 @@ export default function App() {
   // Destructive discards are always confirmed; the two buckets are derived
   // from the displayed status before the dialog opens (GIT-69).
   const [discardDialog, setDiscardDialog] = useState<DiscardOptions | null>(null);
+  // GIT-70: hunk/line patches are confirmed (discard) and applied here so both
+  // the Changes pane and the full-diff modal share one RPC + status merge path.
+  const [patchDialog, setPatchDialog] = useState<PatchRequest | null>(null);
+  const [patchRevision, setPatchRevision] = useState(0);
+  const patchInFlightRef = useRef(false);
+  const patchRequestRef = useRef(0);
   // `workingDiff` is only loaded for an explicit "All files"/"Full diff"
   // action; a StagingPanel click fetches that one file via getWorkingFileDiff.
   const [workingDiff, setWorkingDiff] = useState<FileDiff[]>([]);
@@ -354,6 +361,12 @@ export default function App() {
   const statusLoading = !!snapshot && status === null;
   const stagedSignature =
     status?.staged.map((file) => `${file.path}:${file.status}`).join('\u0000') ?? '';
+  // "All files" can mix staged and unstaged patches: each hunk gets the
+  // matching action from the status the user actually saw.
+  const stagedPaths = useMemo(
+    () => new Set((status?.staged ?? []).map((file) => file.path)),
+    [status],
+  );
 
   // A selection only makes sense while its file is still in the section it was
   // picked from. Deriving this instead of trusting the raw state keeps the diff
@@ -439,6 +452,9 @@ export default function App() {
     setBranchStartPoint(undefined);
     setDeleteDialog(null);
     setDiscardDialog(null);
+    setPatchDialog(null);
+    patchInFlightRef.current = false;
+    patchRequestRef.current += 1;
     setFocusCommitSummary(false);
     deleteRequestRef.current += 1;
     fullDiffRequestRef.current += 1;
@@ -497,6 +513,7 @@ export default function App() {
     snapshot,
     workingStaged,
     stagedSignature,
+    patchRevision,
     pushToast,
   ]);
 
@@ -540,6 +557,7 @@ export default function App() {
     showAllWorkingFiles,
     snapshot,
     status,
+    patchRevision,
     pushToast,
   ]);
 
@@ -706,6 +724,60 @@ export default function App() {
       api.discardFiles(path, dialog.trackedPaths, dialog.untrackedPaths),
     );
   }, [discardDialog, selectedWorkingFile, runMutation]);
+
+  // One patch path for both diff viewers. `runMutation` merges the returned
+  // WorkingTreeStatus via applyStatus, which replaces `snapshot` and makes the
+  // effects above refetch just the visible file's patch — no history walk.
+  const applyPatch = useCallback(
+    async (request: PatchRequest): Promise<void> => {
+      if (!repoPath || patchInFlightRef.current) return;
+      patchInFlightRef.current = true;
+      const originTabId = activeTabId;
+      const originPath = repoPath;
+      // Capture a counter so a response landing after a tab/repo switch (or a
+      // superseded patch) cannot bump the wrong view's revision or modal state.
+      const requestId = ++patchRequestRef.current;
+      const done =
+        request.action === 'stage'
+          ? 'Changes staged.'
+          : request.action === 'unstage'
+            ? 'Changes unstaged.'
+            : 'Changes discarded.';
+      try {
+        const ok = await runMutation(
+          (path) => api.applyWorkingPatch(path, request.patch, request.target, request.reverse),
+          done,
+        );
+        if (
+          ok &&
+          requestId === patchRequestRef.current &&
+          activeTabIdRef.current === originTabId &&
+          repoPathRef.current === originPath
+        ) {
+          // Refreshes the Changes pane's selected patch and the open modal.
+          setPatchRevision((value) => value + 1);
+        }
+      } finally {
+        patchInFlightRef.current = false;
+      }
+    },
+    [repoPath, activeTabId, runMutation],
+  );
+
+  const handleApplyPatch = useCallback(
+    (request: PatchRequest): void => {
+      if (patchDialog) return;
+      if (request.action === 'discard') setPatchDialog(request);
+      else void applyPatch(request);
+    },
+    [applyPatch, patchDialog],
+  );
+
+  const handlePatchDiscardConfirm = useCallback((): void => {
+    const request = patchDialog;
+    setPatchDialog(null);
+    if (request) void applyPatch(request);
+  }, [patchDialog, applyPatch]);
 
   const handleCommit = useCallback(
     async (summary: string, description: string): Promise<boolean> => {
@@ -989,7 +1061,9 @@ export default function App() {
   // Escape is handled globally (not just on .modal-card) so it closes the
   // active dialog/overlay even when focus is on static text or document.body.
   const handleEscape = useCallback(() => {
-    if (fullDiff) {
+    if (patchDialog) {
+      setPatchDialog(null);
+    } else if (fullDiff) {
       closeFullDiff();
     } else if (discardDialog) {
       setDiscardDialog(null);
@@ -1000,7 +1074,7 @@ export default function App() {
     } else {
       setShortcutsOpen(false);
     }
-  }, [fullDiff, closeFullDiff, discardDialog, deleteDialog, branchDialogOpen]);
+  }, [patchDialog, fullDiff, closeFullDiff, discardDialog, deleteDialog, branchDialogOpen]);
 
   // Background shortcuts must not fire behind an open modal or shortcuts overlay.
   // Esc stays active via handleEscape so the dialog can always be dismissed.
@@ -1009,6 +1083,7 @@ export default function App() {
     branchDialogOpen ||
     deleteDialog !== null ||
     discardDialog !== null ||
+    patchDialog !== null ||
     fullDiff !== null;
 
   const fullDiffTitle =
@@ -1202,7 +1277,15 @@ export default function App() {
                       </button>
                     </div>
                   )}
-                  <DiffView files={visibleWorkingDiff} loading={changesLoading} repoPath={repoPath} />
+                  <DiffView
+                    files={visibleWorkingDiff}
+                    loading={changesLoading}
+                    repoPath={repoPath}
+                    mode="working"
+                    staged={workingStaged}
+                    stagedPaths={stagedPaths}
+                    onApplyPatch={handleApplyPatch}
+                  />
                 </div>
               )}
             </div>
@@ -1227,6 +1310,8 @@ export default function App() {
           repoPath={repoPath}
           initialPath={fullDiffInitialPath}
           source={fullDiffSource}
+          onApplyPatch={handleApplyPatch}
+          reloadToken={patchRevision}
           onClose={closeFullDiff}
         />
       )}
@@ -1326,6 +1411,23 @@ export default function App() {
               </>
             );
           })()}
+        </ConfirmDialog>
+      )}
+
+      {patchDialog && (
+        <ConfirmDialog
+          open
+          danger
+          title={patchDialog.description.startsWith('Discard') ? 'Discard changes?' : 'Apply patch?'}
+          confirmLabel={patchDialog.description.startsWith('Discard') ? 'Discard' : 'Apply'}
+          onConfirm={handlePatchDiscardConfirm}
+          onCancel={() => setPatchDialog(null)}
+        >
+          <p>
+            {patchDialog.description} from this working-tree diff?
+          </p>
+          <p><strong>This cannot be undone.</strong> The matching lines will be
+            reverted to the staged version in the work tree.</p>
         </ConfirmDialog>
       )}
     </div>

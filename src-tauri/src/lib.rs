@@ -94,6 +94,7 @@ pub fn run() {
             commands::stage_files,
             commands::unstage_files,
             commands::discard_files,
+            commands::apply_working_patch,
             commands::stage_all,
             commands::unstage_all,
             commands::commit,
