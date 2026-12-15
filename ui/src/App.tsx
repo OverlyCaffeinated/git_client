@@ -24,6 +24,23 @@ import type {
   WorkingTreeStatus,
 } from './types';
 import { conflictCount, operationLabel } from './operation';
+import {
+  CENTER_MIN,
+  clamp,
+  fitWidths,
+  layoutOverhead,
+  LEFT_MAX,
+  LEFT_MIN,
+  LEFT_VISIBLE_KEY,
+  LEFT_WIDTH_KEY,
+  LAYOUT_BUFFER,
+  RIGHT_MAX,
+  RIGHT_MIN,
+  RIGHT_VISIBLE_KEY,
+  RIGHT_WIDTH_KEY,
+  storedBoolean,
+  workspaceGridColumns,
+} from './paneLayout';
 
 import { TopBar, type SyncOperation } from './components/TopBar';
 import { Sidebar } from './components/Sidebar';
@@ -135,48 +152,10 @@ interface DeleteDialogState {
   step: DeleteStep;
 }
 
-/* ---------- Resizable panes (GIT-28) ---------- */
-const LEFT_WIDTH_KEY = 'git.panes.leftWidth';
-const RIGHT_WIDTH_KEY = 'git.panes.rightWidth';
-const LEFT_MIN = 200;
-const LEFT_MAX = 420;
-const RIGHT_MIN = 300;
-const RIGHT_MAX = 700;
-const CENTER_MIN = 340;
-const HANDLE_WIDTH = 6;
-/* .workspace has four 1px gaps between its five tracks. */
-const GAP_TOTAL = 4;
-/* Spare room for borders/rounding so the grid never overflows the viewport. */
-const LAYOUT_BUFFER = 24;
-/* Minimum space the three panes need: 200 + 6 + 340 + 6 + 300 + 4 = 856px. */
-const LAYOUT_MIN = LEFT_MIN + RIGHT_MIN + CENTER_MIN + HANDLE_WIDTH * 2 + GAP_TOTAL;
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
-}
-
-/**
- * Keep the displayed pane widths inside the window. Persisted widths stay
- * unchanged (so they remain valid and are restored when the window widens);
- * only the widths used by the grid are temporarily reduced when necessary.
- */
-function fitWidths(left: number, right: number, windowWidth: number): [number, number] {
-  const l = clamp(left, LEFT_MIN, LEFT_MAX);
-  const r = clamp(right, RIGHT_MIN, RIGHT_MAX);
-  if (windowWidth <= LAYOUT_MIN) return [LEFT_MIN, RIGHT_MIN];
-  const maxSides =
-    windowWidth - CENTER_MIN - HANDLE_WIDTH * 2 - GAP_TOTAL - LAYOUT_BUFFER;
-  let overflow = l + r - maxSides;
-  if (overflow <= 0) return [l, r];
-
-  // Reduce the detail pane first, then the sidebar, never below their minimums.
-  const rightShrink = Math.min(r - RIGHT_MIN, overflow);
-  const fittedRight = r - rightShrink;
-  overflow -= rightShrink;
-  const leftShrink = Math.min(l - LEFT_MIN, overflow);
-  return [l - leftShrink, fittedRight];
-}
-
+/* ---------- Resizable panes (GIT-28 / GIT-81) ---------- */
+// Width fitting, grid tracks and visibility parsing live in the pure
+// `paneLayout` module; only host storage stays here so those helpers remain
+// testable in plain Node without a DOM or a host adapter.
 function storedWidth(key: string, fallback: number, min: number, max: number): number {
   try {
     const raw = host.getStoredValue(key);
@@ -318,6 +297,14 @@ export default function App() {
   const [rightWidth, setRightWidth] = useState(() =>
     storedWidth(RIGHT_WIDTH_KEY, 380, RIGHT_MIN, RIGHT_MAX),
   );
+  // GIT-81: visibility is app-level and persisted per host. The widths above
+  // are never reset by a hide/show, so the last dragged size is restored.
+  const [leftVisible, setLeftVisible] = useState(() =>
+    storedBoolean(LEFT_VISIBLE_KEY, (key) => host.getStoredValue(key)),
+  );
+  const [rightVisible, setRightVisible] = useState(() =>
+    storedBoolean(RIGHT_VISIBLE_KEY, (key) => host.getStoredValue(key)),
+  );
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -445,8 +432,13 @@ export default function App() {
   }, []);
 
   const [visibleLeftWidth, visibleRightWidth] = useMemo(
-    () => fitWidths(leftWidth, rightWidth, viewportWidth),
-    [leftWidth, rightWidth, viewportWidth],
+    () => fitWidths(leftWidth, rightWidth, viewportWidth, leftVisible, rightVisible),
+    [leftWidth, rightWidth, viewportWidth, leftVisible, rightVisible],
+  );
+  const workspaceColumns = useMemo(
+    () =>
+      workspaceGridColumns(visibleLeftWidth, visibleRightWidth, leftVisible, rightVisible),
+    [visibleLeftWidth, visibleRightWidth, leftVisible, rightVisible],
   );
 
   const layout = useMemo(() => computeGraphLayout(snapshot), [snapshot]);
@@ -491,6 +483,8 @@ export default function App() {
           hasChanges,
           unborn: !!snapshot?.head?.unborn,
           detached: !!snapshot?.head?.detached,
+          leftVisible,
+          rightVisible,
         },
       });
     },
@@ -505,6 +499,8 @@ export default function App() {
       loading,
       syncing,
       hasChanges,
+      leftVisible,
+      rightVisible,
     ],
   );
 
@@ -545,19 +541,30 @@ export default function App() {
     }
   }, [leftWidth, rightWidth]);
 
+  // Visibility survives reloads in localStorage (Tauri) and webview state
+  // (VS Code). A failed write never blocks a toggle.
+  useEffect(() => {
+    try {
+      host.setStoredValue(LEFT_VISIBLE_KEY, String(leftVisible));
+      host.setStoredValue(RIGHT_VISIBLE_KEY, String(rightVisible));
+    } catch {
+      // Storage may be unavailable; toggling still works for this session.
+    }
+  }, [leftVisible, rightVisible]);
+
   const startResize = useCallback(
     (side: 'left' | 'right') => (event: ReactPointerEvent<HTMLDivElement>) => {
       event.preventDefault();
       const handle = event.currentTarget;
       const startX = event.clientX;
       const startWidth = side === 'left' ? visibleLeftWidth : visibleRightWidth;
+      const { handles, gaps } = layoutOverhead(leftVisible, rightVisible);
       handle.classList.add('resize-handle--active');
       document.body.classList.add('is-resizing');
 
       const onMove = (move: PointerEvent) => {
         const delta = move.clientX - startX;
-        const available =
-          viewportWidth - CENTER_MIN - HANDLE_WIDTH * 2 - GAP_TOTAL - LAYOUT_BUFFER;
+        const available = viewportWidth - CENTER_MIN - handles - gaps - LAYOUT_BUFFER;
         if (side === 'left') {
           const max = Math.min(LEFT_MAX, available - visibleRightWidth);
           setLeftWidth(clamp(startWidth + delta, LEFT_MIN, Math.max(LEFT_MIN, max)));
@@ -576,8 +583,19 @@ export default function App() {
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
     },
-    [visibleLeftWidth, visibleRightWidth, viewportWidth],
+    [visibleLeftWidth, visibleRightWidth, viewportWidth, leftVisible, rightVisible],
   );
+
+  // Sidebar toggles ignore shortcuts/palette actions without an open repo.
+  // The TopBar buttons are disabled in that state, so they cannot call these.
+  const toggleLeftSidebar = useCallback(() => {
+    if (!snapshot) return;
+    setLeftVisible((visible) => !visible);
+  }, [snapshot]);
+  const toggleRightSidebar = useCallback(() => {
+    if (!snapshot) return;
+    setRightVisible((visible) => !visible);
+  }, [snapshot]);
 
   // A new repository or a file that moved out of its section invalidates the
   // file selection and its "show all files" scope.
@@ -1632,6 +1650,9 @@ export default function App() {
   // summary field. The field only exists once the Changes tab is mounted, so
   // focus it in an effect after that render instead of querying too early.
   const handleCommitShortcut = useCallback(() => {
+    // The composer lives in the right pane: reveal it before focusing so the
+    // field exists on the render that the focus effect runs (GIT-81).
+    setRightVisible(true);
     setRightTab('changes');
     setFocusCommitSummary(true);
     // Reveal status if it is still pending, without blocking the focus jump.
@@ -1674,11 +1695,21 @@ export default function App() {
           void setHistoryScope(action.scope);
           break;
         case 'showChanges':
+          // Both commands explicitly target the right pane, so a hidden pane
+          // must come back (unlike a passive commit-row click).
+          setRightVisible(true);
           setRightTab('changes');
           ensureStatus();
           break;
         case 'showInspector':
+          setRightVisible(true);
           setRightTab('inspector');
+          break;
+        case 'toggleLeftSidebar':
+          toggleLeftSidebar();
+          break;
+        case 'toggleRightSidebar':
+          toggleRightSidebar();
           break;
         case 'openFullDiff':
           openWorkingDiff();
@@ -1737,6 +1768,8 @@ export default function App() {
       openRepoInNewTab,
       openRepo,
       repoPath,
+      toggleLeftSidebar,
+      toggleRightSidebar,
     ],
   );
 
@@ -1893,6 +1926,8 @@ export default function App() {
       onCloseTab: handleCloseActiveTab,
       onPalette: openPalette,
       onToggleShortcuts: () => setShortcutsOpen((open) => !open),
+      onToggleLeftSidebar: toggleLeftSidebar,
+      onToggleRightSidebar: toggleRightSidebar,
       onEscape: handleEscape,
       onNavigate: moveSelection,
     },
@@ -1923,6 +1958,10 @@ export default function App() {
         onPull={handlePull}
         onPush={handlePush}
         syncing={syncing}
+        leftVisible={leftVisible}
+        rightVisible={rightVisible}
+        onToggleLeftSidebar={toggleLeftSidebar}
+        onToggleRightSidebar={toggleRightSidebar}
       />
 
       {snapshot?.operation && (
@@ -1945,7 +1984,15 @@ export default function App() {
                 <button
                   type="button"
                   className="operation-banner-link"
-                  onClick={() => openResolver(conflictedPaths()[0])}
+                  onClick={() => {
+                    // Conflicts are resolved in the right pane: reveal it.
+                    setRightVisible(true);
+                    setRightTab('changes');
+                    // Status may still be pending after a tab/repo switch: ask
+                    // for it now so the conflicted files actually appear.
+                    ensureStatus();
+                    openResolver(conflictedPaths()[0]);
+                  }}
                   title="Open the three-way resolver on the first conflicted file"
                 >
                   Resolve Conflicts →
@@ -1981,13 +2028,13 @@ export default function App() {
       )}
 
       {snapshot ? (
-        <div
-          className="workspace"
-          style={{
-            gridTemplateColumns: `${visibleLeftWidth}px ${HANDLE_WIDTH}px minmax(${CENTER_MIN}px, 1fr) ${HANDLE_WIDTH}px ${visibleRightWidth}px`,
-          }}
-        >
-          <aside className="pane sidebar-pane">
+        <div className="workspace" style={{ gridTemplateColumns: workspaceColumns }}>
+          <aside
+            className="pane sidebar-pane"
+            // `display: none` keeps the pane mounted (filter text, expanded
+            // folders and selection survive) while CSS Grid gives it no track.
+            style={{ display: leftVisible ? undefined : 'none' }}
+          >
             <Sidebar
               key={activeTabId}
               snapshot={snapshot}
@@ -2014,14 +2061,16 @@ export default function App() {
             />
           </aside>
 
-          <div
-            className="resize-handle"
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="Resize branches sidebar"
-            title="Drag to resize the branches sidebar"
-            onPointerDown={startResize('left')}
-          />
+          {leftVisible && (
+            <div
+              className="resize-handle"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize branches sidebar"
+              title="Drag to resize the branches sidebar"
+              onPointerDown={startResize('left')}
+            />
+          )}
 
           {/* Timeline embeds GraphCanvas and owns its own scroll container. */}
           <main className="pane center-pane">
@@ -2059,16 +2108,23 @@ export default function App() {
             />
           </main>
 
-          <div
-            className="resize-handle"
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="Resize detail sidebar"
-            title="Drag to resize the detail panel"
-            onPointerDown={startResize('right')}
-          />
+          {rightVisible && (
+            <div
+              className="resize-handle"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize detail sidebar"
+              title="Drag to resize the detail panel"
+              onPointerDown={startResize('right')}
+            />
+          )}
 
-          <section className="pane detail-pane">
+          <section
+            className="pane detail-pane"
+            // Same as the sidebar: hide, never unmount, so an in-progress
+            // CommitComposer draft and StagingPanel selection are preserved.
+            style={{ display: rightVisible ? undefined : 'none' }}
+          >
             <div className="pane-tabs" role="tablist" aria-label="Detail views">
               <button
                 type="button"

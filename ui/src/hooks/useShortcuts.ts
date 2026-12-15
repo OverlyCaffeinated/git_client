@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import {
   detectMacPlatform,
   isPaletteShortcut,
+  isPaneToggleShortcut,
   isShortcutEnabled,
   type ShortcutHostKind,
 } from './shortcutPolicy';
@@ -17,6 +18,9 @@ export interface ShortcutHandlers {
   /** Cmd/Ctrl+K (or the VS Code fallbacks) opens the command palette. */
   onPalette?: () => void;
   onToggleShortcuts?: () => void;
+  /** Mod+[ / Mod+] show or hide the workspace sidebars (GIT-81). */
+  onToggleLeftSidebar?: () => void;
+  onToggleRightSidebar?: () => void;
   /** Focus the commit search field (Mod+F or `/`, GIT-73). */
   onSearch?: () => void;
   onEscape?: () => void;
@@ -105,6 +109,16 @@ export function useShortcuts(
       if (isPaletteShortcut(event, host, isMac)) {
         event.preventDefault();
         current.onPalette?.();
+        return;
+      }
+
+      // Sidebar toggles are checked before the single-key switch (brackets are
+      // not letters, but this keeps their exact-modifier policy in one place).
+      const paneToggle = isPaneToggleShortcut(event, host, isMac);
+      if (paneToggle) {
+        event.preventDefault();
+        if (paneToggle === 'toggleLeftSidebar') current.onToggleLeftSidebar?.();
+        else current.onToggleRightSidebar?.();
         return;
       }
 
