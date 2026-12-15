@@ -347,6 +347,12 @@ export default function App() {
 
   const layout = useMemo(() => computeGraphLayout(snapshot), [snapshot]);
   const status = snapshot?.status ?? null;
+  // Amend mode (GIT-71) needs HEAD's message and the active branch's tracking
+  // state. HEAD can be outside the loaded history page, so the composer falls
+  // back to getCommitDetail when headCommit is null.
+  const headHash = snapshot?.head?.commitHash ?? null;
+  const headCommit = snapshot?.commits.find((commit) => commit.hash === headHash) ?? null;
+  const hasUpstream = !!snapshot?.branches.find((branch) => branch.isActive)?.upstream;
   const stagedCount = status?.staged.length ?? 0;
   const hasChanges =
     !!status && status.staged.length + status.unstaged.length + status.untracked.length > 0;
@@ -708,7 +714,7 @@ export default function App() {
   }, [discardDialog, selectedWorkingFile, runMutation]);
 
   const handleCommit = useCallback(
-    async (summary: string, description: string): Promise<boolean> => {
+    async (summary: string, description: string, amend = false): Promise<boolean> => {
       // Block duplicate submissions, conflict resolution, and commits while
       // working-tree status is still loading. The composer keeps its inputs
       // enabled during that window, so this handler is the submission guard.
@@ -722,8 +728,8 @@ export default function App() {
       setCommittingTabs((prev) => ({ ...prev, [tabId]: true }));
       try {
         return await runMutation(
-          (path) => api.commitChanges(path, { summary, description }),
-          'Commit created.',
+          (path) => api.commitChanges(path, { summary, description, amend }),
+          amend ? 'Commit amended.' : 'Commit created.',
         );
       } finally {
         commitInFlight.current[tabId] = false;
@@ -1185,6 +1191,12 @@ export default function App() {
                     hasConflicts={hasConflicts}
                     statusLoading={statusLoading}
                     submitting={committing}
+                    headUnborn={snapshot.head.unborn}
+                    hasUpstream={hasUpstream}
+                    ahead={snapshot.ahead}
+                    repoPath={repoPath}
+                    headHash={headHash}
+                    headCommit={headCommit}
                     onCommit={handleCommit}
                   />
                   {effectiveSelection && (

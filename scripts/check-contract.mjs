@@ -233,7 +233,7 @@ if (/\bstart_point\b/.test(branchTs)) {
   fail('BranchOptions (ui/src/types.ts) uses snake_case start_point; the wire key is startPoint');
 }
 const commitTs = block(sources.types, 'export interface CommitOptions {');
-for (const key of ['summary', 'description']) {
+for (const key of ['summary', 'description', 'amend']) {
   if (!new RegExp(`^\\s*${key}\\??\\s*:`, 'm').test(commitTs)) {
     fail(`CommitOptions (ui/src/types.ts) is missing field '${key}'`);
   }
@@ -246,6 +246,15 @@ for (const structName of ['BranchOptions', 'CommitOptions']) {
 const branchRs = block(sources.model, 'pub struct BranchOptions {');
 if (!/^\s*pub\s+start_point\s*:/m.test(branchRs)) {
   fail('BranchOptions (git-core/src/model.rs) is missing the start_point field');
+}
+// GIT-71: amend is optional on the wire, so serde must default it to false for
+// older callers that still send only summary/description.
+const commitRs = block(sources.model, 'pub struct CommitOptions {');
+if (!/^\s*pub\s+amend\s*:\s*bool/m.test(commitRs)) {
+  fail('CommitOptions (git-core/src/model.rs) is missing the amend field');
+}
+if (!/#\[serde\(default\)\]\s*\n\s*pub\s+amend\s*:/.test(commitRs)) {
+  fail('CommitOptions.amend (git-core/src/model.rs) must use #[serde(default)]');
 }
 
 // GIT-61: paginated history is another shared surface. Both hosts take the

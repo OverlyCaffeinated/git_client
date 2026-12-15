@@ -362,6 +362,10 @@ pub struct FileDiff {
 pub struct CommitOptions {
     pub summary: String,
     pub description: String,
+    /// Rewrite HEAD instead of creating a new commit. Defaults to false so
+    /// older callers that omit the field keep creating regular commits.
+    #[serde(default)]
+    pub amend: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

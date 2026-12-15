@@ -274,6 +274,8 @@ export interface FileDiff {
 export interface CommitOptions {
   summary: string;
   description: string;
+  /** Rewrite HEAD instead of creating a new commit (default false on the wire). */
+  amend?: boolean;
 }
 
 export interface BranchOptions {

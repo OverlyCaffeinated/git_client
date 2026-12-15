@@ -123,11 +123,19 @@ impl GitRepo {
     pub fn commit(&self, opts: &CommitOptions) -> Result<CommitSummary>;
 }
 ```
-Validate: summary non-blank, at least one staged file, identity configured
-(`self.author_identity()`). Build `-m summary` plus `-m description` when
-non-empty. Support initial root commit (unborn HEAD) naturally via `git commit`.
-Run `git commit --no-verify`? NO — respect hooks: run plain `git commit -m ...`.
+Validate: summary non-blank, identity configured (`self.author_identity()`),
+no merge conflicts. Build `-m summary` plus `-m description` when non-empty.
+Support initial root commit (unborn HEAD) naturally via `git commit`. Run
+`git commit --no-verify`? NO — respect hooks: run plain `git commit -m ...`.
 Return the newly created commit via `commit_detail(HEAD)`.
+
+`CommitOptions` is `{ summary, description, amend? }`; `amend` defaults to
+`false` for older callers. With `amend: true` (GIT-71) the backend runs
+`git commit --amend` with the same message flags. It rejects an unborn HEAD
+with `GitErrorKind::Other` and the message "Cannot amend when there are no
+commits yet.", but allows **zero staged files** so the commit message alone can
+be rewritten. Identity and conflict guards apply to amends too; hooks still
+run.
 
 ### `branches.rs` — GIT-15/16/17/18 (owner: Worker C)
 ```rust
@@ -439,8 +447,8 @@ Field rules:
   `ui/src/api.ts`. The `git-rpc` dispatcher maps them onto the snake_case Rust
   parameters (e.g. `deleteRemote` → `delete_remote`). Nested `opts` objects use
   the camelCase fields in `ui/src/types.ts`: `CommitOptions` is
-  `{ summary, description }`; `BranchOptions` is
-  `{ name, startPoint, checkout }`.
+  `{ summary, description, amend? }` (`amend` defaults to `false`);
+  `BranchOptions` is `{ name, startPoint, checkout }`.
 - `result` — the same serde model Tauri returns (`RepoSnapshot`, `FileDiff[]`,
   `RepoValidation`, `boolean`, `string` as listed), serialized camelCase.
 - `error` — the exact `GitError` serialization from `git-core/src/error.rs`:

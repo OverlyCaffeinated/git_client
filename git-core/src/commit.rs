@@ -1,4 +1,4 @@
-//! Creating commits (GIT-22).
+//! Creating commits (GIT-22) and amending HEAD (GIT-71).
 
 use crate::error::{GitError, GitErrorKind, Result};
 use crate::model::{CommitOptions, CommitSummary};
@@ -7,7 +7,9 @@ use crate::GitRepo;
 
 impl GitRepo {
     /// Validate the composer input, create a commit (honouring Git hooks) and
-    /// return the freshly created commit as seen from `HEAD`.
+    /// return the freshly created commit as seen from `HEAD`. With
+    /// `opts.amend` set, rewrite `HEAD` instead: staged changes are folded into
+    /// it, and a message-only amend needs no staged files at all (GIT-71).
     pub fn commit(&self, opts: &CommitOptions) -> Result<CommitSummary> {
         let summary = opts.summary.trim();
         if summary.is_empty() {
@@ -24,6 +26,13 @@ impl GitRepo {
             ));
         }
 
+        if opts.amend && self.head_info()?.unborn {
+            return Err(GitError::new(
+                GitErrorKind::Other,
+                "Cannot amend when there are no commits yet.",
+            ));
+        }
+
         let status = self.worktree_status()?;
         // Conflicted entries are pushed into `staged`, so check them before
         // treating the staged bucket as committable changes.
@@ -33,14 +42,21 @@ impl GitRepo {
                 "Resolve the merge conflicts before committing. Stage the resolved files first.",
             ));
         }
-        if status.staged.is_empty() {
+        // A message-only amend is a valid `git commit --amend` invocation; the
+        // staged-changes requirement applies only to brand new commits.
+        if !opts.amend && status.staged.is_empty() {
             return Err(GitError::new(
                 GitErrorKind::NothingToCommit,
                 "There are no staged changes to commit. Stage at least one file first.",
             ));
         }
 
-        let mut args: Vec<&str> = vec!["commit", "-m", summary];
+        let mut args: Vec<&str> = vec!["commit"];
+        if opts.amend {
+            args.push("--amend");
+        }
+        args.push("-m");
+        args.push(summary);
         let description = opts.description.trim();
         if !description.is_empty() {
             args.push("-m");
@@ -144,6 +160,14 @@ mod tests {
             CommitOptions {
                 summary: summary.to_string(),
                 description: description.to_string(),
+                amend: false,
+            }
+        }
+
+        fn amend_options(summary: &str, description: &str) -> CommitOptions {
+            CommitOptions {
+                amend: true,
+                ..Self::options(summary, description)
             }
         }
     }
@@ -329,5 +353,136 @@ mod tests {
             .expect_err("conflicts must block the commit");
         assert_eq!(err.kind, GitErrorKind::Conflict);
         assert_eq!(t.git(&["log", "-1", "--format=%s"]), "original");
+    }
+
+    #[test]
+    fn amend_rewrites_message_without_staged_changes() {
+        let t = TestRepo::new();
+        t.write("file.txt", b"content\n");
+        t.repo.stage_all().expect("stage");
+        let original = t
+            .repo
+            .commit(&TestRepo::options("Original", "Old body"))
+            .expect("original");
+        let original_tree = t.git(&["rev-parse", "HEAD^{tree}"]);
+        assert!(t.repo.worktree_status().expect("status").staged.is_empty());
+
+        let amended = t
+            .repo
+            .commit(&TestRepo::amend_options("Fixed summary", "New body"))
+            .expect("message-only amend");
+
+        assert_eq!(amended.subject, "Fixed summary");
+        assert!(amended
+            .body
+            .as_deref()
+            .is_some_and(|body| body.contains("New body")));
+        assert_ne!(amended.hash, original.hash);
+        assert_eq!(amended.parents, original.parents);
+        // The tree is untouched: only the commit object was rewritten.
+        assert_eq!(t.git(&["rev-parse", "HEAD^{tree}"]), original_tree);
+        assert_eq!(t.git(&["rev-parse", "HEAD"]), amended.hash);
+    }
+
+    #[test]
+    fn amend_includes_staged_changes() {
+        let t = TestRepo::new();
+        t.write("a.txt", b"a\n");
+        t.repo.stage_all().expect("stage");
+        let original = t
+            .repo
+            .commit(&TestRepo::options("base", ""))
+            .expect("base");
+
+        t.write("b.txt", b"b\n");
+        t.repo.stage_all().expect("stage b");
+        let amended = t
+            .repo
+            .commit(&TestRepo::amend_options("base with b", ""))
+            .expect("staged amend");
+
+        assert_eq!(amended.subject, "base with b");
+        assert_eq!(amended.parents, original.parents);
+        assert_ne!(amended.hash, original.hash);
+        let files = t.git(&["ls-tree", "--name-only", "HEAD"]);
+        assert!(files.contains("a.txt"), "original file missing: {files}");
+        assert!(files.contains("b.txt"), "staged file missing: {files}");
+        assert!(t.repo.worktree_status().expect("status").staged.is_empty());
+    }
+
+    #[test]
+    fn amend_rejects_unborn_head() {
+        let t = TestRepo::new();
+        assert!(t.repo.head_info().expect("head").unborn);
+        t.write("file.txt", b"content\n");
+        t.repo.stage_all().expect("stage");
+
+        let err = t
+            .repo
+            .commit(&TestRepo::amend_options("nope", ""))
+            .expect_err("amend must fail on an unborn HEAD");
+        assert_eq!(err.kind, GitErrorKind::Other);
+        assert!(err.message.to_lowercase().contains("no commits yet"));
+        assert!(t.repo.head_info().expect("head").unborn);
+        assert!(t.git(&["status", "--porcelain=v1"]).contains("A  file.txt"));
+
+        // Message-only amends must be rejected just as clearly.
+        t.repo.unstage_all().expect("unstage");
+        let err = t
+            .repo
+            .commit(&TestRepo::amend_options("nope", ""))
+            .expect_err("message-only amend must fail on an unborn HEAD");
+        assert_eq!(err.kind, GitErrorKind::Other);
+        assert!(t.repo.head_info().expect("head").unborn);
+    }
+
+    #[test]
+    fn amend_keeps_identity_and_conflict_guards() {
+        let t = TestRepo::new();
+        t.git(&["config", "--local", "user.name", ""]);
+        t.git(&["config", "--local", "user.email", ""]);
+        t.write("file.txt", b"base\n");
+        t.repo.stage_all().expect("stage");
+        // Seed HEAD with the helper (env identity), then clear local identity.
+        t.git(&["commit", "-q", "-m", "base"]);
+        assert_eq!(t.repo.author_identity().expect("identity check"), None);
+        let err = t
+            .repo
+            .commit(&TestRepo::amend_options("message", ""))
+            .expect_err("missing identity must block an amend");
+        assert_eq!(err.kind, GitErrorKind::MissingIdentity);
+        t.git(&["config", "--local", "user.name", "Test User"]);
+        t.git(&["config", "--local", "user.email", "test@example.com"]);
+
+        let branch = t.default_branch();
+        t.git(&["checkout", "-q", "-b", "other"]);
+        t.write("file.txt", b"other branch\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "other"]);
+        t.git(&["checkout", "-q", &branch]);
+        t.write("file.txt", b"original branch\n");
+        t.git(&["add", "-A"]);
+        t.git(&["commit", "-q", "-m", "original"]);
+        let original = t.git(&["rev-parse", "HEAD"]);
+        let merge = Command::new("git")
+            .arg("-C")
+            .arg(&t.dir)
+            .env("GIT_AUTHOR_NAME", "Test User")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test User")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .env("GIT_CONFIG_GLOBAL", &t.config_file)
+            .env("GIT_CONFIG_SYSTEM", &t.config_file)
+            .args(["merge", "other"])
+            .output()
+            .expect("merge");
+        assert!(!merge.status.success(), "merge should conflict");
+        assert!(t.repo.worktree_status().expect("status").has_conflicts);
+        let err = t
+            .repo
+            .commit(&TestRepo::amend_options("resolve", ""))
+            .expect_err("conflicts must block an amend");
+        assert_eq!(err.kind, GitErrorKind::Conflict);
+        assert_eq!(t.git(&["rev-parse", "HEAD"]), original);
     }
 }
