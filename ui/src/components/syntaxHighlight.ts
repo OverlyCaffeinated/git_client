@@ -40,6 +40,10 @@ interface LanguageConfig {
   capitalTypes?: boolean;
   keyBeforeSeparator?: boolean;
   variablePrefix?: string;
+  /** SQL keywords are conventionally written uppercase. */
+  caseInsensitiveKeywords?: boolean;
+  /** `'` starts a char literal only when it actually closes as one (Rust). */
+  charLiterals?: boolean;
 }
 
 const words = (source: string): Set<string> => new Set(source.trim().split(/\s+/));
@@ -105,6 +109,7 @@ const CONFIGS: Record<Exclude<SyntaxLanguage, 'css' | 'html' | 'markdown'>, Lang
     comment: ['//'],
     blockComment: ['/*', '*/'],
     capitalTypes: true,
+    charLiterals: true,
   },
   json: {
     keywords: words('true false null'),
@@ -145,6 +150,7 @@ const CONFIGS: Record<Exclude<SyntaxLanguage, 'css' | 'html' | 'markdown'>, Lang
     types: new Set(),
     comment: ['--'],
     blockComment: ['/*', '*/'],
+    caseInsensitiveKeywords: true,
   },
 };
 
@@ -166,13 +172,15 @@ const EXTENSIONS: Record<string, SyntaxLanguage> = {
 /** Map a repo-relative path to a language id; null means plain text. */
 export function syntaxLanguageForPath(path: string): SyntaxLanguage | null {
   const base = String(path ?? '').split(/[\\/]/).pop() ?? '';
+  // Special whole filenames win over extension lookup: CMakeLists.txt contains
+  // a dot, so `cmakelists.txt` would otherwise resolve to an unknown `.txt`.
+  const name = base.toLowerCase();
+  if (name === 'dockerfile' || name === 'makefile' || name === 'cmakelists.txt') return 'shell';
   const dot = base.lastIndexOf('.');
   if (dot > 0) {
     const ext = base.slice(dot + 1).toLowerCase();
     return EXTENSIONS[ext] ?? null;
   }
-  const name = base.toLowerCase();
-  if (name === 'dockerfile' || name === 'makefile' || name === 'cmakelists.txt') return 'shell';
   return null;
 }
 
@@ -220,6 +228,26 @@ function highlightGeneric(line: string, config: LanguageConfig): SyntaxToken[] {
     }
 
     const ch = line[i];
+    if (ch === "'" && config.charLiterals) {
+      // Rust lifetimes ('a, 'static) have no closing quote: a plain scanString
+      // would highlight the rest of the line as a string literal. Only treat a
+      // quote as a char literal when a valid char literal actually closes here.
+      const rest = line.slice(i);
+      const literal = /^'(?:\\(?:x[\da-fA-F]{2}|u\{[\da-fA-F_]+\}|.)|[^'\\])'/.exec(rest);
+      if (literal) {
+        push(out, literal[0], 'string', i);
+        i += literal[0].length;
+      } else {
+        const lifetime = /^'[A-Za-z_][\w]*/.exec(rest);
+        if (lifetime) {
+          push(out, lifetime[0], 'type', i);
+          i += lifetime[0].length;
+        } else {
+          i += 1;
+        }
+      }
+      continue;
+    }
     if (ch === '"' || ch === "'" || (config.backticks && ch === '`')) {
       const end = scanString(line, i, ch);
       push(out, line.slice(i, end), 'string', i);
@@ -249,7 +277,8 @@ function highlightGeneric(line: string, config: LanguageConfig): SyntaxToken[] {
       const text = ident[0];
       const after = line.slice(i + text.length);
       let kind: SyntaxKind | null = null;
-      if (config.keywords.has(text)) kind = 'keyword';
+      const keyword = config.caseInsensitiveKeywords ? text.toLowerCase() : text;
+      if (config.keywords.has(keyword)) kind = 'keyword';
       else if (config.types.has(text)) kind = 'type';
       else if (/^\s*\(/.test(after)) kind = 'fn';
       else if (config.capitalTypes && /^[A-Z]/.test(text)) kind = 'type';

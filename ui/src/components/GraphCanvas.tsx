@@ -12,6 +12,11 @@ import {
 /** Row height shared with the virtualized Timeline list. */
 export const GRAPH_ROW_HEIGHT = 28;
 
+/** Length of the stub drawn for a parent that is absent from the layout
+ * (filtered out or not loaded yet). A full row would point at the centre of an
+ * unrelated commit and read as a false parent/child connection. */
+const MISSING_PARENT_STUB = 10;
+
 const LANE_WIDTH = 22;
 const NODE_RADIUS = 5;
 const DECORATION_AREA = 240;
@@ -318,7 +323,7 @@ export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
       {drawnEdges.map(({ sourceIndex, edgeIndex, toHash, toLane, kind, targetIndex }) => {
         const sourceRow = allRows[sourceIndex];
         const y1 = rowCenterY(sourceIndex, start, GRAPH_ROW_HEIGHT);
-        const y2 = edgeTargetY(targetIndex, start, GRAPH_ROW_HEIGHT, y1 + GRAPH_ROW_HEIGHT);
+        const y2 = edgeTargetY(targetIndex, start, GRAPH_ROW_HEIGHT, y1 + MISSING_PARENT_STUB);
         const sourceX = laneX(sourceRow.lane);
         const targetX = laneX(toLane);
         const bend = (y2 - y1) / 2;

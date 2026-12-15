@@ -94,18 +94,11 @@ impl GitRepo {
 
     /// Lightweight changed-file list for a stash commit, including files that
     /// were stashed with `--include-untracked` (Git keeps those in `stash^3`).
+    /// Commit inspection is stash-aware, so resolving the validated selector to
+    /// an OID is enough to include the untracked snapshot.
     pub fn stash_files(&self, reference: &str) -> Result<Vec<FileDiffSummary>> {
         let oid = self.resolve_stash_oid(reference)?;
-        let mut files = self.commit_files(&oid)?;
-        if let Some(third) = self.third_parent(&oid) {
-            for untracked in self.commit_files(&third)? {
-                if !files.iter().any(|file| file.path == untracked.path) {
-                    files.push(untracked);
-                }
-            }
-        }
-        files.sort_by(|left, right| left.path.cmp(&right.path));
-        Ok(files)
+        self.commit_files(&oid)
     }
 
     /// One file's patch from a stash commit, falling back to the untracked
@@ -117,14 +110,19 @@ impl GitRepo {
         old_path: Option<&str>,
     ) -> Result<Option<FileDiff>> {
         let oid = self.resolve_stash_oid(reference)?;
-        let diff = self.commit_file_diff(&oid, file_path, old_path)?;
-        if diff.is_some() {
-            return Ok(diff);
+        self.commit_file_diff(&oid, file_path, old_path)
+    }
+
+    /// Third parent holding `--include-untracked` files, but only for commits
+    /// actually listed in `refs/stash`: an octopus merge also has a third
+    /// parent and must not be treated as one. Used by commit inspection so a
+    /// stash hash clicked in the sidebar shows all of its files on both hosts.
+    pub(crate) fn stash_untracked_parent(&self, oid: &str) -> Option<String> {
+        let listed = run_git_text(self.root(), ["stash", "list", "--format=%H"]).ok()?;
+        if !listed.lines().any(|line| line.trim() == oid) {
+            return None;
         }
-        match self.third_parent(&oid) {
-            Some(third) => self.commit_file_diff(&third, file_path, old_path),
-            None => Ok(None),
-        }
+        self.third_parent(oid)
     }
 
     /// Run `git stash <action> <validated ref>` and translate conflicts into
@@ -136,7 +134,7 @@ impl GitRepo {
             return Ok(());
         }
         let combined = command_output(&output);
-        if is_conflict(&combined.to_lowercase()) {
+        if is_conflict(&combined) {
             return Err(stash_conflict_error(&combined));
         }
         Err(GitError::from_command(&args, &output))
@@ -184,7 +182,8 @@ fn stash_conflict_error(details: &str) -> GitError {
 }
 
 /// Phrases Git uses when an apply/pop cannot proceed because of local changes.
-fn is_conflict(lower: &str) -> bool {
+fn is_conflict(value: &str) -> bool {
+    let lower = value.to_lowercase();
     lower.contains("conflict")
         || lower.contains("could not restore untracked")
         || lower.contains("would be overwritten")

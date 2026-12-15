@@ -10,11 +10,10 @@ use std::path::{Path, PathBuf};
 use tauri::State;
 
 use git_core::{
-    BranchDeleteInfo, BranchOptions, CommitOptions, CommitSummary, CreateWorktreeOptions, FileDiff,
-    FileDiffSummary, root_and_fingerprint, GitError, GitErrorKind, GitRepo, HistoryOptions,
-    HistoryPage, RepoSnapshot, RepoValidation, RepoWatcher, ResetMode, Result, SnapshotOptions,
-    WatcherState,
-    WorkingTreeStatus,
+    root_and_fingerprint, BranchDeleteInfo, BranchOptions, CommitOptions, CommitSummary,
+    CreateWorktreeOptions, FileDiff, FileDiffSummary, GitError, GitErrorKind, GitRepo,
+    HistoryOptions, HistoryPage, PatchTarget, RepoSnapshot, RepoValidation, RepoWatcher, ResetMode,
+    Result, SnapshotOptions, WatcherState, WorkingTreeStatus,
 };
 
 fn repo(path: &str) -> Result<GitRepo> {
@@ -483,6 +482,26 @@ pub async fn discard_files(
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
         r.discard_files(&tracked_paths, &untracked_paths)?;
+        let status = r.get_status()?;
+        Ok((r.root().to_path_buf(), status))
+    })
+    .await
+}
+
+/// Hunk/line-level staging, unstaging and discarding (GIT-70). A patch is
+/// streamed to `git apply` by `git-core`; only the new status crosses the wire,
+/// so no history is re-walked and the watcher baseline is refreshed.
+#[tauri::command]
+pub async fn apply_working_patch(
+    path: String,
+    patch: String,
+    target: PatchTarget,
+    reverse: bool,
+    state: State<'_, WatcherState>,
+) -> Result<WorkingTreeStatus> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.apply_patch(&patch, target, reverse)?;
         let status = r.get_status()?;
         Ok((r.root().to_path_buf(), status))
     })
