@@ -142,8 +142,19 @@ function block(source, header) {
   return end === -1 ? '' : source.slice(start, end);
 }
 
+function hasCamelCaseSerdeDecl(source, declaration) {
+  const position = source.indexOf(declaration);
+  if (position === -1) return false;
+  const before = source.slice(Math.max(0, position - 200), position);
+  return /#\[serde\([^\]]*rename_all\s*=\s*"camelCase"[^\]]*\)\]\s*$/m.test(before);
+}
+
 function hasCamelCaseSerde(source, structName) {
-  const position = source.indexOf(`pub struct ${structName} {`);
+  return hasCamelCaseSerdeDecl(source, `pub struct ${structName} {`);
+}
+/** Same parity guard as `hasCamelCaseSerde`, for a unit-variant enum. */
+function hasCamelCaseSerdeEnum(source, enumName) {
+  const position = source.indexOf(`pub enum ${enumName} {`);
   if (position === -1) return false;
   const before = source.slice(Math.max(0, position - 200), position);
   return /#\[serde\([^\]]*rename_all\s*=\s*"camelCase"[^\]]*\)\]\s*$/m.test(before);
@@ -210,6 +221,19 @@ for (const [method, key] of [
   ['get_commit_files', 'hash'],
   ['get_commit_file_diff', 'filePath'],
   ['get_commit_file_diff', 'oldPath'],
+  // GIT-75: both comparison revisions, the three-dot flag and the optional
+  // old path (for renames) must use identical camelCase keys on all hosts.
+  ['get_compare_files', 'base'],
+  ['get_compare_files', 'target'],
+  ['get_compare_files', 'threeDot'],
+  ['get_compare_file_diff', 'base'],
+  ['get_compare_file_diff', 'target'],
+  ['get_compare_file_diff', 'threeDot'],
+  ['get_compare_file_diff', 'filePath'],
+  ['get_compare_file_diff', 'oldPath'],
+  ['get_compare_diff', 'base'],
+  ['get_compare_diff', 'target'],
+  ['get_compare_diff', 'threeDot'],
   ['get_working_file_diff', 'filePath'],
   ['get_working_file_diff', 'oldPath'],
   // GIT-69: discard keeps tracked restores and untracked deletions separate.
@@ -224,6 +248,28 @@ for (const [method, key] of [
   ['lock_worktree', 'reason'],
   ['unlock_worktree', 'worktreePath'],
   ['prune_worktrees', 'path'],
+  // GIT-76: merge/rename use multi-word camelCase keys on all three surfaces.
+  ['merge_branch', 'noFastForward'],
+  ['rebase_branch', 'onto'],
+  ['rename_branch', 'oldName'],
+  ['rename_branch', 'newName'],
+  // GIT-74: commit actions are flat params; `message` is always sent (null for
+  // a lightweight tag) and `mode` is a ResetMode string on every surface.
+  ['checkout_commit', 'hash'],
+  ['create_tag', 'name'],
+  ['create_tag', 'target'],
+  ['create_tag', 'message'],
+  ['cherry_pick', 'hash'],
+  ['revert_commit', 'hash'],
+  ['reset_branch', 'hash'],
+  ['reset_branch', 'mode'],
+  // GIT-72: stash creation carries an optional message and an explicit flag;
+  // the other three commands take a validated `stash@{N}` reference.
+  ['stash_push', 'message'],
+  ['stash_push', 'includeUntracked'],
+  ['stash_apply', 'reference'],
+  ['stash_pop', 'reference'],
+  ['stash_drop', 'reference'],
 ]) {
   if (!ui.get(method)?.params.has(key)) fail(`${method}: UI does not send camelCase key '${key}'`);
   if (!tauri.get(method)?.has(key)) fail(`${method}: Tauri does not accept camelCase key '${key}'`);
@@ -315,7 +361,7 @@ function requireFields(source, header, fields, label) {
 requireFields(
   sources.types,
   'export interface HistoryOptions {',
-  ['limit', 'skip', 'scope', 'anchorHash'],
+  ['limit', 'skip', 'scope', 'anchorHash', 'query', 'author', 'pathFilter'],
   'HistoryOptions (ui/src/types.ts)',
 );
 requireFields(
@@ -327,13 +373,30 @@ requireFields(
 requireFields(
   sources.model,
   'pub struct HistoryOptions {',
-  ['pub limit', 'pub skip', 'pub scope', 'pub anchor_hash'],
+  [
+    'pub limit',
+    'pub skip',
+    'pub scope',
+    'pub anchor_hash',
+    'pub query',
+    'pub author',
+    'pub path_filter',
+  ],
   'HistoryOptions (git-core/src/model.rs)',
 );
 requireFields(
   sources.model,
   'pub struct SnapshotOptions {',
-  ['pub limit', 'pub skip', 'pub scope', 'pub anchor_hash', 'pub include_status'],
+  [
+    'pub limit',
+    'pub skip',
+    'pub scope',
+    'pub anchor_hash',
+    'pub query',
+    'pub author',
+    'pub path_filter',
+    'pub include_status',
+  ],
   'SnapshotOptions (git-core/src/model.rs)',
 );
 for (const structName of ['HistoryOptions', 'SnapshotOptions']) {
@@ -373,6 +436,24 @@ for (const key of ['trackedPaths', 'untrackedPaths']) {
   if (!new RegExp(`^\\s*${key}\\s*:`, 'm').test(discardTs)) {
     fail(`DiscardOptions (ui/src/types.ts) is missing field '${key}'`);
   }
+}
+
+// GIT-74: ResetMode travels as a flat string on all three surfaces. The TS
+// union and the serde enum must list the same three camelCase wire values.
+const resetModeTs = sources.types.match(/export type ResetMode = [^;]+;/)?.[0] ?? '';
+for (const variant of ['soft', 'mixed', 'hard']) {
+  if (!resetModeTs.includes(`'${variant}'`)) {
+    fail(`ResetMode (ui/src/types.ts) is missing wire value '${variant}'`);
+  }
+}
+const resetModeRs = block(sources.model, 'pub enum ResetMode {');
+for (const variant of ['Soft', 'Mixed', 'Hard']) {
+  if (!new RegExp(`^\\s*${variant}\\s*,`, 'm').test(resetModeRs)) {
+    fail(`ResetMode (git-core/src/model.rs) is missing variant '${variant}'`);
+  }
+}
+if (!hasCamelCaseSerdeEnum(sources.model, 'ResetMode')) {
+  fail('ResetMode (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]');
 }
 requireFields(
   sources.types,
@@ -440,6 +521,79 @@ requireFields(
 );
 if (!/WorktreeInfo/.test(sources.doc) || !/RepoSnapshot\.worktrees/.test(sources.doc)) {
   fail('docs/CONTRACT.md must document WorktreeInfo and RepoSnapshot.worktrees (GIT-68)');
+}
+
+// GIT-76: operation state travels on RepoSnapshot in both languages, and the
+// RepoOperation enum must serialize camelCase (cherryPick, not cherry_pick).
+requireFields(
+  sources.types,
+  'export interface RepoSnapshot {',
+  ['operation'],
+  'RepoSnapshot (ui/src/types.ts) operation',
+);
+// GIT-72: stashes travel on RepoSnapshot, so no listing RPC command is added.
+// The model must still agree field-for-field across the Rust and TypeScript mirrors.
+requireFields(
+  sources.types,
+  'export interface StashEntry {',
+  ['index', 'reference', 'hash', 'shortHash', 'message', 'branch', 'timestamp'],
+  'StashEntry (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct StashEntry {',
+  [
+    'pub index',
+    'pub reference',
+    'pub hash',
+    'pub short_hash',
+    'pub message',
+    'pub branch',
+    'pub timestamp',
+  ],
+  'StashEntry (git-core/src/model.rs)',
+);
+if (!hasCamelCaseSerde(sources.model, 'StashEntry')) {
+  fail('StashEntry (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]');
+}
+requireFields(
+  sources.types,
+  'export interface RepoSnapshot {',
+  ['stashes'],
+  'RepoSnapshot (ui/src/types.ts) stashes',
+);
+requireFields(
+  sources.model,
+  'pub struct RepoSnapshot {',
+  ['pub operation'],
+  'RepoSnapshot (git-core/src/model.rs) operation',
+);
+const operationTs = sources.types.match(/export type RepoOperation\s*=\s*([^;]+);/)?.[1] ?? '';
+for (const variant of ['merge', 'rebase', 'cherryPick', 'revert']) {
+  if (!new RegExp(`'${variant}'`).test(operationTs)) {
+    fail(`RepoOperation (ui/src/types.ts) is missing variant '${variant}'`);
+  }
+}
+if (!hasCamelCaseSerdeDecl(sources.model, 'pub enum RepoOperation {')) {
+  fail('RepoOperation (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]');
+}
+const operationRs = block(sources.model, 'pub enum RepoOperation {');
+for (const variant of ['Merge', 'Rebase', 'CherryPick', 'Revert']) {
+  if (!new RegExp(`^\\s*${variant}\\b`, 'm').test(operationRs)) {
+    fail(`RepoOperation (git-core/src/model.rs) is missing variant '${variant}'`);
+  }
+}
+if (!/RepoSnapshot\.operation/.test(sources.doc) || !/GIT-76/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document RepoSnapshot.operation (GIT-76)');
+}
+requireFields(
+  sources.model,
+  'pub struct RepoSnapshot {',
+  ['pub stashes'],
+  'RepoSnapshot (git-core/src/model.rs) stashes',
+);
+if (!/StashEntry/.test(sources.doc) || !/RepoSnapshot\.stashes/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document StashEntry and RepoSnapshot.stashes (GIT-72)');
 }
 
 if (problems.length > 0) {

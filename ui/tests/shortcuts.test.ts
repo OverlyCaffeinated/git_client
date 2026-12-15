@@ -19,7 +19,7 @@ function main(): void {
   }
 
   // Safe in-webview shortcuts remain available in both hosts.
-  for (const id of ['commit', 'navigateUp', 'navigateDown', 'toggleShortcuts', 'escape'] as ShortcutId[]) {
+  for (const id of ['commit', 'navigateUp', 'navigateDown', 'search', 'toggleShortcuts', 'escape'] as ShortcutId[]) {
     assert.equal(isShortcutEnabled('vscode', id), true, `vscode should keep ${id}`);
   }
 

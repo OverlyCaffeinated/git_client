@@ -24,7 +24,8 @@ use serde_json::Value;
 
 use git_core::{
     root_and_fingerprint, BranchOptions, CommitOptions, CreateWorktreeOptions, GitError,
-    GitErrorKind, GitRepo, HistoryOptions, RepoWatcher, Result, SnapshotOptions, WatcherState,
+    GitErrorKind, GitRepo, HistoryOptions, RepoWatcher, ResetMode, Result, SnapshotOptions,
+    WatcherState,
 };
 
 /// Removes an id from the in-flight set when a worker finishes (or panics), so
@@ -344,6 +345,20 @@ where
     Ok(value)
 }
 
+/// Mirror of `blocking_with_clean_result` in `src-tauri/src/commands.rs`:
+/// refresh the watcher baseline even when the captured operation failed with a
+/// conflict, then return that operation's result (GIT-76).
+fn blocking_with_clean_result<F>(watchers: &WatcherState, func: F) -> Result<()>
+where
+    F: FnOnce() -> Result<(PathBuf, Result<()>)>,
+{
+    let (root, result) = func()?;
+    if let Ok(fingerprint) = RepoWatcher::new(&root).fingerprint() {
+        watchers.observe(&root, fingerprint);
+    }
+    result
+}
+
 fn to_value<T: Serialize>(value: T) -> Result<Value> {
     serde_json::to_value(value).map_err(|err| {
         GitError::with_details(
@@ -476,6 +491,35 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             let old_path = param_opt_value::<String>(params, "oldPath")?;
             to_value(GitRepo::open(&path)?.commit_file_diff(&hash, &file_path, old_path.as_deref())?)
         }
+        "get_compare_files" => {
+            let path = param_string(params, "path")?;
+            let base = param_string(params, "base")?;
+            let target = param_string(params, "target")?;
+            let three_dot = param_bool(params, "threeDot")?;
+            to_value(GitRepo::open(&path)?.get_compare_files(&base, &target, three_dot)?)
+        }
+        "get_compare_file_diff" => {
+            let path = param_string(params, "path")?;
+            let base = param_string(params, "base")?;
+            let target = param_string(params, "target")?;
+            let three_dot = param_bool(params, "threeDot")?;
+            let file_path = param_string(params, "filePath")?;
+            let old_path = param_opt_value::<String>(params, "oldPath")?;
+            to_value(GitRepo::open(&path)?.get_compare_file_diff(
+                &base,
+                &target,
+                three_dot,
+                &file_path,
+                old_path.as_deref(),
+            )?)
+        }
+        "get_compare_diff" => {
+            let path = param_string(params, "path")?;
+            let base = param_string(params, "base")?;
+            let target = param_string(params, "target")?;
+            let three_dot = param_bool(params, "threeDot")?;
+            to_value(GitRepo::open(&path)?.get_compare_diff(&base, &target, three_dot)?)
+        }
         "get_working_diff" => {
             let path = param_string(params, "path")?;
             let staged = param_bool(params, "staged")?;
@@ -536,6 +580,111 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
                 repo.delete_branch(&name, force, delete_remote)?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        // GIT-76: branch integration and conflict recovery. The operation
+        // result is captured inside blocking_with_clean_result so the watcher
+        // baseline is refreshed even when the operation stops at a conflict.
+        "merge_branch" => {
+            let path = param_string(params, "path")?;
+            let name = param_string(params, "name")?;
+            let no_fast_forward = param_bool(params, "noFastForward")?;
+            blocking_with_clean_result(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let result = repo.merge_branch(&name, no_fast_forward);
+                Ok((repo.root().to_path_buf(), result))
+            })?;
+            to_value(())
+        }
+        "rebase_branch" => {
+            let path = param_string(params, "path")?;
+            let onto = param_string(params, "onto")?;
+            blocking_with_clean_result(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let result = repo.rebase_branch(&onto);
+                Ok((repo.root().to_path_buf(), result))
+            })?;
+            to_value(())
+        }
+        "rename_branch" => {
+            let path = param_string(params, "path")?;
+            let old_name = param_string(params, "oldName")?;
+            let new_name = param_string(params, "newName")?;
+            blocking_with_clean_result(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let result = repo.rename_branch(&old_name, &new_name);
+                Ok((repo.root().to_path_buf(), result))
+            })?;
+            to_value(())
+        }
+        "continue_operation" | "abort_operation" => {
+            let path = param_string(params, "path")?;
+            let continuing = method == "continue_operation";
+            blocking_with_clean_result(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let result = if continuing {
+                    repo.continue_operation()
+                } else {
+                    repo.abort_operation()
+                };
+                Ok((repo.root().to_path_buf(), result))
+            })?;
+            to_value(())
+        }
+        /* GIT-74: commit-level history actions. Each mutates refs/worktree,
+         * refreshes the watcher through `blocking_with_clean`, and returns void
+         * so the UI owns the single scoped snapshot refresh. */
+        "checkout_commit" => {
+            let path = param_string(params, "path")?;
+            let hash = param_string(params, "hash")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.checkout_commit(&hash)?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        "create_tag" => {
+            let path = param_string(params, "path")?;
+            let name = param_string(params, "name")?;
+            let target = param_string(params, "target")?;
+            let message = param_opt_value::<String>(params, "message")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.create_tag(&name, &target, message.as_deref())?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        "cherry_pick" => {
+            let path = param_string(params, "path")?;
+            let hash = param_string(params, "hash")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.cherry_pick(&hash)?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        "revert_commit" => {
+            let path = param_string(params, "path")?;
+            let hash = param_string(params, "hash")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.revert_commit(&hash)?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        "reset_branch" => {
+            let path = param_string(params, "path")?;
+            let hash = param_string(params, "hash")?;
+            let mode = param_value::<ResetMode>(params, "mode")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.reset_branch(&hash, mode)?;
                 Ok((repo.root().to_path_buf(), ()))
             })?;
             to_value(())
@@ -635,6 +784,19 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             })?;
             to_value(())
         }
+        // GIT-72: stash mutations mirror the Tauri commands — void result and a
+        // refreshed watcher baseline, with the single UI refresh after success.
+        "stash_push" => {
+            let path = param_string(params, "path")?;
+            let message = param_opt_value::<String>(params, "message")?;
+            let include_untracked = param_bool(params, "includeUntracked")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.stash_push(message.as_deref(), include_untracked)?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
         "lock_worktree" => {
             let path = param_string(params, "path")?;
             let worktree_path = param_string(params, "worktreePath")?;
@@ -661,6 +823,21 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
                 repo.prune_worktrees()?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        "stash_apply" | "stash_pop" | "stash_drop" => {
+            let path = param_string(params, "path")?;
+            let reference = param_string(params, "reference")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                match method {
+                    "stash_apply" => repo.stash_apply(&reference)?,
+                    "stash_pop" => repo.stash_pop(&reference)?,
+                    "stash_drop" => repo.stash_drop(&reference)?,
+                    _ => unreachable!("matched by the outer arm"),
+                }
                 Ok((repo.root().to_path_buf(), ()))
             })?;
             to_value(())
