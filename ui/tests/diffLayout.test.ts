@@ -206,6 +206,8 @@ assert.equal(syntaxLanguageForPath('src/main.rs'), 'rust');
 assert.equal(syntaxLanguageForPath('data/config.yml'), 'yaml');
 assert.equal(syntaxLanguageForPath('notes'), null);
 assert.equal(syntaxLanguageForPath('archive.bin'), null);
+// A whole filename wins over its (unknown) extension.
+assert.equal(syntaxLanguageForPath('CMakeLists.txt'), 'shell');
 
 const kindsOf = (tokens: SyntaxToken[] | null): SyntaxKind[] => (tokens ?? []).map((token) => token.kind);
 const textOf = (tokens: SyntaxToken[] | null, kind: SyntaxKind): string[] =>
@@ -229,4 +231,18 @@ const textOf = (tokens: SyntaxToken[] | null, kind: SyntaxKind): string[] =>
 {
   assert.equal(highlightSyntaxLine('anything', 'README'), null);
   assert.equal(highlightSyntaxLine('x'.repeat(MAX_LINE_LENGTH + 1), 'src/main.ts'), null);
+}
+{
+  // Rust lifetimes are not unclosed character literals: they must not swallow
+  // the rest of the line, while a real char literal still highlights as a string.
+  const tokens = highlightSyntaxLine("fn foo<'a>(s: &'a str) -> &'static str { 'x' }", 'src/main.rs');
+  assert.ok(tokens);
+  assert.deepEqual(textOf(tokens, 'string'), ["'x'"]);
+  assert.deepEqual(textOf(tokens, 'type').filter((text) => text.startsWith("'")), ["'a", "'a", "'static"]);
+}
+{
+  // SQL keywords are conventionally uppercase.
+  const tokens = highlightSyntaxLine('SELECT name FROM users WHERE id = 1', 'query.sql');
+  assert.ok(tokens);
+  assert.deepEqual(textOf(tokens, 'keyword'), ['SELECT', 'FROM', 'WHERE']);
 }

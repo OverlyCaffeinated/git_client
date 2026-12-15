@@ -140,7 +140,9 @@
   --syn-keyword: var(--vscode-terminal-ansiBrightRed, var(--red, #ff7b72));
   --syn-string: var(--vscode-terminal-ansiBrightGreen, var(--green, #a5d6ff));
   --syn-comment: var(--vscode-editorLineNumber-foreground, var(--text-dim, #6e7681));
-  --syn-number: var(--vscode-terminal-ansiBrightYellow, var(--amber, #79c0ff));
+  /* ansiBrightYellow is pale on Light+; the git-decoration modified color is
+     theme-aware and keeps numbers legible in every VS Code theme. */
+  --syn-number: var(--amber, #79c0ff);
   --syn-type: var(--vscode-terminal-ansiBrightCyan, var(--cyan, #7ee787));
   --syn-fn: var(--vscode-terminal-ansiBrightBlue, var(--accent, #d2a8ff));
 
@@ -174,9 +176,15 @@
 /* DiffView renders `diff-line-add` / `diff-line-del` (single hyphen); the old
    `--add`/`--del` selectors never matched, so the inline pale pastels won. */
 :root[data-host="vscode"] .diff-counts > span:first-child,
-:root[data-host="vscode"] .diff-line-add .diff-prefix { color: var(--green) !important; }
+:root[data-host="vscode"] .diff-line-add .diff-prefix,
+:root[data-host="vscode"] .diff-split-cell--add .diff-prefix {
+  color: var(--green) !important;
+}
 :root[data-host="vscode"] .diff-counts > span:last-child,
-:root[data-host="vscode"] .diff-line-del .diff-prefix { color: var(--red) !important; }
+:root[data-host="vscode"] .diff-line-del .diff-prefix,
+:root[data-host="vscode"] .diff-split-cell--del .diff-prefix {
+  color: var(--red) !important;
+}
 
 /* The app button style assumes white text on a strong accent; VS Code's button
    foreground is theme-aware, so use it instead in the webview. */
@@ -1195,7 +1203,7 @@ body.is-resizing * {
 
 /* Intraline word-diff tint, layered over syntax-colored text spans. */
 .word-diff-add,
-.word-diff-del { border-radius: 2px; padding: 0 1px; }
+.word-diff-del { border-radius: 2px; }
 .word-diff-add {
   background: rgba(63, 185, 80, 0.26);
   background: color-mix(in srgb, var(--green) 26%, transparent);
@@ -1229,7 +1237,9 @@ body.is-resizing * {
 }
 .diff-split-cell + .diff-split-cell { border-left: 1px solid var(--border); }
 .diff-split-cell--empty { min-height: 18px; }
-.diff-split-content { white-space: pre; overflow-x: auto; }
+/* The split grid already scrolls horizontally; a per-line scroller here would
+   create a scrollbar for every wide line and distort the 18px row height. */
+.diff-split-content { white-space: pre; }
 
 .diff-line--addition, .diff-line.addition, .diff-line.add, .diff-line--add, .line-add {
   background: var(--green-soft);

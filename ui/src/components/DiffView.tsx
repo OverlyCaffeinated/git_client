@@ -328,7 +328,8 @@ function LineContent({
 function buildWordDiffMap(rows: readonly SplitRow[]): Map<DiffLine, TokenSpan[]> {
   const map = new Map<DiffLine, TokenSpan[]>();
   for (const row of rows) {
-    if (!row.left || !row.right) continue;
+    // Context rows have identical text on both sides: no word diff to compute.
+    if (row.kind !== 'modify' || !row.left || !row.right) continue;
     const diff = diffWordSpans(row.left.content, row.right.content);
     if (!diff.applied) continue;
     map.set(row.left, diff.left);
@@ -393,7 +394,10 @@ function SplitCell({
         boxShadow: `inset ${side === 'left' ? 2 : -2}px 0 0 ${style.border}`,
       }}
     >
-      <span className="diff-gutter diff-gutter-old" style={SPLIT_GUTTER_STYLE}>
+      <span
+        className={`diff-gutter ${side === 'left' ? 'diff-gutter-old' : 'diff-gutter-new'}`}
+        style={SPLIT_GUTTER_STYLE}
+      >
         {side === 'left' ? line.oldNumber ?? '' : line.newNumber ?? ''}
       </span>
       <span
@@ -402,7 +406,7 @@ function SplitCell({
           flex: '0 0 16px',
           width: 16,
           textAlign: 'center',
-          color: cellKind === 'add' ? '#7ee787' : cellKind === 'del' ? '#ff7b72' : 'var(--text-faint, #6e7681)',
+          color: cellKind === 'add' ? 'var(--green, #7ee787)' : cellKind === 'del' ? 'var(--red, #ff7b72)' : 'var(--text-faint, #6e7681)',
           userSelect: 'none',
         }}
       >
@@ -604,7 +608,7 @@ function HunkView({
                     flex: '0 0 16px',
                     width: 16,
                     textAlign: 'center',
-                    color: kind === 'add' ? '#7ee787' : kind === 'del' ? '#ff7b72' : 'var(--text-faint, #6e7681)',
+                    color: kind === 'add' ? 'var(--green, #7ee787)' : kind === 'del' ? 'var(--red, #ff7b72)' : 'var(--text-faint, #6e7681)',
                     userSelect: 'none',
                   }}
                 >
