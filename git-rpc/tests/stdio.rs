@@ -1742,3 +1742,228 @@ fn lock_unlock_remove_and_prune_worktrees_over_stdio() {
     let snapshot = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
     assert_eq!(snapshot["worktrees"].as_array().map(Vec::len), Some(1));
 }
+
+#[test]
+fn apply_working_patch_stages_unstages_and_discards_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    repo.write("file.txt", "base\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "base"]);
+    repo.write("file.txt", "changed\n");
+
+    let patch = concat!(
+        "diff --git a/file.txt b/file.txt\n",
+        "--- a/file.txt\n",
+        "+++ b/file.txt\n",
+        "@@ -1 +1 @@\n",
+        "-base\n",
+        "+changed\n",
+    );
+
+    let staged = assert_ok(&client.send(
+        "apply_working_patch",
+        json!({ "path": path, "patch": patch, "target": "index", "reverse": false }),
+    ));
+    assert_eq!(staged["staged"].as_array().map(Vec::len), Some(1));
+    assert_eq!(staged["unstaged"].as_array().map(Vec::len), Some(0));
+
+    let unstaged = assert_ok(&client.send(
+        "apply_working_patch",
+        json!({ "path": path, "patch": patch, "target": "index", "reverse": true }),
+    ));
+    assert_eq!(unstaged["staged"].as_array().map(Vec::len), Some(0));
+    assert_eq!(unstaged["unstaged"].as_array().map(Vec::len), Some(1));
+
+    let discarded = assert_ok(&client.send(
+        "apply_working_patch",
+        json!({ "path": path, "patch": patch, "target": "worktree", "reverse": true }),
+    ));
+    assert_eq!(discarded["unstaged"].as_array().map(Vec::len), Some(0));
+    assert_eq!(
+        std::fs::read_to_string(repo.path.join("file.txt")).expect("restored file"),
+        "base\n"
+    );
+
+    // Our own mutation must not look like an external change on the next poll.
+    assert_ok(&client.send("open_repository", json!({ "path": path })));
+    let changed = assert_ok(&client.send("check_external_changes", json!({ "path": path })));
+    assert_eq!(changed, false);
+}
+
+#[test]
+fn apply_working_patch_rejects_bad_patches_and_targets_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    repo.write("file.txt", "base\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "base"]);
+
+    let stale = concat!(
+        "diff --git a/file.txt b/file.txt\n",
+        "--- a/file.txt\n",
+        "+++ b/file.txt\n",
+        "@@ -1 +1 @@\n",
+        "-not base\n",
+        "+changed\n",
+    );
+    let failed = client.send(
+        "apply_working_patch",
+        json!({ "path": path, "patch": stale, "target": "worktree", "reverse": false }),
+    );
+    assert_eq!(failed["ok"], false);
+    assert_eq!(failed["error"]["kind"], "gitCommand");
+    assert!(failed["error"]["details"]
+        .as_str()
+        .is_some_and(|details| details.contains("git apply")));
+    assert_eq!(
+        std::fs::read_to_string(repo.path.join("file.txt")).expect("file unchanged"),
+        "base\n"
+    );
+
+    let bad_target = client.send(
+        "apply_working_patch",
+        json!({ "path": path, "patch": stale, "target": "HEAD", "reverse": false }),
+    );
+    assert_eq!(bad_target["ok"], false);
+    let missing = client.send(
+        "apply_working_patch",
+        json!({ "path": path, "patch": stale, "reverse": false }),
+    );
+    assert_eq!(missing["ok"], false);
+}
+
+#[test]
+fn branch_integration_operations_round_trip_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    repo.write("a.txt", "base\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "base"]);
+
+    git(&repo.path, &["checkout", "-q", "-b", "feature"]);
+    repo.write("feature.txt", "feature\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "feature"]);
+    let feature_hash = git(&repo.path, &["rev-parse", "HEAD"]);
+    git(&repo.path, &["checkout", "-q", "main"]);
+    repo.write("main.txt", "main\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "main"]);
+
+    assert_eq!(
+        assert_ok(&client.send(
+            "merge_branch",
+            json!({ "path": path, "name": "feature", "noFastForward": true })
+        )),
+        Value::Null
+    );
+    // The generated subject uses the short name, not `refs/heads/feature`.
+    assert_eq!(
+        git(&repo.path, &["log", "-1", "--format=%s"]),
+        "Merge branch 'feature'"
+    );
+    assert_eq!(
+        assert_ok(&client.send("get_snapshot", json!({ "path": path })))["operation"],
+        Value::Null
+    );
+
+    assert_eq!(
+        assert_ok(&client.send(
+            "rename_branch",
+            json!({ "path": path, "oldName": "feature", "newName": "renamed" })
+        )),
+        Value::Null
+    );
+    assert!(
+        git(&repo.path, &["branch", "--list", "renamed"]).contains("renamed")
+    );
+
+    // Rebase a side branch onto main, again with no operation left behind.
+    git(&repo.path, &["checkout", "-q", "-b", "side", &feature_hash]);
+    repo.write("side.txt", "side\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "side"]);
+    assert_eq!(
+        assert_ok(&client.send("rebase_branch", json!({ "path": path, "onto": "main" }))),
+        Value::Null
+    );
+    assert!(git(&repo.path, &["log", "--format=%s", "-6"]).contains("main"));
+    assert_eq!(
+        assert_ok(&client.send("get_snapshot", json!({ "path": path })))["operation"],
+        Value::Null
+    );
+}
+
+#[test]
+fn operation_recovery_reports_conflicts_and_clears_them_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    repo.write("a.txt", "base\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "base"]);
+
+    git(&repo.path, &["checkout", "-q", "-b", "other"]);
+    repo.write("a.txt", "other\n");
+    git(&repo.path, &["commit", "-qam", "other"]);
+    git(&repo.path, &["checkout", "-q", "main"]);
+    repo.write("a.txt", "main\n");
+    git(&repo.path, &["commit", "-qam", "main"]);
+
+    let conflict = client.send(
+        "merge_branch",
+        json!({ "path": path, "name": "other", "noFastForward": true }),
+    );
+    assert_eq!(conflict["ok"], false);
+    assert_eq!(conflict["error"]["kind"], "conflict");
+    assert_eq!(
+        assert_ok(&client.send("get_snapshot", json!({ "path": path })))["operation"],
+        "merge"
+    );
+
+    // Resolve on disk, then continue the merge through the stdio command.
+    repo.write("a.txt", "resolved\n");
+    git(&repo.path, &["add", "-A"]);
+    assert_eq!(
+        assert_ok(&client.send("continue_operation", json!({ "path": path }))),
+        Value::Null
+    );
+    assert_eq!(
+        assert_ok(&client.send("get_snapshot", json!({ "path": path })))["operation"],
+        Value::Null
+    );
+
+    // A conflicting rebase is aborted instead.
+    git(&repo.path, &["checkout", "-q", "-b", "rb"]);
+    repo.write("b.txt", "rb\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "rb"]);
+    git(&repo.path, &["checkout", "-q", "main"]);
+    repo.write("b.txt", "main-b\n");
+    git(&repo.path, &["add", "-A"]);
+    git(&repo.path, &["commit", "-q", "-m", "main-b"]);
+    git(&repo.path, &["checkout", "-q", "rb"]);
+
+    let rebase = client.send("rebase_branch", json!({ "path": path, "onto": "main" }));
+    assert_eq!(rebase["ok"], false);
+    assert_eq!(rebase["error"]["kind"], "conflict");
+    assert_eq!(
+        assert_ok(&client.send("get_snapshot", json!({ "path": path })))["operation"],
+        "rebase"
+    );
+    assert_eq!(
+        assert_ok(&client.send("abort_operation", json!({ "path": path }))),
+        Value::Null
+    );
+    assert_eq!(
+        assert_ok(&client.send("get_snapshot", json!({ "path": path })))["operation"],
+        Value::Null
+    );
+}

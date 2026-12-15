@@ -28,6 +28,19 @@ assert.equal(
   ),
   2,
 );
+// The same unmerged path appears in both `staged` and `unstaged`; it is one
+// conflicted file, not two (git porcelain reports UU on both sides).
+assert.equal(
+  conflictCount(
+    status({
+      staged: [{ path: 'dup', oldPath: null, status: 'conflict' }],
+      unstaged: [{ path: 'dup', oldPath: null, status: 'conflict' }],
+      hasConflicts: true,
+    }),
+  ),
+  1,
+);
+
 // Non-conflict changes and the `hasConflicts` flag alone do not change the
 // linked count; the count comes from actual unmerged paths.
 assert.equal(

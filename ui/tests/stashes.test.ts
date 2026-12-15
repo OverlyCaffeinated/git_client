@@ -36,7 +36,8 @@ assert.deepEqual(filterStashes([newest, older], '3774ACA'), [newest, older]);
 assert.deepEqual(filterStashes([newest, older], 'nothing matches'), []);
 
 // A useful list is open on arrival; empty and huge lists stay collapsed.
-assert.equal(defaultStashesExpanded(0, 100), false);
+// An empty section still expands so the first created stash is visible.
+assert.equal(defaultStashesExpanded(0, 100), true);
 assert.equal(defaultStashesExpanded(1, 100), true);
 assert.equal(defaultStashesExpanded(100, 100), true);
 assert.equal(defaultStashesExpanded(101, 100), false);

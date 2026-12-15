@@ -24,7 +24,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::error::{GitError, GitErrorKind, Result};
 use crate::model::{CreateWorktreeOptions, WorktreeInfo};
-use crate::util::{run_git, run_git_checked, run_git_text};
+use crate::util::{repo_root, run_git, run_git_checked, run_git_text};
 use crate::GitRepo;
 
 impl GitRepo {
@@ -58,14 +58,22 @@ impl GitRepo {
     /// being parsed as an option, and both the branch name and start point are
     /// validated before they reach Git.
     pub fn create_worktree(&self, opts: &CreateWorktreeOptions) -> Result<String> {
-        let target = Path::new(&opts.target_path);
         if opts.target_path.trim().is_empty() || opts.target_path.starts_with('-') {
             return Err(GitError::new(
                 GitErrorKind::InvalidPath,
                 "Enter a destination path that does not start with a dash.",
             ));
         }
-        match fs::symlink_metadata(target) {
+        // Git resolves the destination relative to `self.root()` (`git -C <root>`),
+        // so the pre-flight filesystem checks and the final canonicalization must
+        // use the same resolved path rather than the process CWD.
+        let requested = Path::new(&opts.target_path);
+        let target = if requested.is_absolute() {
+            requested.to_path_buf()
+        } else {
+            self.root().join(requested)
+        };
+        match fs::symlink_metadata(&target) {
             Ok(meta) => {
                 if !meta.is_dir() {
                     return Err(GitError::new(
@@ -75,7 +83,7 @@ impl GitRepo {
                 }
                 // Git accepts an existing *empty* directory as a destination;
                 // never overwrite an existing working tree.
-                let mut entries = fs::read_dir(target).map_err(GitError::io)?;
+                let mut entries = fs::read_dir(&target).map_err(GitError::io)?;
                 if entries.next().is_some() {
                     return Err(GitError::new(
                         GitErrorKind::InvalidPath,
@@ -103,16 +111,17 @@ impl GitRepo {
             args.push(name.clone());
         }
         args.push("--".into());
-        args.push(opts.target_path.clone());
+        args.push(target.to_string_lossy().into_owned());
         if let Some(start) = &opts.start_point {
             args.push(start.clone());
         }
         run_git(self.root(), &args)?;
 
         // `git worktree add` writes a `.git` file into the destination, so the
-        // directory now exists. Canonicalize it (macOS /var vs /private/var)
-        // and fall back to the requested spelling only in a race.
-        let canonical = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        // directory now exists. Return Git's own top-level path: unlike
+        // `fs::canonicalize` it never produces a Windows `\\?\` verbatim prefix,
+        // and it matches `GitRepo::open` / `list_worktrees` on every OS.
+        let canonical = repo_root(&target).unwrap_or_else(|_| target.clone());
         Ok(canonical.to_string_lossy().into_owned())
     }
 
@@ -120,13 +129,13 @@ impl GitRepo {
     /// arbitrary paths keeps this from becoming a general-purpose directory
     /// deletion command (GIT-77).
     pub fn remove_worktree(&self, worktree_path: &str, force: bool) -> Result<()> {
-        require_linked(self, worktree_path, true)?;
+        let entry = require_linked(self, worktree_path, true)?;
         let mut args: Vec<String> = vec!["worktree".into(), "remove".into()];
         if force {
             args.push("--force".into());
         }
         args.push("--".into());
-        args.push(worktree_path.to_string());
+        args.push(entry.path.clone());
         run_git(self.root(), &args)?;
         Ok(())
     }
@@ -134,7 +143,7 @@ impl GitRepo {
     /// Lock a registered linked worktree, with an optional human-readable
     /// reason that Git shows in `worktree list --porcelain` (GIT-77).
     pub fn lock_worktree(&self, worktree_path: &str, reason: Option<&str>) -> Result<()> {
-        require_linked(self, worktree_path, false)?;
+        let entry = require_linked(self, worktree_path, false)?;
         let mut args: Vec<String> = vec!["worktree".into(), "lock".into()];
         let trimmed = reason.map(str::trim).unwrap_or_default();
         if !trimmed.is_empty() {
@@ -142,18 +151,15 @@ impl GitRepo {
             args.push(trimmed.to_string());
         }
         args.push("--".into());
-        args.push(worktree_path.to_string());
+        args.push(entry.path.clone());
         run_git(self.root(), &args)?;
         Ok(())
     }
 
     /// Unlock a registered linked worktree (GIT-77).
     pub fn unlock_worktree(&self, worktree_path: &str) -> Result<()> {
-        require_linked(self, worktree_path, false)?;
-        run_git(
-            self.root(),
-            ["worktree", "unlock", "--", worktree_path],
-        )?;
+        let entry = require_linked(self, worktree_path, false)?;
+        run_git(self.root(), ["worktree", "unlock", "--", entry.path.as_str()])?;
         Ok(())
     }
 

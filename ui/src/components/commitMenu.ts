@@ -40,9 +40,13 @@ export async function copyCommitText(text: string): Promise<boolean> {
   if (typeof document === 'undefined') return false;
 
   const textarea = document.createElement('textarea');
+  const previousFocus = document.activeElement as HTMLElement | null;
   textarea.value = text;
   textarea.setAttribute('readonly', '');
   textarea.style.position = 'fixed';
+  // WebKit scrolls the page to a fixed textarea unless it is pinned at 0,0.
+  textarea.style.top = '0';
+  textarea.style.left = '0';
   textarea.style.opacity = '0';
   document.body.appendChild(textarea);
   textarea.select();
@@ -53,5 +57,7 @@ export async function copyCommitText(text: string): Promise<boolean> {
     copied = false;
   }
   document.body.removeChild(textarea);
+  // Keep keyboard navigation on the element the user was on before copying.
+  previousFocus?.focus?.();
   return copied;
 }

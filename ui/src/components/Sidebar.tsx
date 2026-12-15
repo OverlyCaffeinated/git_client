@@ -46,6 +46,8 @@ export interface SidebarProps {
   onStashApply(reference: string): void;
   onStashPop(reference: string): void;
   onStashDrop(reference: string): void;
+  /** Disable stash row actions while a mutation is in flight. */
+  stashBusy?: boolean;
 }
 
 interface MenuState {
@@ -68,6 +70,8 @@ interface MenuState {
   wtLocked: boolean;
   wtPrunable: boolean;
   wtCurrent: boolean;
+  /** The main worktree cannot be locked or removed. */
+  wtMain: boolean;
   /** GIT-75: branch tip to compare against HEAD, with its display label. */
   compareHash: string | null;
   compareLabel: string;
@@ -392,6 +396,7 @@ function WorktreeRow({ worktree, isOpen, selected, onSelect, onOpen, onMenu }: W
 interface StashRowProps {
   stash: StashEntry;
   selected: boolean;
+  busy?: boolean;
   onSelect(hash: string): void;
   onApply(): void;
   onPop(): void;
@@ -399,7 +404,7 @@ interface StashRowProps {
   onMenu(x: number, y: number): void;
 }
 
-function StashRow({ stash, selected, onSelect, onApply, onPop, onDrop, onMenu }: StashRowProps) {
+function StashRow({ stash, selected, busy, onSelect, onApply, onPop, onDrop, onMenu }: StashRowProps) {
   return (
     <div
       className={`ref-row${selected ? ' ref-row--selected' : ''}`}
@@ -420,6 +425,7 @@ function StashRow({ stash, selected, onSelect, onApply, onPop, onDrop, onMenu }:
           type="button"
           title="Apply stash"
           aria-label={`Apply ${stash.reference}`}
+          disabled={busy}
           onClick={(event) => {
             event.stopPropagation();
             onApply();
@@ -432,6 +438,7 @@ function StashRow({ stash, selected, onSelect, onApply, onPop, onDrop, onMenu }:
           type="button"
           title="Pop stash"
           aria-label={`Pop ${stash.reference}`}
+          disabled={busy}
           onClick={(event) => {
             event.stopPropagation();
             onPop();
@@ -444,6 +451,7 @@ function StashRow({ stash, selected, onSelect, onApply, onPop, onDrop, onMenu }:
           type="button"
           title="Drop stash…"
           aria-label={`Drop ${stash.reference}`}
+          disabled={busy}
           onClick={(event) => {
             event.stopPropagation();
             onDrop();
@@ -485,6 +493,7 @@ export function Sidebar({
   onStashApply,
   onStashPop,
   onStashDrop,
+  stashBusy = false,
 }: SidebarProps) {
   const [filter, setFilter] = useState('');
   // Typing in the filter stays responsive even with thousands of refs: the
@@ -621,6 +630,7 @@ export function Sidebar({
       wtLocked: false,
       wtPrunable: false,
       wtCurrent: false,
+      wtMain: false,
       compareHash,
       compareLabel,
       stashReference: null,
@@ -635,7 +645,21 @@ export function Sidebar({
     event: { clientX: number; clientY: number },
     worktree: WorktreeInfo,
     isOpen: boolean,
-  ) =>
+  ) => {
+    // Open-in-tab only applies to a live, non-current worktree: a missing
+    // (prunable) directory would produce a dangling tab and an error toast, and
+    // the current worktree is already open in this tab.
+    const openPath =
+      !worktree.isCurrent && !worktree.isPrunable ? worktree.path : null;
+    const hasAction =
+      openPath !== null ||
+      worktree.headHash !== null ||
+      worktree.isPrunable ||
+      (!worktree.isMain && !worktree.isPrunable);
+    if (!hasAction) {
+      setMenu(null);
+      return;
+    }
     setMenu({
       x: event.clientX,
       y: event.clientY,
@@ -647,17 +671,19 @@ export function Sidebar({
       mergeName: null,
       rebaseName: null,
       renameName: null,
-      openPath: worktree.path,
+      openPath,
       openLabel: isOpen ? 'Switch to tab' : 'Open in new tab',
       inspectHash: worktree.headHash,
       wtPath: worktree.path,
       wtLocked: worktree.isLocked,
       wtPrunable: worktree.isPrunable,
       wtCurrent: worktree.isCurrent,
+      wtMain: worktree.isMain,
       compareHash: null,
       compareLabel: '',
       stashReference: null,
     });
+  };
 
   const openStashMenu = (
     event: { clientX: number; clientY: number },
@@ -681,6 +707,7 @@ export function Sidebar({
       wtLocked: false,
       wtPrunable: false,
       wtCurrent: false,
+      wtMain: false,
       compareHash: null,
       compareLabel: '',
       stashReference: stash.reference,
@@ -766,7 +793,7 @@ export function Sidebar({
                             canIntegrate && !node.branch.isActive ? node.branch.name : null,
                           renameName: node.branch.name,
                         },
-                        node.branch.tipHash,
+                        node.branch.isActive ? null : node.branch.tipHash,
                         node.branch.name,
                       )
                     }
@@ -828,7 +855,7 @@ export function Sidebar({
                           renameName: null,
                         },
                         node.branch.tipHash,
-                        node.branch.name,
+                        node.branch.fullName,
                       )
                     }
                   />
@@ -896,6 +923,7 @@ export function Sidebar({
                     key={stash.reference}
                     stash={stash}
                     selected={stash.hash === selectedHash}
+                    busy={stashBusy}
                     onSelect={onSelect}
                     onApply={() => onStashApply(stash.reference)}
                     onPop={() => onStashPop(stash.reference)}
@@ -1057,7 +1085,7 @@ export function Sidebar({
                   Prune missing worktrees
                 </button>
               )}
-              {menu.wtPath && !menu.wtPrunable && (
+              {menu.wtPath && !menu.wtPrunable && !menu.wtMain && (
                 <button
                   className="context-item"
                   type="button"
@@ -1070,7 +1098,7 @@ export function Sidebar({
                   {menu.wtLocked ? 'Unlock' : 'Lock…'}
                 </button>
               )}
-              {menu.wtPath && !menu.wtPrunable && !menu.wtCurrent && (
+              {menu.wtPath && !menu.wtPrunable && !menu.wtMain && !menu.wtCurrent && (
                 <button
                   className="context-item context-item--danger"
                   type="button"
