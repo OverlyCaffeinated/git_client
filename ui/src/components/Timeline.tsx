@@ -1,7 +1,12 @@
 import * as React from 'react';
 import type { CommitSummary, GraphLayout, HistoryScope, RepoSnapshot } from '../types';
 import { GraphCanvas, GRAPH_ROW_HEIGHT, graphContentWidth } from './GraphCanvas';
-import { clampCommitMenuPosition, copyCommitText } from './commitMenu';
+import {
+  clampCommitMenuPosition,
+  copyCommitText,
+  fixupActionState,
+  squashActionState,
+} from './commitMenu';
 import { computeWindowBounds } from './graphWindow';
 
 /** Structural mirror of the store's per-tab filter; kept local to avoid a
@@ -32,6 +37,10 @@ export interface TimelineProps {
   onCherryPick?(hash: string): void;
   onRevertCommit?(hash: string): void;
   onReset?(hash: string): void;
+  /** GIT-85: open the quick-squash dialog for a strict, non-HEAD ancestor. */
+  onSquashCommits?(oldestOid: string): void;
+  /** GIT-85: create a `fixup!` commit from the staged changes. */
+  onCreateFixupCommit?(hash: string): void;
   onToast?(kind: string, message: string): void;
   /** Commit search filters (GIT-73), owned by the active tab. */
   searchFilter?: CommitFilterValue;
@@ -252,6 +261,8 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
     onCherryPick,
     onRevertCommit,
     onReset,
+    onSquashCommits,
+    onCreateFixupCommit,
     onToast,
     searchFilter = { query: '', author: '', path: '' },
     onSearchFilterChange,
@@ -411,6 +422,11 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
   const loadedCount = snapshot.commits.length;
   const scopeLabel = historyScope === 'allRefs' ? 'all branches' : 'current branch';
   const headUnborn = snapshot.head?.unborn ?? false;
+  // GIT-85: availability of the two quick-cleanup actions for the clicked row.
+  const menuSquash = menu
+    ? squashActionState(snapshot.commits ?? [], snapshot.head?.commitHash, menu.hash)
+    : null;
+  const menuFixup = fixupActionState(snapshot.status);
   const menuPosition = menu
     ? typeof window === 'undefined'
       ? { left: menu.x, top: menu.y }
@@ -752,6 +768,32 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
             }}
           >
             Create tag here…
+          </button>
+          {menuSquash?.visible && (
+            <button
+              className="context-item"
+              type="button"
+              disabled={menuSquash.disabled || !onSquashCommits}
+              title={menuSquash.reason}
+              onClick={() => {
+                onSquashCommits?.(menu.hash);
+                setMenu(null);
+              }}
+            >
+              Squash into This Commit…
+            </button>
+          )}
+          <button
+            className="context-item"
+            type="button"
+            disabled={menuFixup.disabled || !onCreateFixupCommit}
+            title={menuFixup.reason}
+            onClick={() => {
+              onCreateFixupCommit?.(menu.hash);
+              setMenu(null);
+            }}
+          >
+            Create Fixup Commit for This
           </button>
           <button
             className="context-item"

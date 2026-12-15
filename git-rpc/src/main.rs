@@ -689,6 +689,29 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             })?;
             to_value(())
         }
+        // GIT-85: quick squash / fixup commits. Both mutate refs, so both run
+        // through blocking_with_clean and return the new commit OID as a string.
+        "squash_commits" => {
+            let path = param_string(params, "path")?;
+            let oldest_oid = param_string(params, "oldestOid")?;
+            let message = param_string(params, "message")?;
+            let oid = blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let oid = repo.squash_commits(&oldest_oid, &message)?;
+                Ok((repo.root().to_path_buf(), oid))
+            })?;
+            to_value(oid)
+        }
+        "create_fixup_commit" => {
+            let path = param_string(params, "path")?;
+            let target_oid = param_string(params, "targetOid")?;
+            let oid = blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let oid = repo.create_fixup_commit(&target_oid)?;
+                Ok((repo.root().to_path_buf(), oid))
+            })?;
+            to_value(oid)
+        }
         "fetch_remote" | "pull_remote" | "push_remote" => {
             let path = param_string(params, "path")?;
             blocking_with_clean(watchers, || {

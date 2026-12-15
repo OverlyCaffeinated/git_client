@@ -437,6 +437,39 @@ pub async fn reset_branch(
     .await
 }
 
+/// GIT-85: squash the linear range from `oldest_oid` to HEAD into one commit.
+/// The watcher baseline is refreshed on success so the next poll cannot report
+/// our own history rewrite as an external change.
+#[tauri::command]
+pub async fn squash_commits(
+    path: String,
+    oldest_oid: String,
+    message: String,
+    state: State<'_, WatcherState>,
+) -> Result<String> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        let oid = r.squash_commits(&oldest_oid, &message)?;
+        Ok((r.root().to_path_buf(), oid))
+    })
+    .await
+}
+
+/// GIT-85: create a `fixup! <subject>` commit from the staged changes.
+#[tauri::command]
+pub async fn create_fixup_commit(
+    path: String,
+    target_oid: String,
+    state: State<'_, WatcherState>,
+) -> Result<String> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        let oid = r.create_fixup_commit(&target_oid)?;
+        Ok((r.root().to_path_buf(), oid))
+    })
+    .await
+}
+
 /// Staging never changes commits or refs: return only the new working-tree
 /// status so the UI does not re-walk history for a one-file index change.
 #[tauri::command]

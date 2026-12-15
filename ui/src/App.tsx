@@ -41,6 +41,8 @@ import { StashDialog } from './components/StashDialog';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { TagDialog } from './components/TagDialog';
 import { ResetDialog } from './components/ResetDialog';
+import { SquashCommitsDialog } from './components/SquashCommitsDialog';
+import { squashRange } from './components/commitMenu';
 import { FullDiffModal, type FullDiffSource } from './components/FullDiffModal';
 import { CommandPalette } from './components/CommandPalette';
 import { buildCommands, type PaletteAction } from './components/paletteCore';
@@ -347,6 +349,9 @@ export default function App() {
   const [tagDialogHash, setTagDialogHash] = useState<string | null>(null);
   const [checkoutCommitHash, setCheckoutCommitHash] = useState<string | null>(null);
   const [resetDialogHash, setResetDialogHash] = useState<string | null>(null);
+  // GIT-85: quick-squash dialog state holds only the oldest target OID; the
+  // range and upstream warning are derived from the active snapshot at render.
+  const [squashOldestOid, setSquashOldestOid] = useState<string | null>(null);
   // Destructive discards are always confirmed; the two buckets are derived
   // from the displayed status before the dialog opens (GIT-69).
   const [discardDialog, setDiscardDialog] = useState<DiscardOptions | null>(null);
@@ -595,6 +600,7 @@ export default function App() {
     setTagDialogHash(null);
     setCheckoutCommitHash(null);
     setResetDialogHash(null);
+    setSquashOldestOid(null);
     setDiscardDialog(null);
     setMergeDialog(null);
     setRebaseDialog(null);
@@ -1298,6 +1304,34 @@ export default function App() {
     [resetDialogHash, repoPath, runMutation],
   );
 
+  /* GIT-85: the squash dialog owns the API call so a hook failure can be shown
+   * inline; App still performs exactly one scoped refresh and one success toast. */
+  const handleSquashDone = useCallback(
+    (oid: string) => {
+      setSquashOldestOid(null);
+      void refreshTab(activeTabId);
+      pushToast('success', `Squashed commits into ${oid.slice(0, 7)}.`);
+    },
+    [activeTabId, refreshTab, pushToast],
+  );
+
+  const handleSquashError = useCallback(
+    (message: string, details?: string) => {
+      pushToast('error', message, details);
+    },
+    [pushToast],
+  );
+
+  const handleCreateFixupCommit = useCallback(
+    (hash: string) => {
+      void runMutation(
+        (path) => api.createFixupCommit(path, hash),
+        `Created fixup commit for ${hash.slice(0, 7)}.`,
+      );
+    },
+    [runMutation],
+  );
+
   const handleDelete = useCallback(
     (name: string) => {
       if (!repoPath) return;
@@ -1705,6 +1739,8 @@ export default function App() {
       closeFullDiff();
     } else if (resetDialogHash) {
       setResetDialogHash(null);
+    } else if (squashOldestOid) {
+      setSquashOldestOid(null);
     } else if (tagDialogHash) {
       setTagDialogHash(null);
     } else if (checkoutCommitHash) {
@@ -1752,6 +1788,7 @@ export default function App() {
     rebaseDialog,
     abortDialog,
     resetDialogHash,
+    squashOldestOid,
     tagDialogHash,
     checkoutCommitHash,
     stashDropReference,
@@ -1779,7 +1816,8 @@ export default function App() {
     patchDialog !== null ||
     tagDialogHash !== null ||
     checkoutCommitHash !== null ||
-    resetDialogHash !== null;
+    resetDialogHash !== null ||
+    squashOldestOid !== null;
 
   const expandedStash =
     fullDiff?.kind === 'commit'
@@ -1820,6 +1858,13 @@ export default function App() {
             }
           : { kind: 'working', repoPath, staged: fullDiff.staged }
       : null;
+
+  // GIT-85: derive the squash preview from the active snapshot when the dialog
+  // opens, so a later refresh cannot silently change the range being confirmed.
+  const squashCommits = squashOldestOid
+    ? (squashRange(snapshot?.commits ?? [], snapshot?.head?.commitHash, squashOldestOid) ?? [])
+    : [];
+  const squashPushedWarning = (snapshot?.ahead ?? 0) < squashCommits.length;
 
   const focusCommitSearch = useCallback(() => {
     const input = searchInputRef.current;
@@ -1995,6 +2040,8 @@ export default function App() {
               onCherryPick={handleCherryPick}
               onRevertCommit={handleRevertCommit}
               onReset={setResetDialogHash}
+              onSquashCommits={setSquashOldestOid}
+              onCreateFixupCommit={handleCreateFixupCommit}
               onToast={pushToast}
               searchFilter={searchFilter}
               onSearchFilterChange={setSearchFilter}
@@ -2278,6 +2325,21 @@ export default function App() {
           hash={resetDialogHash}
           onConfirm={handleResetConfirm}
           onCancel={() => setResetDialogHash(null)}
+        />
+      )}
+
+      {squashOldestOid && (
+        <SquashCommitsDialog
+          key={squashOldestOid}
+          open
+          repoPath={repoPath ?? ''}
+          commits={squashCommits}
+          oldestOid={squashOldestOid}
+          pushedWarning={squashPushedWarning}
+          squash={api.squashCommits}
+          onDone={handleSquashDone}
+          onError={handleSquashError}
+          onCancel={() => setSquashOldestOid(null)}
         />
       )}
 

@@ -266,6 +266,10 @@ for (const [method, key] of [
   ['revert_commit', 'hash'],
   ['reset_branch', 'hash'],
   ['reset_branch', 'mode'],
+  // GIT-85: quick squash / fixup commits take flat camelCase OID params.
+  ['squash_commits', 'oldestOid'],
+  ['squash_commits', 'message'],
+  ['create_fixup_commit', 'targetOid'],
   // GIT-70: the hunk/line patch and its target/reverse flags are flat keys.
   ['apply_working_patch', 'patch'],
   ['apply_working_patch', 'target'],
@@ -306,6 +310,25 @@ for (const method of [
     !/blocking_with_clean\(/.test(sources.rpc.slice(rpcPos, rpcPos + 900))
   ) {
     fail(`${method}: git-rpc arm must use blocking_with_clean (GIT-77)`);
+  }
+}
+
+// GIT-85: both history-rewriting commands must refresh WatcherState in BOTH
+// hosts, or the next external-change poll will flag our own rewrite.
+for (const method of ['squash_commits', 'create_fixup_commit']) {
+  const tauriPos = sources.tauri.indexOf(`pub async fn ${method}(`);
+  if (
+    tauriPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.tauri.slice(tauriPos, tauriPos + 900))
+  ) {
+    fail(`${method}: Tauri command must use blocking_with_clean (GIT-85)`);
+  }
+  const rpcPos = sources.rpc.indexOf(`"${method}" =>`);
+  if (
+    rpcPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.rpc.slice(rpcPos, rpcPos + 900))
+  ) {
+    fail(`${method}: git-rpc arm must use blocking_with_clean (GIT-85)`);
   }
 }
 
