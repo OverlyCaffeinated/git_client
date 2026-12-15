@@ -9,6 +9,14 @@ import {
   type ReactNode,
 } from 'react';
 import * as api from './api';
+import {
+  addRecentRepo as addRecentRepoEntry,
+  parseRecentRepos,
+  RECENT_REPOS_STORAGE_KEY,
+  removeRecentRepo as removeRecentRepoEntry,
+  serializeRecentRepos,
+  type RecentRepo,
+} from './components/recentRepos';
 import { host } from './host';
 import { rootKey } from './path';
 import type {
@@ -31,6 +39,8 @@ export const MIN_HISTORY_LIMIT = 100;
 export const DEFAULT_POLL_INTERVAL_SECONDS = 5;
 export const MAX_POLL_INTERVAL_SECONDS = 300;
 export const SETTINGS_STORAGE_KEY = 'git.settings.config';
+/** Last open Tauri tab paths + active index (GIT-79). */
+export const SESSION_STORAGE_KEY = 'git.session.tabs';
 
 /** User-facing preferences, shared by the VS Code settings and Tauri popover. */
 export interface AppConfig {
@@ -38,6 +48,8 @@ export interface AppConfig {
   pollIntervalSeconds: number;
   defaultScope: HistoryScope;
   autoRefresh: boolean;
+  /** Tauri-only: restore the previous tab session on launch (default true). */
+  restoreTabs: boolean;
 }
 
 export const DEFAULT_CONFIG: AppConfig = {
@@ -45,6 +57,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   pollIntervalSeconds: DEFAULT_POLL_INTERVAL_SECONDS,
   defaultScope: 'currentBranch',
   autoRefresh: true,
+  restoreTabs: true,
 };
 
 /** VS Code exposes 'allBranches'; the wire/UI scope is 'allRefs'. */
@@ -80,7 +93,9 @@ function parseConfig(value: unknown, base: AppConfig): AppConfig {
     scopeFromHost(raw.defaultHistoryScope ?? raw.defaultScope) ?? base.defaultScope;
   const autoRefresh =
     typeof raw.autoRefresh === 'boolean' ? raw.autoRefresh : base.autoRefresh;
-  return { pageSize, pollIntervalSeconds, defaultScope, autoRefresh };
+  const restoreTabs =
+    typeof raw.restoreTabs === 'boolean' ? raw.restoreTabs : base.restoreTabs;
+  return { pageSize, pollIntervalSeconds, defaultScope, autoRefresh, restoreTabs };
 }
 
 function loadStoredConfig(): AppConfig {
@@ -89,6 +104,27 @@ function loadStoredConfig(): AppConfig {
     return raw ? parseConfig(JSON.parse(raw), DEFAULT_CONFIG) : { ...DEFAULT_CONFIG };
   } catch {
     return { ...DEFAULT_CONFIG };
+  }
+}
+
+interface SessionState {
+  paths: string[];
+  activeIndex: number;
+}
+
+/** Parse a saved session defensively; a bad value must never block startup. */
+function parseSession(raw: string | null): SessionState | null {
+  if (!raw) return null;
+  try {
+    const value = JSON.parse(raw) as { paths?: unknown; activeIndex?: unknown };
+    if (!value || !Array.isArray(value.paths)) return null;
+    const paths = value.paths.filter(
+      (path): path is string => typeof path === 'string' && !!path.trim(),
+    );
+    if (paths.length === 0) return null;
+    return { paths, activeIndex: clampNumber(value.activeIndex, 0, 0, paths.length - 1) };
+  } catch {
+    return null;
   }
 }
 
@@ -130,6 +166,12 @@ export interface AppState {
   historyAnchor: string | null;
   /** Preferences (page size, auto-refresh, interval, default scope). */
   config: AppConfig;
+  /** Most-recently-opened repositories, persisted across hosts (GIT-79). */
+  recentRepos: RecentRepo[];
+  /** Forget one recent repository (matched by canonical root). */
+  removeRecentRepo(path: string): void;
+  /** Forget every recent repository. */
+  clearRecentRepos(): void;
   /** Update preferences from the in-app settings popover (persists in-app). */
   setConfig(patch: Partial<AppConfig>): void;
   /** Open the host's own settings surface when available (VS Code only). */
@@ -287,6 +329,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [tabs, setTabs] = useState<RepoTab[]>(() => [makeTab(config)]);
   const [activeTabId, setActiveTabId] = useState(() => tabs[0].id);
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const [recentRepos, setRecentRepos] = useState<RecentRepo[]>(() => {
+    try {
+      return parseRecentRepos(host.getStoredValue(RECENT_REPOS_STORAGE_KEY));
+    } catch {
+      return [];
+    }
+  });
+  // No session may be written until the saved one has been read. Otherwise the
+  // initial empty tab would overwrite it before restore runs.
+  const [sessionReady, setSessionReady] = useState(false);
 
   // Refs give callbacks the latest state without forcing effect teardown.
   // tabsRef is committed synchronously by updateTabs (the only writer to
@@ -296,6 +348,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   activeTabIdRef.current = activeTabId;
   const configRef = useRef(config);
   configRef.current = config;
+  const recentRef = useRef(recentRepos);
+  // One shared promise across StrictMode's double effect invocation.
+  const sessionRestoreRef = useRef<Promise<void> | null>(null);
   /** VS Code webview visibility; Tauri leaves it at true. */
   const webviewVisibleRef = useRef(true);
 
@@ -329,6 +384,34 @@ export function AppProvider({ children }: { children: ReactNode }) {
     },
     [updateTabs],
   );
+
+  /** MRU writes go through the same ref-backed funnel as tabs (GIT-79). */
+  const updateRecents = useCallback((update: (previous: RecentRepo[]) => RecentRepo[]) => {
+    const next = update(recentRef.current);
+    recentRef.current = next;
+    setRecentRepos(next);
+    try {
+      host.setStoredValue(RECENT_REPOS_STORAGE_KEY, serializeRecentRepos(next));
+    } catch {
+      // Storage may be unavailable; the in-memory list still applies.
+    }
+  }, []);
+
+  const recordRecent = useCallback(
+    (path: string, name: string) => {
+      updateRecents((previous) => addRecentRepoEntry(previous, path, name));
+    },
+    [updateRecents],
+  );
+
+  const removeRecentRepo = useCallback(
+    (path: string) => {
+      updateRecents((previous) => removeRecentRepoEntry(previous, path));
+    },
+    [updateRecents],
+  );
+
+  const clearRecentRepos = useCallback(() => updateRecents(() => []), [updateRecents]);
 
   const beginRequest = useCallback((id: string) => {
     inFlightRef.current[id] = (inFlightRef.current[id] ?? 0) + 1;
@@ -822,14 +905,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
         });
         if (requestId !== requestIdRef.current[tabId] || !tabExists(tabId)) return;
         const snap = snapshotFrom(result);
+        // A successful open (including focusing a duplicate tab) refreshes the
+        // MRU with the backend's canonical root and display name (GIT-79).
+        if (snap?.path) recordRecent(snap.path, snap.name ?? '');
         // Compare only AFTER the backend resolves the canonical root: a
         // subdirectory, symlink or trailing slash must not create a duplicate
         // tab (two tabs would fight over the same Tauri watcher).
         const canonical = snap?.path || target;
+        const root = rootKey(canonical);
         const duplicate = tabsRef.current.find(
           (tab) =>
             tab.id !== tabId &&
-            (tab.repoPath === canonical || tab.snapshot?.path === canonical),
+            (tab.repoPath === canonical ||
+              tab.snapshot?.path === canonical ||
+              (!!root &&
+                (rootKey(tab.repoPath) === root || rootKey(tab.snapshot?.path) === root))),
         );
         if (duplicate) {
           // A freshly created "+" tab must not be left dangling behind.
@@ -876,6 +966,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       load,
       loadStatus,
       pushToast,
+      recordRecent,
       releaseLoadMore,
       reportError,
       selectTab,
@@ -932,6 +1023,72 @@ export function AppProvider({ children }: { children: ReactNode }) {
     document.addEventListener('visibilitychange', onVisibility);
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, [checkActiveTab]);
+
+  // A compact signature of the persistable session. Tabs change on every
+  // loading/status update, so writing on `tabs` itself would thrash storage.
+  const sessionKey = useMemo(() => {
+    const paths = tabs.map((tab) => tab.repoPath ?? tab.snapshot?.path ?? '');
+    const savedPaths = paths.filter(Boolean);
+    const activePath = paths[tabs.findIndex((tab) => tab.id === activeTabId)] ?? '';
+    return JSON.stringify({
+      paths: savedPaths,
+      activeIndex: Math.max(0, savedPaths.indexOf(activePath)),
+    });
+  }, [tabs, activeTabId]);
+
+  // GIT-79: restore the previous desktop tab session once on mount. Each saved
+  // path is validated first, so deleted or non-Git directories are skipped
+  // silently instead of leaving broken tabs or blocking startup with a toast.
+  useEffect(() => {
+    if (sessionRestoreRef.current) return;
+    sessionRestoreRef.current = (async () => {
+      try {
+        if (host.kind !== 'tauri' || !configRef.current.restoreTabs) return;
+        const saved = parseSession(host.getStoredValue(SESSION_STORAGE_KEY));
+        if (!saved) return;
+
+        const entries: Array<{ path: string; tab: RepoTab }> = [];
+        for (const stored of saved.paths) {
+          try {
+            const validation = await api.validatePath(stored);
+            if (!validation?.valid) continue;
+            const path = validation.root || validation.path || stored;
+            const tab = makeTab(configRef.current);
+            entries.push({ path, tab: { ...tab, repoPath: path, loading: true } });
+          } catch {
+            // Missing / non-Git directories are dropped without a toast.
+          }
+        }
+        if (entries.length === 0) return;
+        // If the user opened a repo while validation was in flight, their
+        // action wins: never replace live tabs with a stale session.
+        const current = tabsRef.current;
+        if (
+          current.length !== 1 ||
+          !!current[0].repoPath ||
+          !!current[0].snapshot ||
+          current[0].loading
+        ) {
+          return;
+        }
+        const active = Math.min(Math.max(0, saved.activeIndex), entries.length - 1);
+        updateTabs(() => entries.map((entry) => entry.tab));
+        setActiveTabId(entries[active].tab.id);
+        for (const entry of entries) void load(entry.tab.id, entry.path);
+      } finally {
+        setSessionReady(true);
+      }
+    })();
+  }, [load, updateTabs]);
+
+  useEffect(() => {
+    if (host.kind !== 'tauri' || !sessionReady) return;
+    try {
+      host.setStoredValue(SESSION_STORAGE_KEY, sessionKey);
+    } catch {
+      // Storage may be unavailable; tabs stay live in memory.
+    }
+  }, [sessionKey, sessionReady]);
 
   // The VS Code host pushes its workspace folders on startup. Handle them one
   // at a time: validate first so a non-Git folder never creates a tab or an
@@ -1078,6 +1235,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       historyAnchor: activeTab.historyAnchor,
       config,
       setConfig: applyConfig,
+      recentRepos,
+      removeRecentRepo,
+      clearRecentRepos,
       openHostSettings,
       refresh,
       refreshTab,
@@ -1103,6 +1263,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       toasts,
       config,
       applyConfig,
+      recentRepos,
+      removeRecentRepo,
+      clearRecentRepos,
       openHostSettings,
       refresh,
       refreshTab,
