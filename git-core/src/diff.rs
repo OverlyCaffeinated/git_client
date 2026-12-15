@@ -23,15 +23,36 @@ impl GitRepo {
     /// parent. The same parser used for working-tree diffs is reused here.
     pub fn commit_diff(&self, hash: &str) -> Result<Vec<FileDiff>> {
         let (base, hash) = commit_base_and_hash(self, hash)?;
-        let files = self.diff_between_resolved(&base, &hash)?;
+        let mut files = self.diff_between_resolved(&base, &hash)?;
+        // A stash created with `--include-untracked` keeps those files in a
+        // third parent. Inspecting the stash hash must show them too, in both
+        // the Inspector and the full-diff modal.
+        if let Some(third) = self.stash_untracked_parent(&hash) {
+            files.extend(self.commit_diff(&third)?);
+        }
         Ok(cap_total_lines(files, MAX_COMMIT_DIFF_LINES))
     }
 
     /// Lightweight changed-file metadata for a commit: exact `+`/`-` counts and
     /// status from `git diff --raw --numstat -z`, without generating any hunk.
-    /// Root commits and merges use the same base as `commit_diff`.
+    /// Root commits and merges use the same base as `commit_diff`. Stash
+    /// commits additionally include files from their untracked third parent.
     pub fn commit_files(&self, hash: &str) -> Result<Vec<FileDiffSummary>> {
         let (base, hash) = commit_base_and_hash(self, hash)?;
+        let mut files = self.commit_files_between(&base, &hash)?;
+        if let Some(third) = self.stash_untracked_parent(&hash) {
+            let (third_base, third) = commit_base_and_hash(self, &third)?;
+            for untracked in self.commit_files_between(&third_base, &third)? {
+                if !files.iter().any(|file| file.path == untracked.path) {
+                    files.push(untracked);
+                }
+            }
+            files.sort_by(|left, right| left.path.cmp(&right.path));
+        }
+        Ok(files)
+    }
+
+    fn commit_files_between(&self, base: &str, hash: &str) -> Result<Vec<FileDiffSummary>> {
         let args: Vec<String> = vec![
             "-c".into(),
             "core.quotePath=false".into(),
@@ -40,8 +61,8 @@ impl GitRepo {
             "--numstat".into(),
             "-z".into(),
             "--find-renames".into(),
-            base,
-            hash,
+            base.to_string(),
+            hash.to_string(),
             "--".into(),
         ];
         let output = run_git(self.root(), args)?;
@@ -50,7 +71,8 @@ impl GitRepo {
 
     /// Unified diff for exactly one file of a commit. Both the old and the new
     /// path are passed for renames, and `--literal-pathspecs` keeps names with
-    /// globs, colons, spaces or leading dashes from being reinterpreted.
+    /// globs, colons, spaces or leading dashes from being reinterpreted. A
+    /// stashed untracked file falls back to the third parent's snapshot.
     pub fn commit_file_diff(
         &self,
         hash: &str,
@@ -58,7 +80,17 @@ impl GitRepo {
         old_path: Option<&str>,
     ) -> Result<Option<FileDiff>> {
         let (base, hash) = commit_base_and_hash(self, hash)?;
-        self.diff_one_path(&base, &hash, file_path, old_path)
+        let diff = self.diff_one_path(&base, &hash, file_path, old_path)?;
+        if diff.is_some() {
+            return Ok(diff);
+        }
+        match self.stash_untracked_parent(&hash) {
+            Some(third) => {
+                let (third_base, third) = commit_base_and_hash(self, &third)?;
+                self.diff_one_path(&third_base, &third, file_path, old_path)
+            }
+            None => Ok(None),
+        }
     }
 
     /// Diff one path between two already-resolved tokens (commit OIDs or the

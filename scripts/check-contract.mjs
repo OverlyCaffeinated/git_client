@@ -222,6 +222,13 @@ for (const [method, key] of [
   ['apply_working_patch', 'patch'],
   ['apply_working_patch', 'target'],
   ['apply_working_patch', 'reverse'],
+  // GIT-72: stash creation carries an optional message and an explicit flag;
+  // the other three commands take a validated `stash@{N}` reference.
+  ['stash_push', 'message'],
+  ['stash_push', 'includeUntracked'],
+  ['stash_apply', 'reference'],
+  ['stash_pop', 'reference'],
+  ['stash_drop', 'reference'],
 ]) {
   if (!ui.get(method)?.params.has(key)) fail(`${method}: UI does not send camelCase key '${key}'`);
   if (!tauri.get(method)?.has(key)) fail(`${method}: Tauri does not accept camelCase key '${key}'`);
@@ -240,7 +247,7 @@ if (/\bstart_point\b/.test(branchTs)) {
   fail('BranchOptions (ui/src/types.ts) uses snake_case start_point; the wire key is startPoint');
 }
 const commitTs = block(sources.types, 'export interface CommitOptions {');
-for (const key of ['summary', 'description']) {
+for (const key of ['summary', 'description', 'amend']) {
   if (!new RegExp(`^\\s*${key}\\??\\s*:`, 'm').test(commitTs)) {
     fail(`CommitOptions (ui/src/types.ts) is missing field '${key}'`);
   }
@@ -253,6 +260,15 @@ for (const structName of ['BranchOptions', 'CommitOptions']) {
 const branchRs = block(sources.model, 'pub struct BranchOptions {');
 if (!/^\s*pub\s+start_point\s*:/m.test(branchRs)) {
   fail('BranchOptions (git-core/src/model.rs) is missing the start_point field');
+}
+// GIT-71: amend is optional on the wire, so serde must default it to false for
+// older callers that still send only summary/description.
+const commitRs = block(sources.model, 'pub struct CommitOptions {');
+if (!/^\s*pub\s+amend\s*:\s*bool/m.test(commitRs)) {
+  fail('CommitOptions (git-core/src/model.rs) is missing the amend field');
+}
+if (!/#\[serde\(default\)\]\s*\n\s*pub\s+amend\s*:/.test(commitRs)) {
+  fail('CommitOptions.amend (git-core/src/model.rs) must use #[serde(default)]');
 }
 
 // GIT-61: paginated history is another shared surface. Both hosts take the
@@ -418,6 +434,47 @@ requireFields(
 );
 if (!/WorktreeInfo/.test(sources.doc) || !/RepoSnapshot\.worktrees/.test(sources.doc)) {
   fail('docs/CONTRACT.md must document WorktreeInfo and RepoSnapshot.worktrees (GIT-68)');
+}
+
+// GIT-72: stashes travel on RepoSnapshot, so no listing RPC command is added.
+// The model must still agree field-for-field across the Rust and TypeScript mirrors.
+requireFields(
+  sources.types,
+  'export interface StashEntry {',
+  ['index', 'reference', 'hash', 'shortHash', 'message', 'branch', 'timestamp'],
+  'StashEntry (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct StashEntry {',
+  [
+    'pub index',
+    'pub reference',
+    'pub hash',
+    'pub short_hash',
+    'pub message',
+    'pub branch',
+    'pub timestamp',
+  ],
+  'StashEntry (git-core/src/model.rs)',
+);
+if (!hasCamelCaseSerde(sources.model, 'StashEntry')) {
+  fail('StashEntry (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]');
+}
+requireFields(
+  sources.types,
+  'export interface RepoSnapshot {',
+  ['stashes'],
+  'RepoSnapshot (ui/src/types.ts) stashes',
+);
+requireFields(
+  sources.model,
+  'pub struct RepoSnapshot {',
+  ['pub stashes'],
+  'RepoSnapshot (git-core/src/model.rs) stashes',
+);
+if (!/StashEntry/.test(sources.doc) || !/RepoSnapshot\.stashes/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document StashEntry and RepoSnapshot.stashes (GIT-72)');
 }
 
 if (problems.length > 0) {

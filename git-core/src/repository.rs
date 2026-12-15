@@ -170,6 +170,7 @@ impl GitRepo {
             remote_branches: refs.remote_branches,
             tags: refs.tags,
             worktrees: self.list_worktrees()?,
+            stashes: self.list_stashes()?,
             status,
             ahead,
             behind,

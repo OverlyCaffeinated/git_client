@@ -11,6 +11,8 @@ export interface StagingPanelProps {
   onDiscardAll(): void;
   onStageAll(): void;
   onUnstageAll(): void;
+  /** Open the create-stash dialog (GIT-72); enabled only with local changes. */
+  onStash(): void;
   /** `oldPath` lets the caller fetch a staged rename with both pathspecs. */
   onSelectFile(path: string, staged: boolean, oldPath: string | null): void;
 }
@@ -400,6 +402,7 @@ export function StagingPanel({
   onDiscardAll,
   onStageAll,
   onUnstageAll,
+  onStash,
   onSelectFile,
 }: StagingPanelProps) {
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
@@ -483,6 +486,8 @@ export function StagingPanel({
   const status = snapshot.status;
   const staged = status?.staged ?? [];
   const unstaged = [...(status?.unstaged ?? []), ...(status?.untracked ?? [])];
+  // `git stash push` needs an initial commit, so do not offer it on an unborn HEAD.
+  const canStash = !!status && !snapshot.head.unborn && staged.length + unstaged.length > 0;
 
   return (
     <div style={styles.root}>
@@ -493,6 +498,15 @@ export function StagingPanel({
             ? 'Loading…'
             : `${staged.length} staged · ${unstaged.length} unstaged`}
         </span>
+        <button
+          type="button"
+          className="btn btn--ghost btn--small"
+          disabled={!canStash}
+          onClick={onStash}
+          title="Save tracked and (optionally) untracked changes to a new stash"
+        >
+          Stash…
+        </button>
       </div>
       {status?.hasConflicts && (
         <div

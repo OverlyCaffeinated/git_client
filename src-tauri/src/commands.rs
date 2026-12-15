@@ -345,6 +345,66 @@ pub async fn commit(
     .await
 }
 
+/// Stash mutations (GIT-72). Like other history/ref mutations they return
+/// `void` and refresh the watcher baseline; the UI performs one scoped
+/// `get_snapshot` refresh after success.
+#[tauri::command]
+pub async fn stash_push(
+    path: String,
+    message: Option<String>,
+    include_untracked: bool,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.stash_push(message.as_deref(), include_untracked)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn stash_apply(
+    path: String,
+    reference: String,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.stash_apply(&reference)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn stash_pop(
+    path: String,
+    reference: String,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.stash_pop(&reference)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn stash_drop(
+    path: String,
+    reference: String,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.stash_drop(&reference)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
 /// Remote sync commands (GIT-50). All three run off the event loop through
 /// `blocking_with_clean` so a slow remote never freezes the UI and the watcher
 /// baseline is refreshed from the resulting repository state.

@@ -123,11 +123,19 @@ impl GitRepo {
     pub fn commit(&self, opts: &CommitOptions) -> Result<CommitSummary>;
 }
 ```
-Validate: summary non-blank, at least one staged file, identity configured
-(`self.author_identity()`). Build `-m summary` plus `-m description` when
-non-empty. Support initial root commit (unborn HEAD) naturally via `git commit`.
-Run `git commit --no-verify`? NO — respect hooks: run plain `git commit -m ...`.
+Validate: summary non-blank, identity configured (`self.author_identity()`),
+no merge conflicts. Build `-m summary` plus `-m description` when non-empty.
+Support initial root commit (unborn HEAD) naturally via `git commit`. Run
+`git commit --no-verify`? NO — respect hooks: run plain `git commit -m ...`.
 Return the newly created commit via `commit_detail(HEAD)`.
+
+`CommitOptions` is `{ summary, description, amend? }`; `amend` defaults to
+`false` for older callers. With `amend: true` (GIT-71) the backend runs
+`git commit --amend` with the same message flags. It rejects an unborn HEAD
+with `GitErrorKind::Other` and the message "Cannot amend when there are no
+commits yet.", but allows **zero staged files** so the commit message alone can
+be rewritten. Identity and conflict guards apply to amends too; hooks still
+run.
 
 ### `branches.rs` — GIT-15/16/17/18 (owner: Worker C)
 ```rust
@@ -186,7 +194,9 @@ history/ref/sync mutations return `void` and the UI performs a single scoped
 `delete_branch(path, name, force, delete_remote)`, `stage_files(path, paths)`,
 `unstage_files(path, paths)`, `discard_files(path, trackedPaths, untrackedPaths)`,
 `apply_working_patch(path, patch, target, reverse)`,
-`stage_all(path)`, `unstage_all(path)`, `commit(path, opts)`, `head_label(path)`.
+`stage_all(path)`, `unstage_all(path)`, `commit(path, opts)`,
+`stash_push(path, message, includeUntracked)`, `stash_apply(path, reference)`,
+`stash_pop(path, reference)`, `stash_drop(path, reference)`, `head_label(path)`.
 
 `discard_files` (GIT-69) restores tracked work-tree changes with
 `git --literal-pathspecs restore --worktree -- <trackedPaths>` and deletes the
@@ -287,6 +297,37 @@ pub struct WorktreeInfo {
 `isPrunable`) and `RepoSnapshot.worktrees: WorktreeInfo[]`.
 `scripts/check-contract.mjs` checks this parity in both languages.
 
+### Stashes on `RepoSnapshot` (GIT-72)
+
+`git-core/src/stashes.rs` reads `git stash list --format=...` (a metadata-only
+reflog read, like worktrees) and exposes `list_stashes`, `stash_push`,
+`stash_apply`, `stash_pop`, `stash_drop`, `stash_files` and `stash_file_diff`.
+Every snapshot — including `includeStatus: false` — carries `stashes` newest
+first (`stash@{0}`), with **no new RPC command for listing**. `stash_files` /
+`stash_file_diff` reuse `commit_files` / `commit_file_diff` on the stash OID
+(and include the `--include-untracked` snapshot from `stash^3`); the Inspector
+selects the stash hash and uses the existing commit diff commands.
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StashEntry {
+    pub index: usize,
+    pub reference: String,
+    pub hash: String,
+    pub short_hash: String,
+    pub message: String,
+    pub branch: Option<String>,
+    pub timestamp: i64,
+}
+```
+
+`ui/src/types.ts` mirrors it as `StashEntry` with camelCase fields (`shortHash`)
+and `RepoSnapshot.stashes: StashEntry[]`. `scripts/check-contract.mjs` checks
+this parity in both languages. Apply/pop/drop accept only `stash@{<digits>}`;
+the backend reconstructs the canonical selector before invoking Git, and maps
+apply/pop conflicts to `GitErrorKind::Conflict`.
+
 ## UI contract (`ui/src/types.ts` + `ui/src/api.ts`, owner: Worker D)
 
 `types.ts` re-declares the camelCase models as TypeScript interfaces with the
@@ -301,7 +342,7 @@ Also export `openRepository`, `validatePath`, `getCommitDiff`,
 `getHistoryPage`, `getCommitDetail`, `getBranchDeleteInfo`,
 `checkoutBranch`, `createBranch`, `deleteBranch`, `stageFiles`, `unstageFiles`,
 `discardFiles`, `applyWorkingPatch`, `stageAll`, `unstageAll`, `commitChanges`,
-`headLabel`.
+`stashPush`, `stashApply`, `stashPop`, `stashDrop`, `headLabel`.
 
 `store.ts` (Worker D) exports a small React context/hook:
 ```ts
@@ -461,8 +502,8 @@ Field rules:
   `ui/src/api.ts`. The `git-rpc` dispatcher maps them onto the snake_case Rust
   parameters (e.g. `deleteRemote` → `delete_remote`). Nested `opts` objects use
   the camelCase fields in `ui/src/types.ts`: `CommitOptions` is
-  `{ summary, description }`; `BranchOptions` is
-  `{ name, startPoint, checkout }`.
+  `{ summary, description, amend? }` (`amend` defaults to `false`);
+  `BranchOptions` is `{ name, startPoint, checkout }`.
 - `result` — the same serde model Tauri returns (`RepoSnapshot`, `FileDiff[]`,
   `RepoValidation`, `boolean`, `string` as listed), serialized camelCase.
 - `error` — the exact `GitError` serialization from `git-core/src/error.rs`:
@@ -484,7 +525,7 @@ spec: no `jsonrpc` version field, no `error.code`/`error.message` object, no
 notifications, and no batch requests. See `docs/adr/0002-dual-host-vscode.md`
 for the decision and rationale.
 
-### Command registry (all 27, names and params from `ui/src/api.ts`)
+### Command registry (all 31, names and params from `ui/src/api.ts`)
 
 | `method` | JS export (`ui/src/api.ts`) | `params` keys (camelCase) | `result` |
 | --- | --- | --- | --- |
@@ -514,6 +555,10 @@ for the decision and rationale.
 | `stage_all` | `stageAll` | `path` | `WorkingTreeStatus` |
 | `unstage_all` | `unstageAll` | `path` | `WorkingTreeStatus` |
 | `commit` | `commitChanges` | `path`, `opts` | `void` |
+| `stash_push` | `stashPush` | `path`, `message`, `includeUntracked` | `void` |
+| `stash_apply` | `stashApply` | `path`, `reference` | `void` |
+| `stash_pop` | `stashPop` | `path`, `reference` | `void` |
+| `stash_drop` | `stashDrop` | `path`, `reference` | `void` |
 | `head_label` | `headLabel` | `path` | `string` |
 
 GIT-64 adds a lightweight summary model and three lazy diff paths. The UI opens
@@ -541,6 +586,14 @@ arrays (not a nested `opts` object). `trackedPaths` entries are restored from
 the index with literal pathspecs; `untrackedPaths` entries are re-checked as
 `??` and only then removed, with strict repo-root containment. The UI's
 `DiscardOptions` interface mirrors the pairing but is not a wire object.
+
+`stashPush(path, message, includeUntracked)` sends `message` as `string | null`
+(an empty/blank value means no `-m`); `includeUntracked` maps to Git's
+`--include-untracked`. The three selection-based commands take a flat
+`reference` string that must be exactly `stash@{<digits>}` — the backend never
+forwards an unvalidated selector to Git. All four return `void`; like other
+history/ref mutations they refresh `WatcherState` and are followed by one UI
+`getSnapshot` refresh. Conflicting apply/pop returns `kind: "conflict"`.
 
 Note the one intentional name mismatch: the Rust command and wire method are
 `commit`, while the JS export is `commitChanges` to avoid shadowing. Unknown
