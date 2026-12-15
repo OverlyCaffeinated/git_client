@@ -332,6 +332,9 @@ export default function App() {
   const [abortDialog, setAbortDialog] = useState(false);
   const [operationBusy, setOperationBusy] = useState(false);
   const operationInFlight = useRef(false);
+  // Tab switches invalidate in-flight operations so a slow Tab A continuation
+  // cannot clear Tab B's busy state when it finally resolves (GIT-76).
+  const operationRequestRef = useRef(0);
   // GIT-70: hunk/line patches are confirmed (discard) and applied here so both
   // the Changes pane and the full-diff modal share one RPC + status merge path.
   const [patchDialog, setPatchDialog] = useState<PatchRequest | null>(null);
@@ -518,6 +521,7 @@ export default function App() {
     setAbortDialog(false);
     setOperationBusy(false);
     operationInFlight.current = false;
+    operationRequestRef.current += 1;
     setPatchDialog(null);
     patchInFlightRef.current = false;
     patchRequestRef.current += 1;
@@ -1211,13 +1215,18 @@ export default function App() {
   const runOperation = useCallback(
     async (action: (path: string) => Promise<void>, success: string): Promise<void> => {
       if (!repoPath || operationInFlight.current) return;
+      const requestId = ++operationRequestRef.current;
       operationInFlight.current = true;
       setOperationBusy(true);
       try {
         await runMutation(action, success);
       } finally {
-        operationInFlight.current = false;
-        setOperationBusy(false);
+        // A tab switch bumps the generation; that older operation must not
+        // clear the newer tab's busy flag when it eventually resolves.
+        if (requestId === operationRequestRef.current) {
+          operationInFlight.current = false;
+          setOperationBusy(false);
+        }
       }
     },
     [repoPath, runMutation],
@@ -1563,11 +1572,18 @@ export default function App() {
                 <button
                   type="button"
                   className="operation-banner-link"
-                  onClick={() => setRightTab('changes')}
+                  onClick={() => {
+                    setRightTab('changes');
+                    // Status may still be pending after a tab/repo switch: ask
+                    // for it now so the conflicted files actually appear.
+                    ensureStatus();
+                  }}
                 >
                   Review conflicts →
                 </button>
               </>
+            ) : statusLoading ? (
+              <span> — checking working tree…</span>
             ) : (
               <span> — working tree is clear. Continue to finish or Abort to undo.</span>
             )}

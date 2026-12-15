@@ -52,12 +52,17 @@ fn integration_ref(root: &Path, name: &str) -> Result<String> {
 
 /// Convert a failed integration command into a `Conflict` when git reported
 /// (or left behind) one, with an actionable recovery message.
-fn map_conflict(err: GitError, action: &str) -> GitError {
+fn map_conflict(repo: &GitRepo, err: GitError, action: &str) -> GitError {
     let details = err.details.clone().unwrap_or_default();
     let lower = format!("{details} {}", err.message).to_lowercase();
-    if err.kind == GitErrorKind::Conflict
-        || lower.contains("conflict")
-        || lower.contains("could not apply")
+    // A dirty worktree makes git refuse before starting; there is no operation
+    // to Continue/Abort then. Only a real in-progress operation earns the
+    // banner-style recovery message.
+    let operation_in_progress = repo.current_operation().ok().flatten().is_some();
+    if operation_in_progress
+        && (err.kind == GitErrorKind::Conflict
+            || lower.contains("conflict")
+            || lower.contains("could not apply"))
     {
         GitError::with_details(
             GitErrorKind::Conflict,
@@ -71,7 +76,8 @@ fn map_conflict(err: GitError, action: &str) -> GitError {
     }
 }
 
-fn run_mapped(root: &Path, args: &[&str], action: &str, no_editor: bool) -> Result<()> {
+fn run_mapped(repo: &GitRepo, args: &[&str], action: &str, no_editor: bool) -> Result<()> {
+    let root = repo.root();
     let outcome = if no_editor {
         run_git_no_editor(root, args)
     } else {
@@ -79,7 +85,7 @@ fn run_mapped(root: &Path, args: &[&str], action: &str, no_editor: bool) -> Resu
     };
     match outcome {
         Ok(_) => Ok(()),
-        Err(err) => Err(map_conflict(err, action)),
+        Err(err) => Err(map_conflict(repo, err, action)),
     }
 }
 
@@ -94,13 +100,19 @@ impl GitRepo {
         validate_arg(name, "merge")?;
         let root = self.root();
         let target = integration_ref(root, name)?;
+        // Keep the full ref as the merge argument (unambiguous, literal after
+        // `--`) but set the commit subject to the short name the user chose;
+        // otherwise git writes "Merge branch 'refs/heads/name'".
+        let subject = format!("Merge branch '{name}'");
         let mut args = vec!["merge", "--no-edit"];
         if no_fast_forward {
             args.push("--no-ff");
         }
+        args.push("-m");
+        args.push(subject.as_str());
         args.push("--");
         args.push(target.as_str());
-        run_mapped(root, &args, "merge", false)
+        run_mapped(self, &args, "merge", false)
     }
 
     /// Rebase the checked-out branch onto `name` (local or remote-tracking).
@@ -109,7 +121,7 @@ impl GitRepo {
         validate_arg(onto, "rebase onto")?;
         let root = self.root();
         let target = integration_ref(root, onto)?;
-        run_mapped(root, &["rebase", "--", target.as_str()], "rebase", false)
+        run_mapped(self, &["rebase", "--", target.as_str()], "rebase", false)
     }
 
     /// Rename a local branch with `git branch -m`. The old name must exist and
@@ -160,7 +172,7 @@ impl GitRepo {
             crate::model::RepoOperation::CherryPick => "cherry-pick",
             crate::model::RepoOperation::Revert => "revert",
         };
-        run_mapped(self.root(), &[verb, "--continue"], "continue", true)
+        run_mapped(self, &[verb, "--continue"], "continue", true)
     }
 
     /// Abort the operation detected in this worktree, restoring the pre-operation
