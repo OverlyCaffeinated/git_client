@@ -157,6 +157,30 @@ export const deleteBranch = (
 ): Promise<void> =>
   host.invoke<void>('delete_branch', { path, name, force, deleteRemote });
 
+/* GIT-76: branch integration and conflict recovery. Like the other ref
+ * mutations these return void; the UI refreshes once after success and also
+ * after a conflict error so the operation banner appears immediately. */
+export const mergeBranch = (
+  path: string,
+  name: string,
+  noFastForward: boolean,
+): Promise<void> => host.invoke<void>('merge_branch', { path, name, noFastForward });
+
+export const rebaseBranch = (path: string, onto: string): Promise<void> =>
+  host.invoke<void>('rebase_branch', { path, onto });
+
+export const renameBranch = (
+  path: string,
+  oldName: string,
+  newName: string,
+): Promise<void> => host.invoke<void>('rename_branch', { path, oldName, newName });
+
+export const continueOperation = (path: string): Promise<void> =>
+  host.invoke<void>('continue_operation', { path });
+
+export const abortOperation = (path: string): Promise<void> =>
+  host.invoke<void>('abort_operation', { path });
+
 /** Remote sync (GIT-49/50/51): each command is followed by one scoped refresh. */
 export const fetchRemote = (path: string): Promise<void> =>
   host.invoke<void>('fetch_remote', { path });

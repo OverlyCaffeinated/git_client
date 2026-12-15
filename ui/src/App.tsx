@@ -20,6 +20,7 @@ import type {
   ResetMode,
   WorkingTreeStatus,
 } from './types';
+import { conflictCount, operationLabel } from './operation';
 
 import { TopBar, type SyncOperation } from './components/TopBar';
 import { Sidebar } from './components/Sidebar';
@@ -321,6 +322,19 @@ export default function App() {
   // Destructive discards are always confirmed; the two buckets are derived
   // from the displayed status before the dialog opens (GIT-69).
   const [discardDialog, setDiscardDialog] = useState<DiscardOptions | null>(null);
+  // GIT-76 branch-integration dialogs and the in-progress operation controls.
+  const [mergeDialog, setMergeDialog] = useState<{
+    name: string;
+    noFastForward: boolean;
+  } | null>(null);
+  const [rebaseDialog, setRebaseDialog] = useState<string | null>(null);
+  const [renameDialog, setRenameDialog] = useState<string | null>(null);
+  const [abortDialog, setAbortDialog] = useState(false);
+  const [operationBusy, setOperationBusy] = useState(false);
+  const operationInFlight = useRef(false);
+  // Tab switches invalidate in-flight operations so a slow Tab A continuation
+  // cannot clear Tab B's busy state when it finally resolves (GIT-76).
+  const operationRequestRef = useRef(0);
   // GIT-70: hunk/line patches are confirmed (discard) and applied here so both
   // the Changes pane and the full-diff modal share one RPC + status merge path.
   const [patchDialog, setPatchDialog] = useState<PatchRequest | null>(null);
@@ -407,6 +421,7 @@ export default function App() {
   const hasChanges =
     !!status && status.staged.length + status.unstaged.length + status.untracked.length > 0;
   const hasConflicts = status?.hasConflicts ?? false;
+  const operationConflictCount = conflictCount(status);
   const statusLoading = !!snapshot && status === null;
   const stagedSignature =
     status?.staged.map((file) => `${file.path}:${file.status}`).join('\u0000') ?? '';
@@ -500,6 +515,13 @@ export default function App() {
     setCheckoutCommitHash(null);
     setResetDialogHash(null);
     setDiscardDialog(null);
+    setMergeDialog(null);
+    setRebaseDialog(null);
+    setRenameDialog(null);
+    setAbortDialog(false);
+    setOperationBusy(false);
+    operationInFlight.current = false;
+    operationRequestRef.current += 1;
     setPatchDialog(null);
     patchInFlightRef.current = false;
     patchRequestRef.current += 1;
@@ -634,9 +656,10 @@ export default function App() {
         if (success) pushToast('success', success);
         return true;
       } catch (error) {
-        // A conflicting stash apply/pop is a failed command but the work tree
-        // and index were still changed (conflict markers, unmerged entries).
-        // Refresh the originating tab so the Changes pane is not stale.
+        // A conflicted merge/rebase/continue/stash apply leaves operation state
+        // and unmerged paths behind even though the command rejected. Refresh
+        // the originating tab so the banner, conflicts and Changes pane appear
+        // immediately.
         if (isConflictError(error)) await refreshTab(originTabId);
         pushToast('error', errorMessage(error), errorDetails(error));
         return false;
@@ -1148,6 +1171,76 @@ export default function App() {
     finishDelete(force, false);
   }, [deleteDialog, finishDelete]);
 
+  /* ---------- GIT-76: merge / rebase / rename / continue / abort ---------- */
+
+  const handleMerge = useCallback((name: string) => {
+    setMergeDialog({ name, noFastForward: false });
+  }, []);
+
+  const handleMergeConfirm = useCallback(() => {
+    const dialog = mergeDialog;
+    setMergeDialog(null);
+    if (!dialog) return;
+    void runMutation(
+      (path) => api.mergeBranch(path, dialog.name, dialog.noFastForward),
+      `Merged ${dialog.name}.`,
+    );
+  }, [mergeDialog, runMutation]);
+
+  const handleRebase = useCallback((onto: string) => setRebaseDialog(onto), []);
+
+  const handleRebaseConfirm = useCallback(() => {
+    const onto = rebaseDialog;
+    setRebaseDialog(null);
+    if (!onto) return;
+    void runMutation((path) => api.rebaseBranch(path, onto), `Rebased onto ${onto}.`);
+  }, [rebaseDialog, runMutation]);
+
+  const handleRename = useCallback((name: string) => setRenameDialog(name), []);
+
+  const handleRenameConfirm = useCallback(
+    (value: string) => {
+      const oldName = renameDialog;
+      setRenameDialog(null);
+      const newName = value.trim();
+      if (!oldName || !newName || newName === oldName) return;
+      void runMutation(
+        (path) => api.renameBranch(path, oldName, newName),
+        `Renamed ${oldName} to ${newName}.`,
+      );
+    },
+    [renameDialog, runMutation],
+  );
+
+  const runOperation = useCallback(
+    async (action: (path: string) => Promise<void>, success: string): Promise<void> => {
+      if (!repoPath || operationInFlight.current) return;
+      const requestId = ++operationRequestRef.current;
+      operationInFlight.current = true;
+      setOperationBusy(true);
+      try {
+        await runMutation(action, success);
+      } finally {
+        // A tab switch bumps the generation; that older operation must not
+        // clear the newer tab's busy flag when it eventually resolves.
+        if (requestId === operationRequestRef.current) {
+          operationInFlight.current = false;
+          setOperationBusy(false);
+        }
+      }
+    },
+    [repoPath, runMutation],
+  );
+
+  const handleContinue = useCallback(() => {
+    void runOperation(api.continueOperation, 'Operation continued.');
+  }, [runOperation]);
+
+  const handleAbortConfirm = useCallback(() => {
+    setAbortDialog(false);
+    void runOperation(api.abortOperation, 'Operation aborted.');
+  }, [runOperation]);
+
   // A StagingPanel click selects only that file: the effect above fetches one
   // patch, never the whole working tree or a scan of all untracked files
   // (GIT-64).
@@ -1311,6 +1404,14 @@ export default function App() {
       setStashDialogOpen(false);
     } else if (branchDialogOpen) {
       setBranchDialogOpen(false);
+    } else if (renameDialog) {
+      setRenameDialog(null);
+    } else if (mergeDialog) {
+      setMergeDialog(null);
+    } else if (rebaseDialog) {
+      setRebaseDialog(null);
+    } else if (abortDialog) {
+      setAbortDialog(false);
     } else {
       setShortcutsOpen(false);
     }
@@ -1318,14 +1419,18 @@ export default function App() {
     patchDialog,
     fullDiff,
     closeFullDiff,
+    discardDialog,
+    deleteDialog,
+    branchDialogOpen,
+    renameDialog,
+    mergeDialog,
+    rebaseDialog,
+    abortDialog,
     resetDialogHash,
     tagDialogHash,
     checkoutCommitHash,
-    discardDialog,
-    deleteDialog,
     stashDropReference,
     stashDialogOpen,
-    branchDialogOpen,
   ]);
 
   // Background shortcuts must not fire behind an open modal or shortcuts overlay.
@@ -1335,10 +1440,14 @@ export default function App() {
     branchDialogOpen ||
     deleteDialog !== null ||
     discardDialog !== null ||
+    renameDialog !== null ||
+    mergeDialog !== null ||
+    rebaseDialog !== null ||
+    abortDialog ||
+    fullDiff !== null ||
     stashDropReference !== null ||
     stashDialogOpen ||
     patchDialog !== null ||
-    fullDiff !== null ||
     tagDialogHash !== null ||
     checkoutCommitHash !== null ||
     resetDialogHash !== null;
@@ -1410,7 +1519,7 @@ export default function App() {
   );
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell${snapshot?.operation ? ' app-shell--operation' : ''}`}>
       <TabBar
         tabs={tabs}
         activeTabId={activeTabId}
@@ -1433,6 +1542,65 @@ export default function App() {
         syncing={syncing}
       />
 
+      {snapshot?.operation && (
+        <div
+          className={`operation-banner${hasConflicts ? ' operation-banner--conflict' : ''}`}
+          role="status"
+        >
+          <span className="operation-banner-icon" aria-hidden="true">
+            {hasConflicts ? '⚠' : '⏳'}
+          </span>
+          <div className="operation-banner-text">
+            <strong>{operationLabel(snapshot.operation)} in progress</strong>
+            {hasConflicts ? (
+              <>
+                <span>
+                  {' '}
+                  — {operationConflictCount} conflicted file
+                  {operationConflictCount === 1 ? '' : 's'}. Resolve them in Changes, then continue.
+                </span>
+                <button
+                  type="button"
+                  className="operation-banner-link"
+                  onClick={() => {
+                    setRightTab('changes');
+                    // Status may still be pending after a tab/repo switch: ask
+                    // for it now so the conflicted files actually appear.
+                    ensureStatus();
+                  }}
+                >
+                  Review conflicts →
+                </button>
+              </>
+            ) : statusLoading ? (
+              <span> — checking working tree…</span>
+            ) : (
+              <span> — working tree is clear. Continue to finish or Abort to undo.</span>
+            )}
+          </div>
+          <div className="operation-banner-actions">
+            <button
+              type="button"
+              className="btn btn--small btn--primary"
+              disabled={hasConflicts || statusLoading || operationBusy}
+              onClick={handleContinue}
+              title={hasConflicts ? 'Resolve conflicts in Changes first' : 'Continue the operation'}
+            >
+              Continue
+            </button>
+            <button
+              type="button"
+              className="btn btn--small btn--danger"
+              disabled={operationBusy}
+              onClick={() => setAbortDialog(true)}
+              title="Abort the in-progress operation"
+            >
+              Abort
+            </button>
+          </div>
+        </div>
+      )}
+
       {snapshot ? (
         <div
           className="workspace"
@@ -1449,6 +1617,9 @@ export default function App() {
               onCheckout={handleCheckout}
               onNewBranch={handleNewBranch}
               onDelete={handleDelete}
+              onMerge={handleMerge}
+              onRebase={handleRebase}
+              onRename={handleRename}
               onCompareWithCurrent={compareWithCurrent}
               openWorktreePaths={openWorktreePaths}
               onOpenWorktree={handleOpenWorktree}
@@ -1801,6 +1972,78 @@ export default function App() {
               </>
             );
           })()}
+        </ConfirmDialog>
+      )}
+
+      {mergeDialog && (
+        <ConfirmDialog
+          open
+          title={`Merge ${mergeDialog.name}?`}
+          confirmLabel="Merge"
+          onConfirm={handleMergeConfirm}
+          onCancel={() => setMergeDialog(null)}
+        >
+          <p>
+            Merge <strong>{mergeDialog.name}</strong> into{' '}
+            <strong>{snapshot?.head.branch ?? 'HEAD'}</strong>.
+          </p>
+          <label className="dialog-check">
+            <input
+              type="checkbox"
+              checked={mergeDialog.noFastForward}
+              onChange={(event) =>
+                setMergeDialog({ ...mergeDialog, noFastForward: event.target.checked })
+              }
+            />
+            Create merge commit (--no-ff)
+          </label>
+        </ConfirmDialog>
+      )}
+
+      {rebaseDialog && (
+        <ConfirmDialog
+          open
+          title={`Rebase onto ${rebaseDialog}?`}
+          confirmLabel="Rebase"
+          onConfirm={handleRebaseConfirm}
+          onCancel={() => setRebaseDialog(null)}
+        >
+          <p>
+            Rebase <strong>{snapshot?.head.branch ?? 'HEAD'}</strong> onto{' '}
+            <strong>{rebaseDialog}</strong>.
+          </p>
+          <p>Conflicts can be resolved from the Changes tab before continuing.</p>
+        </ConfirmDialog>
+      )}
+
+      {renameDialog && (
+        <BranchNameDialog
+          open
+          initialName={renameDialog}
+          title="Rename branch"
+          description={`Rename the local branch '${renameDialog}'. Its commits and upstream stay attached.`}
+          confirmLabel="Rename"
+          onConfirm={handleRenameConfirm}
+          onCancel={() => setRenameDialog(null)}
+        />
+      )}
+
+      {abortDialog && snapshot?.operation && (
+        <ConfirmDialog
+          open
+          danger
+          title={`Abort ${operationLabel(snapshot.operation)}?`}
+          confirmLabel="Abort operation"
+          onConfirm={handleAbortConfirm}
+          onCancel={() => setAbortDialog(false)}
+        >
+          <p>
+            Stop the in-progress {operationLabel(snapshot.operation).toLowerCase()} and restore the
+            state before it started?
+          </p>
+          <p>
+            <strong>Conflict resolutions made so far will be discarded.</strong>
+          </p>
         </ConfirmDialog>
       )}
 

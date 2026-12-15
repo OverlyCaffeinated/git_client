@@ -147,6 +147,44 @@ where
     Ok(output)
 }
 
+/// Build a git command with editor programs disabled, for operations that
+/// would otherwise open `$EDITOR` (e.g. `merge --continue` / `rebase
+/// --continue`). `GIT_TERMINAL_PROMPT=0` comes from [`git_command`] already;
+/// GIT-76 adds `GIT_EDITOR=true` and `GIT_SEQUENCE_EDITOR=true` so a desktop
+/// app can never hang waiting for an interactive editor on a commit-message
+/// prompt.
+fn git_command_no_editor<I, S>(repo: &Path, args: I) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let args: Vec<S> = args.into_iter().collect();
+    let mut command = git_command(repo, &args);
+    command
+        .env("GIT_EDITOR", "true")
+        .env("GIT_SEQUENCE_EDITOR", "true");
+    command
+}
+
+/// Run git with editor programs disabled. See [`git_command_no_editor`].
+pub fn run_git_no_editor<I, S>(repo: &Path, args: I) -> Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let args: Vec<S> = args.into_iter().collect();
+    let output = git_command_no_editor(repo, &args).output().map_err(GitError::io)?;
+
+    if !output.status.success() {
+        let strs: Vec<&str> = args
+            .iter()
+            .map(|a| a.as_ref().to_str().unwrap_or("?"))
+            .collect();
+        return Err(GitError::from_command(&strs, &output));
+    }
+    Ok(output)
+}
+
 /// Run git with `input` piped to the child's stdin. `git apply` reads the patch
 /// from stdin (`-`), which avoids shell quoting and temporary-file races. A
 /// broken pipe is ignored so git's own stderr still becomes the `GitError`.
@@ -335,6 +373,38 @@ mod tests {
             }),
             "git command must set GIT_TERMINAL_PROMPT=0, got {:?}",
             envs
+        );
+    }
+
+    /// `--continue` must never block on an interactive editor: both the
+    /// commit-message and the todo-list editors are replaced by `true`, while
+    /// the shared terminal-prompt guardrail remains in place (GIT-76).
+    #[test]
+    fn git_command_no_editor_disables_interactive_editors() {
+        let command = git_command_no_editor(Path::new("/tmp"), ["rebase", "--continue"]);
+        let envs: Vec<_> = command.get_envs().collect();
+        for key in ["GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_TERMINAL_PROMPT"] {
+            let expected = if key == "GIT_TERMINAL_PROMPT" {
+                "0"
+            } else {
+                "true"
+            };
+            assert!(
+                envs.iter().any(|(k, v)| {
+                    *k == OsStr::new(key) && *v == Some(OsStr::new(expected))
+                }),
+                "no-editor git command must set {key}={expected}, got {envs:?}"
+            );
+        }
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                OsStr::new("-C"),
+                OsStr::new("/tmp"),
+                OsStr::new("rebase"),
+                OsStr::new("--continue"),
+            ]
         );
     }
 

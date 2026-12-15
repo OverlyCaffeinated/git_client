@@ -20,6 +20,7 @@ ui/tests/.hostVscode.test.cjs
 ui/tests/.shortcuts.test.cjs
 ui/tests/.branchTree.test.cjs
 ui/tests/.worktrees.test.cjs
+ui/tests/.operation.test.cjs
 ui/tests/.compare.test.cjs
 ui/tests/.commitMenu.test.cjs
 ui/tests/.stashes.test.cjs

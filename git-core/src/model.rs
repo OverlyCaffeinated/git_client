@@ -29,6 +29,17 @@ pub struct HeadInfo {
     pub unborn: bool,
 }
 
+/// In-progress multi-step operation detected from the worktree's private
+/// `git_dir` state files (GIT-76). Linked worktrees each have their own
+/// `git_dir`, so one worktree's conflict never leaks into another's snapshot.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum RepoOperation {
+    Merge,
+    Rebase,
+    CherryPick,
+    Revert,
+}
 /// How far `reset_branch` moves HEAD (GIT-74). The wire values are camelCase
 /// (`soft`, `mixed`, `hard`) on both hosts.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -344,6 +355,9 @@ pub struct RepoSnapshot {
     pub tags: Vec<TagInfo>,
     /// Linked worktrees of this repository, main worktree first (GIT-68).
     pub worktrees: Vec<WorktreeInfo>,
+    /// In-progress operation for *this worktree* (GIT-76), or `None`. Detected
+    /// from private `git_dir` state files, never the shared `common_dir`.
+    pub operation: Option<RepoOperation>,
     /// Stash entries, newest first (`stash@{0}`), loaded from the reflog
     /// metadata only (GIT-72). Present on status-free snapshots too.
     pub stashes: Vec<StashEntry>,

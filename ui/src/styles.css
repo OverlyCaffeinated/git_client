@@ -261,6 +261,11 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
   background: var(--bg);
 }
 
+/* The in-progress banner (GIT-76) takes its own row above the workspace. */
+.app-shell--operation {
+  grid-template-rows: 34px 56px auto minmax(0, 1fr);
+}
+
 /* ---------- Repository tabs (GIT-45) ---------- */
 .tabbar {
   display: flex;
@@ -588,6 +593,52 @@ input::placeholder, textarea::placeholder { color: var(--text-dim); }
 .btn--danger { border-color: rgba(248, 81, 73, 0.5); color: #ff9b95; }
 .btn--danger:hover:not(:disabled) { background: var(--red-soft); border-color: var(--red); }
 .btn--small { padding: 3px 8px; font-size: 11px; }
+
+/* ---------- In-progress operation banner (GIT-76) ---------- */
+.operation-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 38px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 12px;
+}
+.operation-banner--conflict {
+  background: var(--amber-soft);
+  border-bottom-color: var(--amber);
+}
+.operation-banner-icon { font-size: 16px; line-height: 1; }
+.operation-banner-text {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+.operation-banner-text strong { color: var(--text); }
+.operation-banner-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.operation-banner-link:hover { color: var(--text); }
+.operation-banner-actions { display: flex; gap: 8px; flex: 0 0 auto; }
+.dialog-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
 
 /* ---------- Three-pane workspace ---------- */
 .workspace {

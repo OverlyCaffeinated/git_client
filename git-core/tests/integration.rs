@@ -14,7 +14,7 @@ use common::{
 };
 use git_core::{
     graph, BranchOptions, CommitOptions, CommitSummary, Decoration, FileStatus, GitErrorKind,
-    GitRepo, HistoryOptions, HistoryScope, LineOrigin, SnapshotOptions,
+    GitRepo, HistoryOptions, HistoryScope, LineOrigin, RepoOperation, SnapshotOptions,
 };
 
 /// `walk_history` must be topological, and every parent must be present in the
@@ -1270,6 +1270,189 @@ fn history_pages_and_on_detail_queries_work_across_the_public_api() {
 }
 
 // ---------------------------------------------------------------------------
+// GIT-76 — merge, rebase, rename and conflict recovery
+// ---------------------------------------------------------------------------
+
+fn parent_count(root: &Path) -> usize {
+    let line = git_text(root, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    line.split_whitespace().count().saturating_sub(1)
+}
+
+#[test]
+fn merge_branch_fast_forward_no_ff_and_rename() {
+    let fixture = Fixture::new("merge-ops");
+    let root = fixture.path();
+    let repo = &fixture.repo;
+    let base = fixture.initial_commit();
+
+    write_text(root, "feature.txt", "feature work\n");
+    git(root, &["checkout", "-q", "-b", "feature"]);
+    commit_all(root, "Feature work");
+    git(root, &["checkout", "-q", &fixture.branch]);
+
+    // Fast-forward: no merge commit, the tip is the feature tip.
+    repo.merge_branch("feature", false).unwrap();
+    assert_eq!(parent_count(root), 1);
+    assert_eq!(git_text(root, &["log", "-1", "--format=%s"]), "Feature work");
+    assert_eq!(repo.current_operation().unwrap(), None);
+
+    // --no-ff: a real two-parent merge commit.
+    git(root, &["checkout", "-qB", &fixture.branch, &base]);
+    repo.merge_branch("feature", true).unwrap();
+    assert_eq!(parent_count(root), 2);
+    assert!(git_text(root, &["log", "-1", "--format=%s"])
+        .to_lowercase()
+        .contains("merge"));
+
+    // Rename validates both names and updates the checked-out refs.
+    repo.rename_branch("feature", "feature/renamed").unwrap();
+    let branches = repo.list_branches().unwrap();
+    assert!(find_branch(&branches, "feature/renamed").is_active == false);
+    assert!(!branches.iter().any(|b| b.name == "feature"));
+    assert_eq!(repo.head_info().unwrap().branch.as_deref(), Some(fixture.branch.as_str()));
+
+    assert_eq!(
+        repo.rename_branch("missing", "x").unwrap_err().kind,
+        GitErrorKind::BranchNotFound
+    );
+    assert_ne!(
+        repo.rename_branch("feature/renamed", "bad..name").unwrap_err().kind,
+        GitErrorKind::GitCommand
+    );
+    assert_eq!(
+        repo.rename_branch("feature/renamed", "-dash").unwrap_err().kind,
+        GitErrorKind::BranchNotFound
+    );
+    assert_eq!(
+        repo.merge_branch("no-such-branch", false).unwrap_err().kind,
+        GitErrorKind::BranchNotFound
+    );
+    assert_eq!(
+        repo.rebase_branch("-oops").unwrap_err().kind,
+        GitErrorKind::BranchNotFound
+    );
+}
+
+#[test]
+fn merge_conflict_abort_then_resolve_and_continue() {
+    let fixture = Fixture::new("merge-conflict");
+    let root = fixture.path();
+    let repo = &fixture.repo;
+    write_text(root, "file.txt", "base\n");
+    commit_all(root, "base");
+
+    git(root, &["checkout", "-q", "-b", "feature"]);
+    write_text(root, "file.txt", "theirs\n");
+    commit_all(root, "theirs");
+    git(root, &["checkout", "-q", &fixture.branch]);
+    write_text(root, "file.txt", "ours\n");
+    commit_all(root, "ours");
+
+    let err = repo.merge_branch("feature", false).expect_err("conflict");
+    assert_eq!(err.kind, GitErrorKind::Conflict);
+    let snap = repo.snapshot().unwrap();
+    assert_eq!(snap.operation, Some(RepoOperation::Merge));
+    assert!(snap.status.as_ref().unwrap().has_conflicts);
+
+    repo.abort_operation().unwrap();
+    assert_eq!(repo.current_operation().unwrap(), None);
+    assert_eq!(read_text(root, "file.txt"), "ours\n");
+
+    // Conflict again, resolve + stage, then continue with GIT_EDITOR=true.
+    assert_eq!(
+        repo.merge_branch("feature", false).unwrap_err().kind,
+        GitErrorKind::Conflict
+    );
+    write_text(root, "file.txt", "resolved\n");
+    repo.stage_files(&["file.txt".to_string()]).unwrap();
+    assert!(!repo.worktree_status().unwrap().has_conflicts);
+    repo.continue_operation().unwrap();
+    assert_eq!(repo.current_operation().unwrap(), None);
+    assert_eq!(read_text(root, "file.txt"), "resolved\n");
+    assert!(git_text(root, &["log", "-1", "--format=%s"])
+        .to_lowercase()
+        .contains("merge"));
+    assert_eq!(parent_count(root), 2);
+
+    // Nothing left to continue or abort.
+    assert!(repo.continue_operation().is_err());
+    assert!(repo.abort_operation().is_err());
+}
+
+#[test]
+fn rebase_conflict_abort_then_resolve_and_continue() {
+    let fixture = Fixture::new("rebase-conflict");
+    let root = fixture.path();
+    let repo = &fixture.repo;
+    write_text(root, "file.txt", "a\nb\nc\n");
+    commit_all(root, "base");
+
+    git(root, &["checkout", "-q", "-b", "feature"]);
+    write_text(root, "file.txt", "a\ntheirs\nc\n");
+    commit_all(root, "theirs");
+    git(root, &["checkout", "-q", &fixture.branch]);
+    write_text(root, "file.txt", "a\nours\nc\n");
+    commit_all(root, "ours");
+
+    let err = repo.rebase_branch("feature").expect_err("conflict");
+    assert_eq!(err.kind, GitErrorKind::Conflict);
+    assert_eq!(repo.current_operation().unwrap(), Some(RepoOperation::Rebase));
+
+    repo.abort_operation().unwrap();
+    assert_eq!(repo.current_operation().unwrap(), None);
+    assert_eq!(read_text(root, "file.txt"), "a\nours\nc\n");
+
+    assert_eq!(
+        repo.rebase_branch("feature").unwrap_err().kind,
+        GitErrorKind::Conflict
+    );
+    write_text(root, "file.txt", "a\nresolved\nc\n");
+    repo.stage_files(&["file.txt".to_string()]).unwrap();
+    repo.continue_operation().unwrap();
+    assert_eq!(repo.current_operation().unwrap(), None);
+    assert_eq!(read_text(root, "file.txt"), "a\nresolved\nc\n");
+    assert_eq!(repo.head_info().unwrap().branch.as_deref(), Some(fixture.branch.as_str()));
+}
+
+#[test]
+fn cherry_pick_and_revert_conflicts_continue_and_abort() {
+    let fixture = Fixture::new("sequencer-ops");
+    let root = fixture.path();
+    let repo = &fixture.repo;
+
+    // Cherry-pick conflict: started via git CLI (there is no UI command for it)
+    // but recovered through the shared continue/abort operations.
+    write_text(root, "file.txt", "base\n");
+    commit_all(root, "base");
+    git(root, &["checkout", "-q", "-b", "feature"]);
+    write_text(root, "file.txt", "theirs\n");
+    commit_all(root, "theirs");
+    git(root, &["checkout", "-q", &fixture.branch]);
+    write_text(root, "file.txt", "ours\n");
+    commit_all(root, "ours");
+    git_allow_fail(root, &["cherry-pick", "feature"]);
+    assert_eq!(repo.current_operation().unwrap(), Some(RepoOperation::CherryPick));
+    repo.abort_operation().unwrap();
+    assert_eq!(repo.current_operation().unwrap(), None);
+
+    // Revert conflict: revert a commit whose target line changed afterwards.
+    write_text(root, "file.txt", "one\n");
+    commit_all(root, "one");
+    write_text(root, "file.txt", "two\n");
+    let target = commit_all(root, "two");
+    write_text(root, "file.txt", "three\n");
+    commit_all(root, "three");
+    git_allow_fail(root, &["revert", "--no-edit", &target]);
+    assert_eq!(repo.current_operation().unwrap(), Some(RepoOperation::Revert));
+
+    write_text(root, "file.txt", "resolved\n");
+    repo.stage_files(&["file.txt".to_string()]).unwrap();
+    repo.continue_operation().unwrap();
+    assert_eq!(repo.current_operation().unwrap(), None);
+    assert!(git_text(root, &["log", "-1", "--format=%s"])
+        .to_lowercase()
+        .contains("revert"));
+}
 // GIT-75 — compare any two commits or branches through the public API
 // ---------------------------------------------------------------------------
 

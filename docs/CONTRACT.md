@@ -210,7 +210,10 @@ history/ref/sync mutations return `void` and the UI performs a single scoped
 `get_working_diff(path, staged)`,
 `get_working_file_diff(path, staged, filePath, oldPath)`,
 `checkout_branch(path, name)`, `create_branch(path, opts)`,
-`delete_branch(path, name, force, delete_remote)`, `stage_files(path, paths)`,
+`delete_branch(path, name, force, delete_remote)`, `merge_branch(path, name,
+noFastForward)`, `rebase_branch(path, onto)`,
+`rename_branch(path, oldName, newName)`, `continue_operation(path)`,
+`abort_operation(path)`, `stage_files(path, paths)`,
 `unstage_files(path, paths)`, `discard_files(path, trackedPaths, untrackedPaths)`,
 `apply_working_patch(path, patch, target, reverse)`,
 `stage_all(path)`, `unstage_all(path)`, `commit(path, opts)`,
@@ -228,6 +231,37 @@ rejected; the untracked symlink itself is unlinked with `fs::remove_file`
 `remove_dir_all` only after `symlink_metadata` confirms a real directory inside
 the repo root. Like staging, it returns `WorkingTreeStatus` and refreshes
 `WatcherState` via `blocking_with_clean`.
+
+### Branch integration and operation state (GIT-76)
+
+`merge_branch(path, name, noFastForward)` validates that `name` is a local
+(`refs/heads/<name>`) or remote-tracking (`refs/remotes/<name>`) branch and runs
+`git merge [--no-ff] --no-edit -- <full-ref>`; `--no-edit` keeps git from opening
+an editor for the merge commit. `rebase_branch(path, onto)` validates `onto`
+the same way and runs `git rebase -- <full-ref>`. `rename_branch(path, oldName,
+newName)` requires an existing local `oldName`, validates `newName` with `git
+check-ref-format refs/heads/<newName>` (rejecting leading dashes), then runs
+`git branch -m -- <oldName> <newName>`.
+
+`continue_operation(path)` and `abort_operation(path)` inspect the operation in
+progress and run `git <merge|rebase|cherry-pick|revert> --continue` / `--abort`.
+`--continue` is always issued with `GIT_EDITOR=true` (plus
+`GIT_SEQUENCE_EDITOR=true`) so a commit-message prompt can never hang the app;
+`GIT_TERMINAL_PROMPT=0` continues to come from the shared command builder. All
+five commands return `void`, run through `blocking_with_clean_result` (the
+conflict-safe variant of `blocking_with_clean`), and refresh `WatcherState`
+**even when the operation stops at a conflict** — the operation result is
+captured inside the closure instead of being propagated with `?`.
+Conflicts surface as `GitErrorKind::Conflict`; the UI also refreshes on that
+error so the banner and conflicted files appear immediately.
+
+`RepoSnapshot.operation` is `null` or one of `merge`, `rebase`, `cherryPick`,
+`revert`. It is detected cheaply from the worktree's **private** `git_dir`
+returned by `git rev-parse --git-dir` (not `--git-common-dir`), by checking for
+`MERGE_HEAD`, `rebase-merge/`, `rebase-apply/`, `CHERRY_PICK_HEAD` and
+`REVERT_HEAD`. Linked worktrees therefore report their own operation state,
+independent of the main worktree.
+### Working-tree patch application (GIT-70)
 
 `apply_working_patch` (GIT-70) streams a unified patch to `git apply -` via a
 piped stdin — no shell, no temporary file, and no path guessing. `target` is
@@ -374,6 +408,15 @@ export const getSnapshot = (path: string): Promise<RepoSnapshot> =>
 Also export `openRepository`, `validatePath`, `getCommitDiff`,
 `getCommitFiles`, `getCommitFileDiff`, `getWorkingDiff`, `getWorkingFileDiff`,
 `getHistoryPage`, `getCommitDetail`, `getBranchDeleteInfo`,
+`checkoutBranch`, `createBranch`, `deleteBranch`, `mergeBranch`, `rebaseBranch`,
+`renameBranch`, `continueOperation`, `abortOperation`, `stageFiles`,
+`unstageFiles`, `discardFiles`, `stageAll`, `unstageAll`, `commitChanges`,
+`headLabel`.
+`checkoutBranch`, `createBranch`, `deleteBranch`, `mergeBranch`, `rebaseBranch`,
+`renameBranch`, `continueOperation`, `abortOperation`, `checkoutCommit`,
+`createTag`, `cherryPick`, `revertCommit`, `resetBranch`, `stageFiles`,
+`unstageFiles`, `discardFiles`, `stageAll`, `unstageAll`, `commitChanges`,
+`stashPush`, `stashApply`, `stashPop`, `stashDrop`, `headLabel`.
 `checkoutBranch`, `createBranch`, `checkoutCommit`, `createTag`, `cherryPick`,
 `revertCommit`, `resetBranch`, `deleteBranch`, `stageFiles`, `unstageFiles`,
 `discardFiles`, `stageAll`, `unstageAll`, `commitChanges`, `headLabel`.
@@ -562,7 +605,7 @@ spec: no `jsonrpc` version field, no `error.code`/`error.message` object, no
 notifications, and no batch requests. See `docs/adr/0002-dual-host-vscode.md`
 for the decision and rationale.
 
-### Command registry (all 39, names and params from `ui/src/api.ts`)
+### Command registry (all 44, names and params from `ui/src/api.ts`)
 
 | `method` | JS export (`ui/src/api.ts`) | `params` keys (camelCase) | `result` |
 | --- | --- | --- | --- |
@@ -590,6 +633,11 @@ for the decision and rationale.
 | `revert_commit` | `revertCommit` | `path`, `hash` | `void` |
 | `reset_branch` | `resetBranch` | `path`, `hash`, `mode` | `void` |
 | `delete_branch` | `deleteBranch` | `path`, `name`, `force`, `deleteRemote` | `void` |
+| `merge_branch` | `mergeBranch` | `path`, `name`, `noFastForward` | `void` |
+| `rebase_branch` | `rebaseBranch` | `path`, `onto` | `void` |
+| `rename_branch` | `renameBranch` | `path`, `oldName`, `newName` | `void` |
+| `continue_operation` | `continueOperation` | `path` | `void` |
+| `abort_operation` | `abortOperation` | `path` | `void` |
 | `fetch_remote` | `fetchRemote` | `path` | `void` |
 | `pull_remote` | `pullRemote` | `path` | `void` |
 | `push_remote` | `pushRemote` | `path` | `void` |
