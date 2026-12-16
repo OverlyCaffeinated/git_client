@@ -150,15 +150,18 @@ const STATUS_BADGES: Record<string, string> = {
   x: 'X',
 };
 
+/* Semantic tokens with the dark desktop palette as fallbacks (as in
+   Inspector.tsx): var(--green)/var(--accent)/… follow the active theme, so
+   these badges stay readable in the desktop light theme and VS Code Light+. */
 const BADGE_COLORS: Record<string, { background: string; text: string }> = {
-  A: { background: 'rgba(46, 160, 67, 0.22)', text: '#7ee787' },
-  M: { background: 'rgba(210, 153, 34, 0.22)', text: '#e3b341' },
-  D: { background: 'rgba(248, 81, 73, 0.22)', text: '#ff7b72' },
-  R: { background: 'rgba(88, 166, 255, 0.22)', text: '#79c0ff' },
-  C: { background: 'rgba(88, 166, 255, 0.18)', text: '#a5d6ff' },
-  U: { background: 'rgba(163, 113, 247, 0.22)', text: '#d2a8ff' },
-  T: { background: 'rgba(210, 153, 34, 0.22)', text: '#e3b341' },
-  X: { background: 'rgba(248, 81, 73, 0.3)', text: '#ffa198' },
+  A: { background: 'var(--green-soft, rgba(46, 160, 67, 0.22))', text: 'var(--green, #7ee787)' },
+  M: { background: 'var(--amber-soft, rgba(210, 153, 34, 0.22))', text: 'var(--amber, #e3b341)' },
+  D: { background: 'var(--red-soft, rgba(248, 81, 73, 0.22))', text: 'var(--red, #ff7b72)' },
+  R: { background: 'var(--accent-soft, rgba(88, 166, 255, 0.22))', text: 'var(--accent, #79c0ff)' },
+  C: { background: 'var(--accent-soft, rgba(88, 166, 255, 0.18))', text: 'var(--accent, #a5d6ff)' },
+  U: { background: 'var(--purple-soft, rgba(163, 113, 247, 0.22))', text: 'var(--purple, #d2a8ff)' },
+  T: { background: 'var(--amber-soft, rgba(210, 153, 34, 0.22))', text: 'var(--amber, #e3b341)' },
+  X: { background: 'var(--red-soft, rgba(248, 81, 73, 0.3))', text: 'var(--red, #ffa198)' },
 };
 
 /** Single-letter badge for a Rust FileStatus value (camelCase or already a letter). */
@@ -490,7 +493,7 @@ const ACTION_STYLE: React.CSSProperties = {
   fontSize: 11,
   padding: '2px 7px',
 };
-const DANGER_STYLE: React.CSSProperties = { ...ACTION_STYLE, color: '#ff7b72' };
+const DANGER_STYLE: React.CSSProperties = { ...ACTION_STYLE, color: 'var(--red-text, #ff7b72)' };
 
 function HunkView({
   hunk,
@@ -849,7 +852,10 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
       {safeFiles.map((file, fileIndex) => {
         const key = `${file.path}:${fileIndex}`;
         const badge = statusBadge(file.status);
-        const badgeColor = BADGE_COLORS[badge] ?? { background: '#30363d', text: '#c9d1d9' };
+        const badgeColor = BADGE_COLORS[badge] ?? {
+          background: 'var(--bg-row, #30363d)',
+          text: 'var(--text, #c9d1d9)',
+        };
         const { additions, deletions } = countFileChanges(file);
         const isRename = Boolean(file.oldPath) && file.oldPath !== file.path;
         const pathLabel = isRename ? `${file.oldPath} → ${file.path}` : file.path;
@@ -912,9 +918,9 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
                 {pathLabel}
               </span>
               <span className="diff-counts" style={{ marginLeft: 'auto', fontFamily: 'var(--font-mono, monospace)', fontSize: 11, whiteSpace: 'nowrap' }}>
-                <span style={{ color: '#7ee787' }}>+{additions}</span>
+                <span style={{ color: 'var(--green, #7ee787)' }}>+{additions}</span>
                 <span style={{ color: 'var(--text-faint, #6e7681)' }}> </span>
-                <span style={{ color: '#ff7b72' }}>−{deletions}</span>
+                <span style={{ color: 'var(--red, #ff7b72)' }}>−{deletions}</span>
               </span>
               {/* A collapsed untracked directory (`dir/`) has no file to open. */}
               {!file.path.endsWith('/') && (

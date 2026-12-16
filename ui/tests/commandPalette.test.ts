@@ -318,6 +318,27 @@ function main(): void {
   assert.ok(extraLabels.includes('Compare with branch…'));
   assert.ok(extraLabels.includes('New worktree…'));
 
+  /* ---------- GIT-99: desktop-only theme commands ---------- */
+  assert.ok(!plain.some((item) => item.label.startsWith('Theme:')),
+    'theme commands are absent unless the host opts in');
+  const withTheme = buildCommands({
+    snapshot: snapshot(),
+    tabs: [],
+    activeTabId: 'tab-1',
+    optional: { themeSwitcher: true },
+  });
+  for (const [label, preference] of [
+    ['Theme: Light', 'light'],
+    ['Theme: Dark', 'dark'],
+    ['Theme: Follow System', 'system'],
+  ] as const) {
+    assert.deepEqual(withTheme.find((item) => item.label === label)?.action, {
+      type: 'setTheme',
+      preference,
+    });
+  }
+  assert.ok(searchCommands(withTheme, 'theme').some((item) => item.id === 'action:theme:light'));
+
   console.log('command palette tests passed');
 }
 

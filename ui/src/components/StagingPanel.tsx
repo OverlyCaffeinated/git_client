@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
-import type { CSSProperties } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { CSSProperties, RefObject } from 'react';
+import { addToGitignore } from '../api';
 import type { FileChange, RepoSnapshot } from '../types';
+import { gitignoreRuleChoices, type GitignoreRuleChoice } from './gitignorePatterns';
 
 export interface StagingPanelProps {
   snapshot: RepoSnapshot;
@@ -11,6 +13,12 @@ export interface StagingPanelProps {
   onDiscardAll(): void;
   onStageAll(): void;
   onUnstageAll(): void;
+  /** GIT-97: refresh the snapshot after an ignore rule is appended. */
+  onRefresh(): void;
+  /** GIT-97: show the subtle success toast for an ignore action. */
+  onNotice(message: string): void;
+  /** GIT-97: surface a failed ignore action through the app's error toast. */
+  onIgnoreError?(message: string, details?: string): void;
   /** Open the create-stash dialog (GIT-72); enabled only with local changes. */
   onStash(): void;
   /** `oldPath` lets the caller fetch a staged rename with both pathspecs. */
@@ -62,6 +70,36 @@ function colorFor(status: FileStatusValue): string {
  * both the staged and the unstaged section (a file may appear in both). */
 function selectionKey(staged: boolean, path: string): string {
   return `${staged ? 's' : 'u'}:${path}`;
+}
+
+/** Viewport point the ignore menu opens from. `align: 'right'` anchors the
+ * caret button's bottom-right corner (right-aligning the menu to it); a
+ * right-click opens from the cursor with the menu's left edge there. */
+interface IgnoreMenuAnchor {
+  x: number;
+  y: number;
+  align: 'left' | 'right';
+}
+
+const IGNORE_MENU_WIDTH = 220;
+const IGNORE_MENU_ITEM_HEIGHT = 30;
+const IGNORE_MENU_CHROME = 10;
+const VIEWPORT_GAP = 8;
+
+/** Clamp a fixed-position menu to the viewport so the last untracked row's
+ * menu is never clipped by the section's `overflow: hidden` or scrolled out. */
+function ignoreMenuPosition(anchor: IgnoreMenuAnchor, itemCount: number) {
+  const viewportWidth = typeof window === 'undefined' ? 1280 : window.innerWidth;
+  const viewportHeight = typeof window === 'undefined' ? 800 : window.innerHeight;
+  const height = IGNORE_MENU_CHROME + itemCount * IGNORE_MENU_ITEM_HEIGHT;
+  const rawLeft = anchor.align === 'right' ? anchor.x - IGNORE_MENU_WIDTH : anchor.x;
+  return {
+    left: Math.max(
+      VIEWPORT_GAP,
+      Math.min(rawLeft, viewportWidth - IGNORE_MENU_WIDTH - VIEWPORT_GAP),
+    ),
+    top: Math.max(VIEWPORT_GAP, Math.min(anchor.y, viewportHeight - height - VIEWPORT_GAP)),
+  };
 }
 
 const styles: Record<string, CSSProperties> = {
@@ -123,6 +161,7 @@ const styles: Record<string, CSSProperties> = {
     gap: 8,
     padding: '6px 10px',
     borderBottom: '1px solid var(--border-subtle, rgba(127,127,127,0.14))',
+    position: 'relative',
   },
   checkbox: {
     width: 14,
@@ -237,6 +276,34 @@ const styles: Record<string, CSSProperties> = {
     flex: '0 0 auto',
     fontSize: 13,
   },
+  ignoreMenu: {
+    // Fixed so `styles.section`'s overflow:hidden cannot clip the menu; the
+    // concrete left/top come from ignoreMenuPosition() when it opens.
+    position: 'fixed',
+    left: 0,
+    top: 0,
+    zIndex: 1500,
+    display: 'flex',
+    flexDirection: 'column',
+    minWidth: 200,
+    padding: 4,
+    borderRadius: 6,
+    border: '1px solid var(--border, #e5e7eb)',
+    background: 'var(--panel, #fff)',
+    boxShadow: '0 6px 18px rgba(0,0,0,0.18)',
+  },
+  ignoreMenuItem: {
+    padding: '6px 8px',
+    border: 0,
+    borderRadius: 4,
+    background: 'transparent',
+    color: 'inherit',
+    font: 'inherit',
+    fontSize: 12,
+    textAlign: 'left',
+    cursor: 'pointer',
+    whiteSpace: 'nowrap',
+  },
 };
 
 interface FileRowProps {
@@ -252,6 +319,15 @@ interface FileRowProps {
   onUseTheirs(): void;
   onFileHistory?(): void;
   onBlame?(): void;
+  /** GIT-97: set for untracked rows that offer the "Ignore…" menu. */
+  ignoreChoices?: GitignoreRuleChoice[];
+  ignoreMenuOpen: boolean;
+  ignoreMenuAnchor: IgnoreMenuAnchor | null;
+  /** Ref on the trigger + menu wrapper, used for outside-click dismissal. */
+  menuWrapRef: RefObject<HTMLSpanElement>;
+  onToggleIgnoreMenu(anchor: IgnoreMenuAnchor): void;
+  onOpenIgnoreMenu(anchor: IgnoreMenuAnchor): void;
+  onIgnore(pattern: string): void;
 }
 
 function FileRow({
@@ -267,16 +343,37 @@ function FileRow({
   onUseTheirs,
   onFileHistory,
   onBlame,
+  ignoreChoices,
+  ignoreMenuOpen,
+  ignoreMenuAnchor,
+  menuWrapRef,
+  onToggleIgnoreMenu,
+  onOpenIgnoreMenu,
+  onIgnore,
 }: FileRowProps) {
   const actionLabel = staged ? 'Unstage' : 'Stage';
   // `--untracked-files=normal` reports a whole untracked directory as `dir/`.
   const isFolder = change.path.endsWith('/');
   const isUntracked = change.status === 'untracked' || isFolder;
+  const canIgnore = !staged && isUntracked && !!ignoreChoices;
   const discardLabel = `${isUntracked ? 'Delete' : 'Discard'} ${change.path}`;
   // An untracked file has never been committed, so its history is always empty.
   const canHistory = !isUntracked && !!onFileHistory;
   return (
-    <div style={styles.row} className="staging-row">
+    <div
+      style={styles.row}
+      className="staging-row"
+      onContextMenu={
+        canIgnore
+          ? (event) => {
+              event.preventDefault();
+              // A right-click always opens (and repositions) the menu; it must
+              // never toggle an already-open menu closed.
+              onOpenIgnoreMenu({ x: event.clientX, y: event.clientY, align: 'left' });
+            }
+          : undefined
+      }
+    >
       <input
         type="checkbox"
         style={styles.checkbox}
@@ -326,6 +423,58 @@ function FileRow({
           >
             {isUntracked ? '×' : '↶'}
           </button>
+        </span>
+      )}
+      {canIgnore && (
+        <span
+          className="row-actions ignore-actions"
+          ref={ignoreMenuOpen ? menuWrapRef : undefined}
+        >
+          <button
+            type="button"
+            className="row-action ignore-action"
+            aria-label={`Ignore options for ${change.path}`}
+            aria-haspopup="menu"
+            aria-expanded={ignoreMenuOpen}
+            title="Add to .gitignore"
+            onClick={(event) => {
+              const rect = event?.currentTarget?.getBoundingClientRect?.();
+              onToggleIgnoreMenu(
+                rect
+                  ? { x: rect.right, y: rect.bottom + 4, align: 'right' }
+                  : { x: 0, y: 0, align: 'right' },
+              );
+            }}
+          >
+            ⋯
+          </button>
+          {ignoreMenuOpen && (
+            <div
+              role="menu"
+              className="ignore-menu"
+              style={{
+                ...styles.ignoreMenu,
+                ...ignoreMenuPosition(
+                  ignoreMenuAnchor ?? { x: 0, y: 0, align: 'right' },
+                  ignoreChoices?.length ?? 0,
+                ),
+              }}
+              aria-label={`Ignore options for ${change.path}`}
+            >
+              {ignoreChoices?.map((choice) => (
+                <button
+                  key={choice.kind}
+                  type="button"
+                  role="menuitem"
+                  className="ignore-menu__item"
+                  style={styles.ignoreMenuItem}
+                  onClick={() => onIgnore(choice.pattern)}
+                >
+                  {choice.label}
+                </button>
+              ))}
+            </div>
+          )}
         </span>
       )}
       {!staged && change.status === 'conflict' && (
@@ -406,6 +555,12 @@ interface FileSectionProps {
   onUseTheirs(path: string): void;
   onFileHistory?(path: string): void;
   onBlame?(path: string): void;
+  ignoreMenuPath: string | null;
+  ignoreMenuAnchor: IgnoreMenuAnchor | null;
+  menuWrapRef: RefObject<HTMLSpanElement>;
+  onToggleIgnoreMenu(path: string, anchor: IgnoreMenuAnchor): void;
+  onOpenIgnoreMenu(path: string, anchor: IgnoreMenuAnchor): void;
+  onIgnore(pattern: string): void;
 }
 
 function FileSection({
@@ -425,6 +580,12 @@ function FileSection({
   onUseTheirs,
   onFileHistory,
   onBlame,
+  ignoreMenuPath,
+  ignoreMenuAnchor,
+  menuWrapRef,
+  onToggleIgnoreMenu,
+  onOpenIgnoreMenu,
+  onIgnore,
 }: FileSectionProps) {
   const prefix = staged ? 's:' : 'u:';
   const sectionPaths = new Set(files.map((file) => file.path));
@@ -470,6 +631,13 @@ function FileSection({
         <div style={styles.list}>
           {files.map((change) => {
             const key = selectionKey(staged, change.path);
+            // Only unstaged/untracked rows can be ignored. The unstaged section
+            // mixes tracked edits and untracked entries; a staged row is never
+            // eligible because its file is already in the index.
+            const ignoreChoices =
+              !staged && (change.status === 'untracked' || change.path.endsWith('/'))
+                ? gitignoreRuleChoices(change.path)
+                : undefined;
             return (
               <FileRow
                 key={`${staged ? 'staged' : 'unstaged'}:${change.path}`}
@@ -485,6 +653,13 @@ function FileSection({
                 onUseTheirs={() => onUseTheirs(change.path)}
                 onFileHistory={onFileHistory ? () => onFileHistory(change.path) : undefined}
                 onBlame={onBlame ? () => onBlame(change.path) : undefined}
+                ignoreChoices={ignoreChoices}
+                ignoreMenuOpen={!staged && ignoreMenuPath === change.path}
+                ignoreMenuAnchor={ignoreMenuAnchor}
+                menuWrapRef={menuWrapRef}
+                onToggleIgnoreMenu={(anchor) => onToggleIgnoreMenu(change.path, anchor)}
+                onOpenIgnoreMenu={(anchor) => onOpenIgnoreMenu(change.path, anchor)}
+                onIgnore={onIgnore}
               />
             );
           })}
@@ -509,8 +684,79 @@ export function StagingPanel({
   onUseTheirs,
   onFileHistory,
   onBlame,
+  onRefresh,
+  onNotice,
+  onIgnoreError,
 }: StagingPanelProps) {
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
+  const [ignoreMenu, setIgnoreMenu] = useState<{
+    path: string;
+    anchor: IgnoreMenuAnchor;
+  } | null>(null);
+  const menuWrapRef = useRef<HTMLSpanElement>(null);
+  const ignoringRef = useRef(false);
+
+  const toggleIgnoreMenu = (path: string, anchor: IgnoreMenuAnchor) => {
+    setIgnoreMenu((current) => (current?.path === path ? null : { path, anchor }));
+  };
+
+  // Right-click opens/repositions even if the menu was already open; only the
+  // caret button toggles it closed.
+  const openIgnoreMenu = (path: string, anchor: IgnoreMenuAnchor) => {
+    setIgnoreMenu({ path, anchor });
+  };
+
+  // The menu is position:fixed so the section's overflow cannot clip it, which
+  // means it needs the usual outside-click / Escape dismissal. The ref covers
+  // both the caret trigger and the menu items, so neither is lost mid-click.
+  useEffect(() => {
+    if (!ignoreMenu || typeof document === 'undefined') return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!menuWrapRef.current?.contains(event.target as Node)) setIgnoreMenu(null);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setIgnoreMenu(null);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [ignoreMenu]);
+
+  // A new repository (or a refresh that changes its path) invalidates the row
+  // the menu belonged to.
+  useEffect(() => {
+    setIgnoreMenu(null);
+  }, [snapshot.path]);
+
+  // GIT-97: the panel invokes addToGitignore itself with the repo path, then
+  // asks App to refresh the snapshot and show the subtle success toast.
+  const handleIgnore = async (pattern: string) => {
+    if (ignoringRef.current) return; // guard against double-clicks
+    ignoringRef.current = true;
+    setIgnoreMenu(null);
+    try {
+      const result = await addToGitignore(snapshot.path, pattern);
+      onNotice(
+        result.alreadyPresent
+          ? `"${result.pattern}" is already in .gitignore`
+          : `Added "${result.pattern}" to .gitignore`,
+      );
+      onRefresh();
+    } catch (error) {
+      if (!onIgnoreError) return;
+      if (typeof error === 'string' && error.trim()) {
+        onIgnoreError(error);
+        return;
+      }
+      const err = error as { message?: string; details?: string } | null;
+      onIgnoreError(err?.message ?? 'Could not update .gitignore.', err?.details);
+    } finally {
+      ignoringRef.current = false;
+    }
+  };
 
   const toggleKey = (key: string) => {
     setSelectedKeys((previous) => {
@@ -655,6 +901,12 @@ export function StagingPanel({
             onUseTheirs={onUseTheirs}
             onFileHistory={onFileHistory}
             onBlame={onBlame}
+            ignoreMenuPath={ignoreMenu?.path ?? null}
+            ignoreMenuAnchor={ignoreMenu?.anchor ?? null}
+            menuWrapRef={menuWrapRef}
+            onToggleIgnoreMenu={toggleIgnoreMenu}
+            onOpenIgnoreMenu={openIgnoreMenu}
+            onIgnore={handleIgnore}
           />
           <FileSection
             title="Unstaged / Untracked Changes"
@@ -673,6 +925,12 @@ export function StagingPanel({
             onUseTheirs={onUseTheirs}
             onFileHistory={onFileHistory}
             onBlame={onBlame}
+            ignoreMenuPath={ignoreMenu?.path ?? null}
+            ignoreMenuAnchor={ignoreMenu?.anchor ?? null}
+            menuWrapRef={menuWrapRef}
+            onToggleIgnoreMenu={toggleIgnoreMenu}
+            onOpenIgnoreMenu={openIgnoreMenu}
+            onIgnore={handleIgnore}
           />
         </>
       )}

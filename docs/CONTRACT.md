@@ -575,7 +575,7 @@ Components (props fixed so owners stay independent):
 - `Timeline` + `GraphCanvas` (E): `{ snapshot: RepoSnapshot; layout: GraphLayout; selectedHash: string|null; onSelect(hash:string):void }`
 - `Inspector` (E): `{ snapshot: RepoSnapshot; hash: string|null; onSelect(hash:string):void }`
 - `DiffView` (E): `{ files: FileDiff[]; loading: boolean }` — reusable for commits and working tree.
-- `StagingPanel` (F): `{ snapshot: RepoSnapshot; onStage(paths:string[]):void; onUnstage(paths:string[]):void; onDiscard(paths:string[]):void; onDiscardAll():void; onStageAll():void; onUnstageAll():void; onSelectFile(path:string,staged:boolean,oldPath:string|null):void }`. Discard is offered only on unstaged/untracked rows and always goes through a `ConfirmDialog` in `App`.
+- `StagingPanel` (F): `{ snapshot: RepoSnapshot; onStage(paths:string[]):void; onUnstage(paths:string[]):void; onDiscard(paths:string[]):void; onDiscardAll():void; onStageAll():void; onUnstageAll():void; onSelectFile(path:string,staged:boolean,oldPath:string|null):void; onRefresh():void; onNotice(message:string):void; onIgnoreError?(message:string,details?:string):void }`. Discard is offered only on unstaged/untracked rows and always goes through a `ConfirmDialog` in `App`. Untracked rows also expose an "Ignore…" menu (GIT-97) that calls `addToGitignore`, refreshes the snapshot and shows a toast.
 - `CommitComposer` (F): `{ stagedCount: number; identityOk: boolean; onCommit(summary:string, description:string):void }`
 - `EmptyState`, `ErrorToasts`, `ShortcutsOverlay`, `useShortcuts` (F).
 
@@ -941,12 +941,15 @@ for the decision and rationale.
 | `apply_working_patch` | `applyWorkingPatch` | `path`, `patch`, `target`, `reverse` | `WorkingTreeStatus` |
 | `stage_all` | `stageAll` | `path` | `WorkingTreeStatus` |
 | `unstage_all` | `unstageAll` | `path` | `WorkingTreeStatus` |
+| `add_to_gitignore` | `addToGitignore` | `path`, `pattern` | `AddGitignoreResult` |
 | `commit` | `commitChanges` | `path`, `opts` | `void` |
 | `create_worktree` | `createWorktree` | `path`, `opts` | `string` |
 | `remove_worktree` | `removeWorktree` | `path`, `worktreePath`, `force` | `void` |
 | `lock_worktree` | `lockWorktree` | `path`, `worktreePath`, `reason` | `void` |
 | `unlock_worktree` | `unlockWorktree` | `path`, `worktreePath` | `void` |
 | `prune_worktrees` | `pruneWorktrees` | `path` | `void` |
+| `list_submodules` | `listSubmodules` | `path` | `SubmoduleInfo[]` |
+| `update_submodules` | `updateSubmodules` | `path`, `submodulePath` (optional), `init`, `recursive` | `string` |
 | `stash_push` | `stashPush` | `path`, `message`, `includeUntracked` | `void` |
 | `stash_apply` | `stashApply` | `path`, `reference` | `void` |
 | `stash_pop` | `stashPop` | `path`, `reference` | `void` |
@@ -1248,7 +1251,6 @@ The shared UI fetches all entries and filters "mutations only" and "current
 repo only" client-side; `CommandLogDrawer` is closed by default and refreshes
 while open after repo actions. Both hosts register the two commands in the
 registry above.
-
 ### Commit signing, identity and message guides (GIT-98)
 
 `get_repo_commit_config(path)` returns the effective `user.name` / `user.email`
@@ -1278,6 +1280,58 @@ signature badge next to the author unless the status is `unsigned`.
 The UI also renders a 50-character subject counter (amber above 50, red above
 72), a subtle 72-column guide in the monospace body textarea, and a Load
 Template action (with one-time auto-prefill for an empty, non-amend composer).
+
+### Submodule status & update actions (GIT-95)
+
+`list_submodules(path)` and `update_submodules(path, submodulePath?, init,
+recursive)` are flat camelCase commands on all three surfaces (Tauri,
+`git-rpc` and the shared `ui/src/api.ts`). Both are implemented as free
+functions in `git-core/src/submodules.rs` and re-exported from `lib.rs`; the
+camelCase `SubmoduleInfo` model is mirrored field-for-field in
+`ui/src/types.ts`.
+
+`list_submodules` is read-only and refreshes **no** watcher baseline. When
+`<repo>/.gitmodules` is absent it returns `Ok(vec![])` with zero git spawns, so
+ordinary repositories pay nothing. Otherwise it runs a fixed argv
+`git submodule status --recursive` (never a shell, `GIT_TERMINAL_PROMPT=0` come
+from the shared command builder) and parses each
+`[ -+U]<sha> <path> [(<describe>)]` line: `' '` → `clean`, `'-'` →
+`uninitialized`, `'+'` → `modified` (HEAD differs from the superproject index),
+`'U'` → `conflicted`. Each entry carries `path` (repo-relative POSIX),
+`absPath` (resolved absolute path for the multi-tab "Open in New Tab" flow),
+`oid`, `shortOid`, `describe`, `status` and an optional `url` read with
+`git config --file .gitmodules --get submodule.<name>.url`.
+
+`update_submodules` mutates submodule working trees, so **both** hosts wrap it
+in `blocking_with_clean`. Its argv is built from literals:
+`git submodule update [--init] [--recursive] [-- <path>]`. A supplied
+`submodulePath` must be a safe repo-relative path (no `..`, no leading `-`, no
+absolute path) and must exist in `.gitmodules`; the `--` separator keeps it
+from ever being parsed as an option. `GIT_TERMINAL_PROMPT=0` makes an
+auth-requiring update fail cleanly instead of hanging. The result is git's
+stdout as a string.
+
+```ts
+type SubmoduleStatus = 'clean' | 'uninitialized' | 'modified' | 'conflicted';
+
+interface SubmoduleInfo {
+  path: string;        // repo-relative POSIX path
+  absPath: string;     // resolved absolute path (open in a new tab)
+  oid: string;         // full pinned OID
+  shortOid: string;    // seven-character OID
+  describe: string | null;
+  status: SubmoduleStatus;
+  url: string | null;
+}
+```
+
+The Sidebar renders a collapsible Submodules section only for repositories
+that have at least one submodule. Its header offers **Update All**
+(`submodulePath: null`, `init: true`, `recursive: true`) with a loading spinner;
+each row offers **Update** (one submodule) and **Open in New Tab** (through the
+existing worktree/tab-open flow using `absPath`, disabled while uninitialized).
+The Command Palette gains "Update Submodules (Init & Recursive)" only when the
+current repository has submodules.
 
 ### Reflog viewer & commit recovery (GIT-93)
 
@@ -1316,6 +1370,36 @@ refreshes and confirmation guardrails apply: **Create Branch Here** opens the
 `BranchNameDialog` with `startPoint = entry.oid`, **Cherry-Pick** calls
 `cherryPick(path, entry.oid)`, and **Reset Here…** opens `ResetDialog` with
 `hash = entry.oid` (Soft/Mixed/Hard confirmation).
+
+### Add to .gitignore (GIT-97)
+
+`add_to_gitignore(path, pattern)` is a mutating command on all three surfaces
+with flat camelCase `path` / `pattern` params. It returns the camelCase
+`AddGitignoreResult` model (`added`, `alreadyPresent`, `pattern`), defined in
+`git-core/src/staging.rs`, re-exported from `lib.rs` and mirrored in
+`ui/src/types.ts`. Both hosts run it through `WatcherState::blocking_with_clean`
+so the ignored file leaves Untracked and `.gitignore` enters Modified on the
+next refresh.
+
+The core trims and validates the rule (non-empty, single line — CR/LF/NUL are
+rejected) and normalises Windows backslashes to `/`. It resolves
+`<repo>/.gitignore` from the canonical root and rejects a symlink that escapes
+the repository. An exact rule already present (ignoring trailing whitespace) is
+not duplicated: the result reports `alreadyPresent: true`, `added: false`.
+Existing CRLF/LF style is preserved, a missing trailing newline is inserted
+before appending, and the write is atomic (temp file in the repo root plus
+rename). The UI offers three rules for an untracked path from
+`gitignorePatterns.ts`: the exact path, a `*.ext` rule (only when an extension
+exists) and the parent `dir/` rule (only when inside a subdirectory); dotfiles
+like `.env` get no extension rule.
+
+```ts
+interface AddGitignoreResult {
+  added: boolean;         // false when the rule was already present
+  alreadyPresent: boolean;
+  pattern: string;        // trimmed, slash-normalised rule
+}
+```
 
 GIT-85 adds `squash_commits` (`path`, `oldestOid`, `message`) and
 `create_fixup_commit` (`path`, `targetOid`). Their params are flat camelCase on

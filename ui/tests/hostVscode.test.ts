@@ -322,6 +322,18 @@ async function main(): Promise<void> {
     assert.deepEqual(api.posted, [{ type: 'ready' }, { type: 'openSettings' }]);
   }
 
+  /* 10. The editor theme owns the palette: no desktop theme switcher. */
+  {
+    const port = fakePort();
+    const api = fakeApi();
+    const host = createVsCodeHost({
+      getVsCodeApi: api.acquire,
+      getMessagePort: () => port,
+    });
+    assert.equal(host.kind, 'vscode');
+    assert.equal(host.supportsThemeSwitcher, false);
+  }
+
   console.log('host-vscode bridge tests passed');
 }
 

@@ -8,6 +8,14 @@ import {
 } from '../store';
 import { PULL_CHOICES, choiceFor, pullTooltip } from './pullStrategy';
 import { PushSplitButton } from './pushMenu';
+import {
+  THEME_LABELS,
+  cycleThemePreference,
+  getThemeState,
+  nextThemePreference,
+  subscribeTheme,
+  type ThemePreference,
+} from '../theme';
 import type { PullStrategy, RepoSnapshot } from '../types';
 
 /** The remote operation currently in flight for the active tab. */
@@ -98,6 +106,47 @@ function SidebarIcon({ side, visible }: { side: 'left' | 'right'; visible: boole
   );
 }
 
+/**
+ * GIT-99: compact theme glyph. `currentColor` follows the button text so the
+ * icon stays legible in both desktop palettes; the three shapes make the
+ * current preference recognizable without relying on a font glyph.
+ */
+function ThemeIcon({ preference }: { preference: ThemePreference }) {
+  return (
+    <svg
+      className="theme-switcher-icon"
+      viewBox="0 0 16 16"
+      width="16"
+      height="16"
+      aria-hidden="true"
+      focusable="false"
+    >
+      {preference === 'system' ? (
+        <>
+          <rect x="2" y="2.5" width="12" height="9" rx="1.5" fill="none" stroke="currentColor" strokeWidth="1.25" />
+          <path d="M5.5 13.5h5" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+          <path d="M8 11.5v2" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+        </>
+      ) : preference === 'light' ? (
+        <>
+          <circle cx="8" cy="8" r="3" fill="currentColor" />
+          <path
+            d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"
+            stroke="currentColor"
+            strokeWidth="1.25"
+            strokeLinecap="round"
+          />
+        </>
+      ) : (
+        <path
+          d="M12.9 9.8A5.2 5.2 0 0 1 6.2 3.1a5.4 5.4 0 1 0 6.7 6.7Z"
+          fill="currentColor"
+        />
+      )}
+    </svg>
+  );
+}
+
 export function TopBar({
   snapshot,
   onRefresh,
@@ -146,6 +195,9 @@ export function TopBar({
   const pathInputRef = useRef<HTMLInputElement | null>(null);
   const settingsRef = useRef<HTMLDivElement | null>(null);
   const pullMenuRef = useRef<HTMLDivElement | null>(null);
+  // GIT-99: keep the icon/tooltip in sync with the module-level theme store.
+  const [themeState, setThemeState] = useState(getThemeState);
+  useEffect(() => subscribeTheme(setThemeState), []);
 
   useEffect(() => {
     setPathInput(repoPath ?? snapshot?.path ?? '');
@@ -242,6 +294,9 @@ export function TopBar({
   // VS Code reserves Ctrl/Cmd+Shift+L (select all occurrences), so do not
   // advertise a chord that is disabled there (GIT-94).
   const commandLogHint = host.kind === 'vscode' ? '' : ' (Ctrl/Cmd+Shift+L)';
+  // The desktop button cycles System -> Light -> Dark; VS Code never renders it.
+  const nextTheme = nextThemePreference(themeState.preference);
+  const themeButtonLabel = `Theme: ${THEME_LABELS[themeState.preference]} (switch to ${THEME_LABELS[nextTheme]})`;
 
   // Any in-flight sync (or a reload) for this tab disables the whole group;
   // the active operation alone decides which button shows its busy label.
@@ -525,6 +580,17 @@ export function TopBar({
             title={`Toggle Git command log${commandLogHint}`}
           >
             Git Log
+          </button>
+        )}
+        {host.supportsThemeSwitcher && (
+          <button
+            className="btn btn--icon theme-switcher"
+            type="button"
+            onClick={cycleThemePreference}
+            aria-label={themeButtonLabel}
+            title={themeButtonLabel}
+          >
+            <ThemeIcon preference={themeState.preference} />
           </button>
         )}
         {onPalette && (

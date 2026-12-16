@@ -7,6 +7,7 @@
  */
 import { host } from './host';
 import type {
+  AddGitignoreResult,
   BlameResult,
   BranchDeleteInfo,
   BranchOptions,
@@ -37,6 +38,7 @@ import type {
   RepoValidation,
   ResetMode,
   SnapshotOptions,
+  SubmoduleInfo,
   TagDetails,
   WorkingTreeStatus,
 } from './types';
@@ -388,6 +390,10 @@ export const stageAll = (path: string): Promise<WorkingTreeStatus> =>
 export const unstageAll = (path: string): Promise<WorkingTreeStatus> =>
   host.invoke<WorkingTreeStatus>('unstage_all', { path });
 
+/** GIT-97: append one ignore rule. Flat camelCase `path` / `pattern` params. */
+export const addToGitignore = (path: string, pattern: string): Promise<AddGitignoreResult> =>
+  host.invoke<AddGitignoreResult>('add_to_gitignore', { path, pattern });
+
 /** The Rust command is called `commit`; the JS export avoids shadowing it. */
 export const commitChanges = (path: string, opts: CommitOptions): Promise<void> =>
   host.invoke<void>('commit', { path, opts });
@@ -415,6 +421,21 @@ export const unlockWorktree = (path: string, worktreePath: string): Promise<void
 
 export const pruneWorktrees = (path: string): Promise<void> =>
   host.invoke<void>('prune_worktrees', { path });
+
+/* GIT-95: submodule listing is read-only (fast path with no .gitmodules sends
+ * no git subprocess at all); updates mutate the submodule working trees and
+ * refresh both hosts' watcher baselines before the UI does one scoped reload. */
+export const listSubmodules = (path: string): Promise<SubmoduleInfo[]> =>
+  host.invoke<SubmoduleInfo[]>('list_submodules', { path });
+
+export const updateSubmodules = (
+  path: string,
+  submodulePath: string | null,
+  init: boolean,
+  recursive: boolean,
+): Promise<string> =>
+  host.invoke<string>('update_submodules', { path, submodulePath, init, recursive });
+
 /** GIT-72: stash mutations return void; the UI does one scoped refresh. */
 export const stashPush = (
   path: string,

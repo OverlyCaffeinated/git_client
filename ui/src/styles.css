@@ -83,6 +83,52 @@
   --graph-selected-ring: #ffffff;
   --graph-node-border: #0d1117;
 
+  /* GIT-99: semantic tokens shared by the dark desktop theme and overridden
+     by the light theme below. Existing dark values are unchanged. */
+  --border-subtle: #232c38;
+  --row-border: #232c38;
+  --text-faint: #6e7681;
+  --surface-2: #161b22;
+  --surface-3: #21262d;
+  --bg-surface: #161b22;
+  --bg-hover: rgba(255, 255, 255, 0.05);
+  --skeleton: #30363d;
+  --notice-bg: rgba(88, 166, 255, 0.08);
+  --row-selected-bg: rgba(88, 166, 255, 0.12);
+  --selection-bg: rgba(88, 166, 255, 0.32);
+  --scrollbar-thumb: #2a3543;
+  --scrollbar-thumb-hover: #3b4a5e;
+  --topbar-bg: linear-gradient(180deg, #121922, #0e131a);
+  --empty-host-bg: #121a24;
+  --tabbar-bg: #0a0e13;
+  --accent-hover: #3d92e8;
+  --app-mark-bg: linear-gradient(145deg, var(--accent-strong), #1d4f8a);
+  --graph-lane-guide: rgba(139, 148, 158, 0.12);
+  --diff-add-text: #b9f0c3;
+  --diff-del-text: #ffbeb9;
+  --diff-add-gutter: #5fbf70;
+  --diff-del-gutter: #d97a73;
+  --green-text: #8ee09a;
+  --green-solid-text: #7ee787;
+  --amber-text: #e5bd66;
+  --amber-solid-text: #ff9f43;
+  --red-text: #ff9b95;
+  --purple-text: #d2a8ff;
+  /* GraphCanvas reads these via getComputedStyle; opaque fills are intentional
+     so pills remain legible at their 22% background opacity. */
+  --pill-head-bg: #f85149;
+  --pill-head-border: #ff7b72;
+  --pill-head-text: #ffffff;
+  --pill-localBranch-bg: #1f6feb;
+  --pill-localBranch-border: #58a6ff;
+  --pill-localBranch-text: #ffffff;
+  --pill-remoteBranch-bg: #8957e5;
+  --pill-remoteBranch-border: #bc8cff;
+  --pill-remoteBranch-text: #ffffff;
+  --pill-tag-bg: #9e6a03;
+  --pill-tag-border: #e3b341;
+  --pill-tag-text: #fff8dc;
+
   --shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
   --radius: 8px;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
@@ -158,6 +204,11 @@
   --skeleton: var(--vscode-list-inactiveSelectionBackground, #30363d);
   --notice-bg: var(--vscode-textBlockQuote-background, rgba(88, 166, 255, 0.08));
   --surface-2: var(--vscode-editorWidget-background, #161b22);
+  --surface-3: var(--vscode-button-secondaryBackground, var(--bg-row));
+  /* Secondary chrome must follow the active VS Code theme: the :root defaults
+     are dark desktop values and would render Light+ text dark-on-dark. */
+  --bg-surface: var(--vscode-editorWidget-background, #161b22);
+  --bg-hover: var(--vscode-list-hoverBackground, rgba(255, 255, 255, 0.05));
   --row-selected-bg: color-mix(in srgb, var(--accent) 16%, transparent);
   --shadow: 0 16px 40px rgba(0, 0, 0, 0.28);
 
@@ -255,6 +306,125 @@
   color: var(--vscode-terminal-ansiBrightCyan, var(--text));
 }
 
+/* ============================================================
+   GIT-99 — light desktop theme
+
+   Scoped to non-VS Code hosts: the `--vscode-*` block above (and the
+   body.vscode-light / vscode-dark / vscode-high-contrast classes VS Code adds)
+   must always win inside the webview. Every value below is chosen for WCAG AA
+   contrast against its surface in both light and dark desktop palettes.
+   ============================================================ */
+:root:not([data-host="vscode"])[data-theme="light"] {
+  color-scheme: light;
+
+  /* Surfaces and borders */
+  --bg: #ffffff;
+  --bg-panel: #f6f8fa;
+  --bg-elevated: #ffffff;
+  --bg-row: #f3f4f6;
+  --bg-row-hover: #e9edf2;
+  --bg-input: #ffffff;
+  --border: #d0d7de;
+  --border-strong: #afb8c1;
+  --border-subtle: #e1e4e8;
+  --row-border: #d8dee4;
+
+  /* Text: primary #1f2328 (~16:1), muted ~6.7:1, faint ~4.6:1 on white. */
+  --text: #1f2328;
+  --text-muted: #57606a;
+  --text-dim: #57606a;
+  --text-faint: #6e7781;
+  --panel: var(--bg-panel);
+  --panel-alt: var(--bg-elevated);
+  --panel-header: var(--bg-elevated);
+  --muted: var(--text-muted);
+  --button-bg: var(--bg-row);
+  --button-active-bg: var(--accent-strong);
+  --toast-bg: var(--bg-elevated);
+  --toast-fg: var(--text);
+  --input-bg: var(--bg-input);
+  --warn-text: var(--amber);
+  --button-disabled: #c9d1d9;
+
+  /* Primary, selection and status tones */
+  --accent: #0969da;
+  --accent-strong: #0969da;
+  --accent-soft: rgba(9, 105, 218, 0.12);
+  --green: #1a7f37;
+  --green-soft: rgba(26, 127, 55, 0.12);
+  --red: #cf222e;
+  --red-soft: rgba(207, 34, 46, 0.1);
+  --amber: #9a6700;
+  --amber-soft: rgba(154, 103, 0, 0.12);
+  --purple: #8250df;
+  --purple-soft: rgba(130, 80, 223, 0.12);
+  --cyan: #087ea4;
+  --cyan-soft: rgba(8, 126, 164, 0.12);
+  --selection-bg: rgba(9, 105, 218, 0.22);
+  --row-selected-bg: rgba(9, 105, 218, 0.1);
+
+  /* Syntax tokens (GIT-78) tuned for a white editor surface */
+  --syn-keyword: #cf222e;
+  --syn-string: #0a3069;
+  --syn-comment: #6e7781;
+  --syn-number: #0550ae;
+  --syn-type: #116329;
+  --syn-fn: #8250df;
+
+  /* Diff line / word-diff foregrounds and gutters */
+  --diff-add-text: #116329;
+  --diff-del-text: #a40e26;
+  --diff-add-gutter: #1a7f37;
+  --diff-del-gutter: #cf222e;
+  --green-text: #116329;
+  --green-solid-text: #116329;
+  --amber-text: #7d4e00;
+  --amber-solid-text: #9a6700;
+  --red-text: #a40e26;
+  --purple-text: #8250df;
+
+  /* Derived surfaces, chrome and focus/selection rings */
+  --surface-2: #f6f8fa;
+  --surface-3: var(--bg-row);
+  --bg-surface: #f6f8fa;
+  --bg-hover: rgba(31, 35, 40, 0.05);
+  --skeleton: #d8dee4;
+  --notice-bg: rgba(9, 105, 218, 0.06);
+  --scrollbar-thumb: #c1c9d2;
+  --scrollbar-thumb-hover: #98a2ae;
+  --topbar-bg: linear-gradient(180deg, #ffffff, #f6f8fa);
+  --empty-host-bg: #eaeef2;
+  --tabbar-bg: #eaeef2;
+  --accent-hover: #0550ae;
+  --app-mark-bg: linear-gradient(145deg, var(--accent-strong), #0550ae);
+  --shadow: 0 16px 40px rgba(31, 35, 40, 0.18);
+
+  /* Commit graph lanes, guides and ref pills (read by GraphCanvas.tsx) */
+  --graph-0: #0969da;
+  --graph-1: #1a7f37;
+  --graph-2: #9a6700;
+  --graph-3: #8250df;
+  --graph-4: #087ea4;
+  --graph-5: #bf3989;
+  --graph-6: #bc4c00;
+  --graph-7: #57606a;
+  --graph-lane-guide: rgba(31, 35, 40, 0.1);
+  --graph-selected-ring: #0969da;
+  --graph-node-border: #ffffff;
+  --pill-head-bg: #cf222e;
+  --pill-head-border: #a40e26;
+  --pill-head-text: #a40e26;
+  --pill-localBranch-bg: #0969da;
+  --pill-localBranch-border: #0550ae;
+  --pill-localBranch-text: #0550ae;
+  --pill-remoteBranch-bg: #8250df;
+  --pill-remoteBranch-border: #6639ba;
+  --pill-remoteBranch-text: #6639ba;
+  --pill-tag-bg: #9a6700;
+  --pill-tag-border: #7d4e00;
+  --pill-tag-text: #7d4e00;
+}
+
 * { box-sizing: border-box; }
 
 html, body, #root { height: 100%; margin: 0; }
@@ -274,17 +444,20 @@ button, input, textarea, select { font: inherit; color: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: not-allowed; opacity: 0.45; }
 
-::selection { background: rgba(88, 166, 255, 0.32); }
+::selection { background: var(--selection-bg, rgba(88, 166, 255, 0.32)); }
 
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb {
-  background: #2a3543;
+  background: var(--scrollbar-thumb, #2a3543);
   border: 2px solid transparent;
   background-clip: padding-box;
   border-radius: 10px;
 }
-::-webkit-scrollbar-thumb:hover { background: #3b4a5e; background-clip: padding-box; }
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover, #3b4a5e);
+  background-clip: padding-box;
+}
 
 /* ---------- Shell ---------- */
 .app-shell {
@@ -306,7 +479,7 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
   display: flex;
   align-items: stretch;
   min-width: 0;
-  background: #0a0e13;
+  background: var(--tabbar-bg, #0a0e13);
   border-bottom: 1px solid var(--border);
 }
 .tabbar-scroll {
@@ -432,7 +605,7 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
   gap: 18px;
   padding: 0 16px;
   border-bottom: 1px solid var(--border);
-  background: linear-gradient(180deg, #121922, #0e131a);
+  background: var(--topbar-bg, linear-gradient(180deg, #121922, #0e131a));
 }
 
 .topbar-left,
@@ -445,7 +618,7 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
   width: 28px;
   height: 28px;
   border-radius: 7px;
-  background: linear-gradient(145deg, var(--accent-strong), #1d4f8a);
+  background: var(--app-mark-bg, linear-gradient(145deg, var(--accent-strong), #1d4f8a));
   color: #fff;
   font-size: 17px;
   box-shadow: inset 0 1px 0 rgba(255,255,255,0.18);
@@ -469,7 +642,7 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
   border-radius: 999px;
   border: 1px solid rgba(63, 185, 80, 0.35);
   background: var(--green-soft);
-  color: #8ee09a;
+  color: var(--green-text, #8ee09a);
   font-family: var(--mono);
   font-size: 11px;
   white-space: nowrap;
@@ -478,7 +651,7 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 .head-pill--detached {
   border-color: rgba(210, 153, 34, 0.4);
   background: var(--amber-soft);
-  color: #e5bd66;
+  color: var(--amber-text, #e5bd66);
 }
 .head-pill--empty {
   border-color: var(--border-strong);
@@ -715,10 +888,14 @@ input::placeholder, textarea::placeholder { color: var(--text-dim); }
   border-color: var(--accent);
   color: #fff;
 }
-.btn--primary:hover:not(:disabled) { background: #3d92e8; }
+.btn--primary:hover:not(:disabled) { background: var(--accent-hover, #3d92e8); }
 .btn--ghost { background: transparent; }
 .btn--icon { width: 30px; height: 30px; padding: 0; border-radius: 50%; font-weight: 700; }
-.btn--danger { border-color: rgba(248, 81, 73, 0.5); color: #ff9b95; }
+/* GIT-99: compact desktop-only theme cycle button. */
+.theme-switcher { display: inline-grid; place-items: center; color: var(--text-muted); }
+.theme-switcher:hover, .theme-switcher:focus-visible { color: var(--text); }
+.theme-switcher-icon { display: block; }
+.btn--danger { border-color: rgba(248, 81, 73, 0.5); color: var(--red-text, #ff9b95); }
 .btn--danger:hover:not(:disabled) { background: var(--red-soft); border-color: var(--red); }
 .btn--small { padding: 3px 8px; font-size: 11px; }
 
@@ -1016,6 +1193,26 @@ body.is-resizing * {
 .ref-badge--open { color: var(--green); background: var(--green-soft); }
 .ref-badge--locked { color: var(--amber); background: var(--amber-soft); }
 .ref-badge--missing { color: var(--red); background: var(--red-soft); }
+/* GIT-95: submodule OIDs and colour-coded status badges reuse the same
+   semantic tokens as worktree badges, so both host themes stay legible. */
+.ref-badge--oid { color: var(--text-dim); background: var(--bg-row); font-family: var(--mono); }
+.submodule-status { font-weight: 600; }
+.submodule-status--clean { color: var(--green); background: var(--green-soft); }
+.submodule-status--modified { color: var(--amber); background: var(--amber-soft); }
+.submodule-status--uninitialized { color: var(--text-muted); background: var(--bg-row); }
+.submodule-status--conflicted { color: var(--red); background: var(--red-soft); }
+.submodule-spinner {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 4px;
+  vertical-align: -1px;
+  border: 2px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: submodule-spin .7s linear infinite;
+}
+@keyframes submodule-spin { to { transform: rotate(360deg); } }
 /* GIT-72: stash selectors stay monospaced and visually distinct from branches. */
 .ref-badge--stash { color: var(--purple, #d2a8ff); background: var(--purple-soft, rgba(163, 113, 247, 0.22)); flex: 0 0 auto; }
 
@@ -1040,6 +1237,10 @@ body.is-resizing * {
  * including while the row has focus; hover/focus styling comes from the shared
  * .row-action rules above. */
 .staging-row .row-actions { opacity: 1; }
+/* GIT-97: the "Ignore…" items are plain inline-styled buttons, so give them
+ * the same hover/keyboard affordance as the shared context-menu items. */
+.ignore-menu__item:hover { background: var(--bg-row-hover); }
+.ignore-menu__item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 .context-menu {
   position: fixed;
@@ -1077,7 +1278,7 @@ body.is-resizing * {
   font-size: 12px;
 }
 .context-item:hover { background: var(--bg-row-hover); }
-.context-item--danger { color: #ff9b95; }
+.context-item--danger { color: var(--red-text, #ff9b95); }
 .context-item--danger:hover { background: var(--red-soft); }
 .context-item:disabled { color: var(--text-faint); cursor: not-allowed; }
 .context-item:disabled:hover { background: transparent; }
@@ -1147,10 +1348,10 @@ body.is-resizing * {
   font-size: 10px;
   white-space: nowrap;
 }
-.decoration--head, .decoration-head { color: #8ee09a; background: var(--green-soft); }
+.decoration--head, .decoration-head { color: var(--green-text, #8ee09a); background: var(--green-soft); }
 .decoration--local-branch, .decoration-branch { color: var(--accent); background: var(--accent-soft); }
 .decoration--remote-branch, .decoration-remote { color: var(--cyan); background: var(--cyan-soft); }
-.decoration--tag, .decoration-tag { color: #d2a8ff; background: var(--purple-soft); }
+.decoration--tag, .decoration-tag { color: var(--purple-text, #d2a8ff); background: var(--purple-soft); }
 
 /* ---------- Detail pane ---------- */
 .pane-tabs {
@@ -1260,8 +1461,8 @@ body.is-resizing * {
 .diff-hunk-header,
 .diff-hunk-title {
   padding: 4px 10px;
-  background: rgba(88, 166, 255, 0.07);
-  color: #8ab6e8;
+  background: var(--notice-bg);
+  color: var(--accent);
   font-size: 11px;
   border-bottom: 1px solid var(--border);
 }
@@ -1373,17 +1574,17 @@ body.is-resizing * {
 
 .diff-line--addition, .diff-line.addition, .diff-line.add, .diff-line--add, .line-add {
   background: var(--green-soft);
-  color: #b9f0c3;
+  color: var(--diff-add-text, #b9f0c3);
   box-shadow: inset 2px 0 0 var(--green);
 }
 .diff-line--deletion, .diff-line.deletion, .diff-line.del, .diff-line--del, .line-del {
   background: var(--red-soft);
-  color: #ffbeb9;
+  color: var(--diff-del-text, #ffbeb9);
   box-shadow: inset 2px 0 0 var(--red);
 }
 .diff-line--context, .diff-line.context, .diff-line.ctx { color: var(--text-muted); }
-.diff-line--addition .diff-gutter, .diff-line.add .diff-gutter { color: #5fbf70; }
-.diff-line--deletion .diff-gutter, .diff-line.del .diff-gutter { color: #d97a73; }
+.diff-line--addition .diff-gutter, .diff-line.add .diff-gutter { color: var(--diff-add-gutter, #5fbf70); }
+.diff-line--deletion .diff-gutter, .diff-line.del .diff-gutter { color: var(--diff-del-gutter, #d97a73); }
 .diff-notice, .diff-empty, .diff-placeholder { padding: 12px; color: var(--text-dim); font-size: 11px; }
 .diff-loading { padding: 18px; color: var(--text-muted); text-align: center; }
 
@@ -1404,11 +1605,11 @@ body.is-resizing * {
 .badge-a, .status-added, [data-status="added"] .status-badge { color: var(--green); background: var(--green-soft); }
 .badge-m, .status-modified, [data-status="modified"] .status-badge { color: var(--amber); background: var(--amber-soft); }
 .badge-d, .status-deleted, [data-status="deleted"] .status-badge { color: var(--red); background: var(--red-soft); }
-.badge-r, .status-renamed, [data-status="renamed"] .status-badge { color: #d2a8ff; background: var(--purple-soft); }
+.badge-r, .status-renamed, [data-status="renamed"] .status-badge { color: var(--purple-text, #d2a8ff); background: var(--purple-soft); }
 .badge-c, .status-copied, [data-status="copied"] .status-badge { color: var(--cyan); background: var(--cyan-soft); }
 .badge-u, .status-untracked, [data-status="untracked"] .status-badge { color: var(--cyan); background: var(--cyan-soft); }
-.badge-t, .status-type-changed, [data-status="typeChanged"] .status-badge { color: #ff9f43; background: rgba(255,159,67,0.14); }
-.badge-x, .status-conflict, [data-status="conflict"] .status-badge { color: #ff9b95; background: var(--red-soft); }
+.badge-t, .status-type-changed, [data-status="typeChanged"] .status-badge { color: var(--amber-solid-text, #ff9f43); background: var(--amber-soft); }
+.badge-x, .status-conflict, [data-status="conflict"] .status-badge { color: var(--red-text, #ff9b95); background: var(--red-soft); }
 
 /* ---------- Staging + composer ---------- */
 .staging-panel, .staging-area { display: flex; flex-direction: column; min-height: 0; }
@@ -1459,7 +1660,7 @@ body.is-resizing * {
   align-items: center;
   justify-content: center;
   min-height: 0;
-  background: radial-gradient(circle at 50% 40%, #121a24 0%, var(--bg) 65%);
+  background: radial-gradient(circle at 50% 40%, var(--empty-host-bg, #121a24) 0%, var(--bg) 65%);
 }
 .empty-state {
   max-width: 460px;
@@ -1626,7 +1827,7 @@ body.is-resizing * {
   padding: 8px 10px;
   border: 1px solid rgba(248, 81, 73, 0.5);
   border-radius: 6px;
-  color: #ff9b95;
+  color: var(--red-text, #ff9b95);
   font-size: 12px;
   line-height: 1.5;
 }
@@ -1975,7 +2176,7 @@ body.is-resizing * {
 .file-history-date { margin-left: auto; flex: 0 0 auto; font-family: var(--mono); }
 .file-history-rename {
   margin-left: 24px;
-  color: #79c0ff;
+  color: var(--accent, #79c0ff);
   font-family: var(--mono);
   font-size: 10px;
 }
@@ -2123,11 +2324,11 @@ body.is-resizing * {
   text-transform: uppercase;
   letter-spacing: 0.02em;
 }
-.reflog-action--reset { background: rgba(248, 81, 73, 0.18); color: #ff9b95; }
-.reflog-action--rebase { background: rgba(163, 113, 247, 0.18); color: #d2a8ff; }
-.reflog-action--commit { background: rgba(63, 185, 80, 0.18); color: #7ee787; }
-.reflog-action--checkout { background: rgba(88, 166, 255, 0.18); color: #79c0ff; }
-.reflog-action--amend { background: rgba(210, 153, 34, 0.18); color: #e3b341; }
+.reflog-action--reset { background: var(--red-soft); color: var(--red-text, #ff9b95); }
+.reflog-action--rebase { background: var(--purple-soft); color: var(--purple-text, #d2a8ff); }
+.reflog-action--commit { background: var(--green-soft); color: var(--green-solid-text, #7ee787); }
+.reflog-action--checkout { background: var(--accent-soft); color: var(--accent); }
+.reflog-action--amend { background: var(--amber-soft); color: var(--amber-solid-text, #e3b341); }
 .reflog-action--other { background: var(--bg); color: var(--text-dim); }
 .reflog-subject {
   overflow: hidden;
@@ -2393,7 +2594,7 @@ body.is-resizing * {
   font-size: 12px;
   line-height: 1.4;
 }
-.rebase-banner--error { border: 1px solid rgba(248, 81, 73, 0.5); color: #ff9b95; }
+.rebase-banner--error { border: 1px solid rgba(248, 81, 73, 0.5); color: var(--red-text, #ff9b95); }
 .rebase-banner--confirm { border: 1px solid var(--amber); color: var(--amber); }
 .rebase-banner span { flex: 1 1 auto; }
 
@@ -2776,9 +2977,9 @@ body.is-resizing * {
   white-space: nowrap;
 }
 .diff-option-pill.is-active {
-  background: rgba(88, 166, 255, 0.18);
-  border-color: #58a6ff;
-  color: #79c0ff;
+  background: var(--accent-soft, rgba(88, 166, 255, 0.18));
+  border-color: var(--accent, #58a6ff);
+  color: var(--accent, #79c0ff);
 }
 .diff-option-pill:disabled { opacity: 0.45; cursor: not-allowed; }
 .diff-option-context {
@@ -2816,7 +3017,7 @@ body.is-resizing * {
   color: var(--text-muted, #8b949e);
 }
 .full-file-path { color: var(--text, #c9d1d9); }
-.full-file-truncated { color: #e3b341; }
+.full-file-truncated { color: var(--amber, #e3b341); }
 .full-file-code { margin: 0; padding: 6px 0; }
 .full-file-line { display: flex; min-height: 18px; line-height: 18px; }
 .full-file-line-number {

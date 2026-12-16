@@ -23,10 +23,11 @@ use serde::Serialize;
 use serde_json::Value;
 
 use git_core::{
-    add_remote, fetch_repo, list_remotes, remove_remote, root_and_fingerprint, set_branch_upstream,
-    set_remote_url, BranchOptions, CommitOptions, ConflictResolution, CreateWorktreeOptions,
-    DiffOptions, GitError, GitErrorKind, GitRepo, HistoryOptions, PatchTarget, PullStrategy,
-    PushOptions, RebasePlanEntry, RepoWatcher, ResetMode, Result, SnapshotOptions, WatcherState,
+    add_remote, fetch_repo, list_remotes, list_submodules, remove_remote, root_and_fingerprint,
+    set_branch_upstream, set_remote_url, update_submodules, BranchOptions, CommitOptions,
+    ConflictResolution, CreateWorktreeOptions, DiffOptions, GitError, GitErrorKind, GitRepo,
+    HistoryOptions, PatchTarget, PullStrategy, PushOptions, RebasePlanEntry, RepoWatcher, ResetMode,
+    Result, SnapshotOptions, WatcherState,
 };
 
 /// Removes an id from the in-flight set when a worker finishes (or panics), so
@@ -947,6 +948,18 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             })?;
             to_value(status)
         }
+        // GIT-97: append one rule to .gitignore. The watcher baseline is refreshed
+        // in the blocking pool so the ignored file leaves Untracked immediately.
+        "add_to_gitignore" => {
+            let path = param_string(params, "path")?;
+            let pattern = param_string(params, "pattern")?;
+            let result = blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let result = git_core::add_to_gitignore(repo.root(), &pattern)?;
+                Ok((repo.root().to_path_buf(), result))
+            })?;
+            to_value(result)
+        }
         // GIT-69: restore tracked work-tree edits and delete untracked entries,
         // both from explicit path lists. Same status-only return as staging.
         "discard_files" => {
@@ -1081,6 +1094,32 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
                 Ok((repo.root().to_path_buf(), ()))
             })?;
             to_value(())
+        }
+        // GIT-95: listing is read-only, so no watcher baseline is refreshed.
+        // A repository without .gitmodules returns [] without spawning git.
+        "list_submodules" => {
+            let path = param_string(params, "path")?;
+            to_value(list_submodules(GitRepo::open(&path)?.root())?)
+        }
+        // GIT-95: the optional path is validated against .gitmodules in the
+        // core and passed after `--`; the mutation refreshes the watcher on
+        // this host just like the Tauri command does.
+        "update_submodules" => {
+            let path = param_string(params, "path")?;
+            let submodule_path = param_opt_value::<String>(params, "submodulePath")?;
+            let init = param_bool(params, "init")?;
+            let recursive = param_bool(params, "recursive")?;
+            let output = blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let output = update_submodules(
+                    repo.root(),
+                    submodule_path.clone(),
+                    init,
+                    recursive,
+                )?;
+                Ok((repo.root().to_path_buf(), output))
+            })?;
+            to_value(output)
         }
         "stash_apply" | "stash_pop" | "stash_drop" => {
             let path = param_string(params, "path")?;
