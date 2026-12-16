@@ -146,6 +146,9 @@ pub fn run() {
             commands::update_submodules,
             commands::get_command_log,
             commands::clear_command_log,
+            commands::get_repo_commit_config,
+            commands::set_repo_identity,
+            commands::get_commit_signature,
         ])
         .run(tauri::generate_context!())
         .expect("error while running the Git client application");

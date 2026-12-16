@@ -6,13 +6,19 @@
 //! ambiguous ref/path name. All of them mutate refs and/or the work tree; the
 //! hosts call them through `blocking_with_clean` and refresh the UI once.
 
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use std::process::Output;
 
 use crate::error::{GitError, GitErrorKind, Result};
-use crate::model::{CommitOptions, CommitSummary, ResetMode, TagDetails};
+use crate::model::{CommitOptions, CommitSummary, RepoCommitConfig, ResetMode, TagDetails};
 use crate::util::{run_git, run_git_checked, run_git_no_editor, run_git_stdin};
 use crate::GitRepo;
+
+/// GIT-98: never read more than 64 KiB from a `commit.template` file. It is
+/// plain text only — nothing inside it is ever executed or expanded by us.
+const MAX_TEMPLATE_BYTES: u64 = 64 * 1024;
 
 impl GitRepo {
     /// Validate the composer input, create a commit (honouring Git hooks) and
@@ -370,6 +376,108 @@ impl GitRepo {
         run_git_no_editor(self.root(), ["commit", fixup.as_str()])?;
         resolve_commit(self, "HEAD")
     }
+}
+
+// --- GIT-98: commit authoring configuration ---------------------------------
+
+/// Read one `git config` value. A missing key exits 1, which is a normal
+/// "unset" answer rather than an error; unreadable/invalid output is also
+/// treated as unset so callers can offer a sane default.
+fn config_value(root: &Path, args: &[&str]) -> Option<String> {
+    let output = run_git_checked(root, args).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!value.is_empty()).then_some(value)
+}
+
+/// Whether `key` is overridden in the repository's *local* config, even when
+/// its value is empty (an empty local value intentionally masks a global one).
+fn local_config_present(root: &Path, key: &str) -> bool {
+    run_git_checked(root, ["config", "--local", "--get", key])
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+/// Read a configured template as plain text, capped at [`MAX_TEMPLATE_BYTES`].
+/// Missing or unreadable files degrade to `None` instead of failing the whole
+/// config lookup; invalid UTF-8 bytes are replaced lossily. Only regular files
+/// are read — a FIFO would otherwise block `read_to_end` forever.
+fn read_template(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(MAX_TEMPLATE_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// GIT-98: effective commit-authoring settings for one repository. Free-function
+/// form (like `get_reflog`) so both hosts can call it without a `GitRepo` handle.
+pub fn get_repo_commit_config(repo_path: &Path) -> Result<RepoCommitConfig> {
+    let root = GitRepo::open(repo_path)?.root().to_path_buf();
+    // `--path` expands `~` and resolves relative paths against the repo root.
+    let template_path = config_value(&root, &["config", "--path", "commit.template"]);
+
+    Ok(RepoCommitConfig {
+        user_name: config_value(&root, &["config", "--get", "user.name"]),
+        user_email: config_value(&root, &["config", "--get", "user.email"]),
+        is_local_identity: local_config_present(&root, "user.name")
+            || local_config_present(&root, "user.email"),
+        commit_template: template_path.and_then(|raw| {
+            // A relative template path is relative to the repository, not to
+            // the process CWD of the git child we spawned with `-C`.
+            let path = Path::new(&raw);
+            let resolved = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                root.join(path)
+            };
+            read_template(&resolved)
+        }),
+        gpg_sign_enabled: config_value(&root, &["config", "--bool", "commit.gpgsign"])
+            .is_some_and(|value| value.eq_ignore_ascii_case("true")),
+    })
+}
+
+/// Reject blank identities and anything that could inject extra config lines
+/// or confuse a log message. Returns the trimmed value that will be stored.
+fn validate_identity(value: &str, field: &str) -> Result<String> {
+    // `is_control` also covers '\n', '\r' and '\0', so no control byte can
+    // smuggle an extra config line into the value we pass to git.
+    if value.chars().any(char::is_control) {
+        return Err(GitError::new(
+            GitErrorKind::Other,
+            format!("Git {field} must not contain line breaks, NUL bytes or other control characters."),
+        ));
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(GitError::new(
+            GitErrorKind::Other,
+            format!("Enter a Git {field} before saving the local identity."),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// GIT-98: write `user.name` / `user.email` to the repository-local config.
+/// Only validated single-line values reach git, never the raw UI string.
+pub fn set_repo_identity(repo_path: &Path, name: &str, email: &str) -> Result<()> {
+    let name = validate_identity(name, "name")?;
+    let email = validate_identity(email, "email")?;
+    let root = GitRepo::open(repo_path)?.root().to_path_buf();
+    // `--` ends git config's option parsing: a validated value that happens to
+    // start with a dash (e.g. "--unset") must be stored literally, not treated
+    // as another config option.
+    run_git(&root, ["config", "--local", "--", "user.name", name.as_str()])?;
+    run_git(&root, ["config", "--local", "--", "user.email", email.as_str()])?;
+    Ok(())
 }
 
 /// `git diff --cached --quiet` exits 0 when the index matches HEAD, 1 when
@@ -1491,5 +1599,101 @@ mod tests {
         assert_eq!(err.kind, GitErrorKind::NothingToCommit);
         assert!(err.message.to_lowercase().contains("stage"));
         assert_eq!(t.git(&["rev-parse", "HEAD"]), first.hash);
+    }
+
+    // ---- GIT-98: identity, commit.template and gpgsign ---------------------
+
+    #[test]
+    fn set_repo_identity_updates_local_config_and_is_read_back() {
+        let t = TestRepo::new();
+        set_repo_identity(&t.dir, "  Ada Lovelace  ", "ada@example.com").expect("save identity");
+
+        assert_eq!(t.git(&["config", "--local", "user.name"]), "Ada Lovelace");
+        assert_eq!(t.git(&["config", "--local", "user.email"]), "ada@example.com");
+
+        let config = get_repo_commit_config(&t.dir).expect("config");
+        assert_eq!(config.user_name.as_deref(), Some("Ada Lovelace"));
+        assert_eq!(config.user_email.as_deref(), Some("ada@example.com"));
+        assert!(config.is_local_identity, "identity was written locally");
+        assert_eq!(config.commit_template, None);
+        assert!(!config.gpg_sign_enabled);
+    }
+
+    #[test]
+    fn set_repo_identity_rejects_blank_and_multiline_values() {
+        let t = TestRepo::new();
+        let before = t.git(&["config", "--local", "user.name"]);
+        for (name, email) in [
+            ("   ", "ada@example.com"),
+            ("Ada", "  "),
+            ("Ada\nBash", "ada@example.com"),
+            ("Ada", "ada@example.com\r\nnext"),
+            ("Ada\0", "ada@example.com"),
+            ("Ada\u{1b}", "ada@example.com"),
+        ] {
+            let err = set_repo_identity(&t.dir, name, email).expect_err("invalid identity");
+            assert_eq!(err.kind, GitErrorKind::Other);
+        }
+        assert_eq!(t.git(&["config", "--local", "user.name"]), before);
+    }
+
+    #[test]
+    fn set_repo_identity_stores_leading_dash_values_literally() {
+        let t = TestRepo::new();
+        // Without `--`, git config parses these as its own options (`--unset`
+        // would remove the key) instead of as the values to write.
+        set_repo_identity(&t.dir, "--unset", "-ada@example.com").expect("save identity");
+
+        assert_eq!(t.git(&["config", "--local", "--get", "user.name"]), "--unset");
+        assert_eq!(
+            t.git(&["config", "--local", "--get", "user.email"]),
+            "-ada@example.com"
+        );
+        let config = get_repo_commit_config(&t.dir).expect("config");
+        assert_eq!(config.user_name.as_deref(), Some("--unset"));
+        assert_eq!(config.user_email.as_deref(), Some("-ada@example.com"));
+    }
+
+    #[test]
+    fn commit_template_is_read_when_configured_and_none_when_missing() {
+        let t = TestRepo::new();
+        let template = "Subject line\n\n# Please enter the commit message\nBody line\n";
+        t.write("commit-message.txt", template.as_bytes());
+        t.git(&["config", "commit.template", "commit-message.txt"]);
+
+        let config = get_repo_commit_config(&t.dir).expect("configured template");
+        assert_eq!(config.commit_template.as_deref(), Some(template));
+
+        // A configured-but-missing file is ignored gracefully.
+        t.git(&["config", "commit.template", "no-such-template.txt"]);
+        let missing = get_repo_commit_config(&t.dir).expect("missing template");
+        assert_eq!(missing.commit_template, None);
+
+        t.git(&["config", "--unset", "commit.template"]);
+        let unset = get_repo_commit_config(&t.dir).expect("unset template");
+        assert_eq!(unset.commit_template, None);
+    }
+
+    #[test]
+    fn commit_template_is_capped_at_64_kib() {
+        let t = TestRepo::new();
+        let content = "x".repeat(MAX_TEMPLATE_BYTES as usize + 512);
+        t.write("huge.txt", content.as_bytes());
+        t.git(&["config", "commit.template", "huge.txt"]);
+        let config = get_repo_commit_config(&t.dir).expect("capped template");
+        assert_eq!(
+            config.commit_template.expect("template").len(),
+            MAX_TEMPLATE_BYTES as usize
+        );
+    }
+
+    #[test]
+    fn commit_config_reads_gpgsign_bool() {
+        let t = TestRepo::new();
+        assert!(!get_repo_commit_config(&t.dir).expect("config").gpg_sign_enabled);
+        t.git(&["config", "commit.gpgsign", "true"]);
+        assert!(get_repo_commit_config(&t.dir).expect("config").gpg_sign_enabled);
+        t.git(&["config", "commit.gpgsign", "false"]);
+        assert!(!get_repo_commit_config(&t.dir).expect("config").gpg_sign_enabled);
     }
 }

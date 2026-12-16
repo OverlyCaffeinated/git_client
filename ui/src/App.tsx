@@ -23,6 +23,7 @@ import type {
   OperationOutcome,
   PullStrategy,
   RemoteInfo,
+  RepoCommitConfig,
   RepoSnapshot,
   ResetMode,
   SubmoduleInfo,
@@ -355,6 +356,14 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   // GIT-94: the command log console is closed by default so it adds no visual
   // clutter. Filters and fetched entries survive opening/closing the drawer.
+  // GIT-98: identity/template/gpgsign settings for the active repository.
+  // Tagged with its path so switching repos synchronously yields `null` on the
+  // first render instead of briefly handing the new repo the old repo's config.
+  const [commitConfigState, setCommitConfigState] = useState<{
+    path: string;
+    config: RepoCommitConfig;
+  } | null>(null);
+  const commitConfig = commitConfigState?.path === repoPath ? commitConfigState.config : null;
   const [commandLogOpen, setCommandLogOpen] = useState(false);
   const [commandLogEntries, setCommandLogEntries] = useState<GitCommandLogEntry[]>([]);
   const [commandLogLoading, setCommandLogLoading] = useState(false);
@@ -894,6 +903,35 @@ export default function App() {
     pushToast,
     diffOptions,
   ]);
+
+  /* ---------- Commit authoring config (GIT-98) ---------- */
+  // The composer needs the effective identity, commit.template and gpgsign
+  // flag. A request id prevents a slower repo's config from overwriting the
+  // active tab's settings after a tab switch.
+  const commitConfigRequestRef = useRef(0);
+  const refreshCommitConfig = useCallback(async () => {
+    // Invalidate any in-flight lookup first — even when there is no path — so
+    // a stale repo's response can never land on the active tab.
+    const request = ++commitConfigRequestRef.current;
+    const path = repoPath;
+    if (!path) {
+      setCommitConfigState(null);
+      return;
+    }
+    try {
+      const config = await api.getRepoCommitConfig(path);
+      if (request === commitConfigRequestRef.current) {
+        setCommitConfigState({ path, config });
+      }
+    } catch {
+      // Config is advisory: identity errors from commit() remain authoritative.
+      if (request === commitConfigRequestRef.current) setCommitConfigState(null);
+    }
+  }, [repoPath]);
+
+  useEffect(() => {
+    void refreshCommitConfig();
+  }, [refreshCommitConfig]);
 
   /* ---------- Git command log console (GIT-94) ---------- */
   // A sequence id keeps a slower, older fetch from overwriting the results of
@@ -3028,6 +3066,8 @@ export default function App() {
                     repoPath={repoPath}
                     headHash={headHash}
                     headCommit={headCommit}
+                    commitConfig={commitConfig}
+                    onIdentitySaved={() => void refreshCommitConfig()}
                     onCommit={handleCommit}
                   />
                   {effectiveSelection && (

@@ -1004,6 +1004,20 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             })?;
             to_value(status)
         }
+        // GIT-98: writing the local identity is a config mutation, so both
+        // hosts refresh WatcherState just like a commit does.
+        "set_repo_identity" => {
+            let path = param_string(params, "path")?;
+            let name = param_string(params, "name")?;
+            let email = param_string(params, "email")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let root = repo.root().to_path_buf();
+                git_core::set_repo_identity(&root, &name, &email)?;
+                Ok((root, ()))
+            })?;
+            to_value(())
+        }
         "commit" => {
             let path = param_string(params, "path")?;
             let opts = param_value::<CommitOptions>(params, "opts")?;
@@ -1121,6 +1135,17 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
                 Ok((repo.root().to_path_buf(), ()))
             })?;
             to_value(())
+        }
+        // GIT-98: config and signature lookups are read-only, so neither takes
+        // a watcher baseline (just like head_label and the command log).
+        "get_repo_commit_config" => {
+            let path = param_string(params, "path")?;
+            to_value(git_core::get_repo_commit_config(Path::new(&path))?)
+        }
+        "get_commit_signature" => {
+            let path = param_string(params, "path")?;
+            let oid = param_string(params, "oid")?;
+            to_value(git_core::get_commit_signature(Path::new(&path), &oid)?)
         }
         "head_label" => {
             let path = param_string(params, "path")?;

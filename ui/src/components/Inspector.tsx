@@ -4,9 +4,12 @@ import {
   getCommitDiff,
   getCommitFileDiff,
   getCommitFiles,
+  getCommitSignature,
   getTagDetails,
 } from '../api';
 import type {
+  CommitSignature,
+  CommitSignatureStatus,
   CommitSummary,
   FileDiff,
   FileDiffSummary,
@@ -52,6 +55,79 @@ const BADGE_COLORS: Record<string, { background: string; text: string }> = {
   T: { background: 'var(--amber-soft, rgba(210, 153, 34, 0.22))', text: 'var(--amber, #e3b341)' },
   X: { background: 'var(--red-soft, rgba(248, 81, 73, 0.3))', text: 'var(--red, #ffa198)' },
 };
+
+/**
+ * GIT-98: compact signature badge beside the commit author. Only `unsigned`
+ * (and an unrecognised future code) renders nothing. `good` shows Verified,
+ * `bad`/`revoked` show Bad signature, and every other `%G?` status — including
+ * `unknown` — shows Unverified, with a tooltip naming the signer/key id.
+ */
+export function signatureBadge(status: CommitSignatureStatus): {
+  label: string;
+  className: string;
+  glyph: string;
+} | null {
+  switch (status) {
+    case 'good':
+      return { label: 'Verified', className: 'signature-badge--good', glyph: '✓' };
+    case 'bad':
+    case 'revoked':
+      return { label: 'Bad signature', className: 'signature-badge--bad', glyph: '✕' };
+    case 'untrusted':
+    case 'no_key':
+    case 'expired_key':
+    case 'expired_sig':
+    case 'unknown':
+      return { label: 'Unverified', className: 'signature-badge--unverified', glyph: '!' };
+    default:
+      return null; // unsigned commits get no badge at all
+  }
+}
+
+export function signatureTooltip(signature: CommitSignature): string {
+  const signer = signature.signer?.trim() || 'unknown signer';
+  const key = signature.keyId?.trim() || 'unknown key';
+  return `Signature ${signature.status}: signed by ${signer} (key ${key})`;
+}
+
+export function SignatureBadge({
+  signature,
+}: {
+  signature: CommitSignature;
+}): React.ReactElement | null {
+  const badge = signatureBadge(signature.status);
+  if (!badge) return null;
+  return (
+    <span
+      className={`signature-badge ${badge.className}`}
+      data-signature-status={signature.status}
+      role="img"
+      aria-label={`Signature: ${badge.label}`}
+      title={signatureTooltip(signature)}
+    >
+      {badge.glyph} {badge.label}
+    </span>
+  );
+}
+
+/** The author line is exported so its badge states are unit-testable without a DOM. */
+export function CommitAuthor({
+  name,
+  email,
+  signature,
+}: {
+  name: string;
+  email: string;
+  signature: CommitSignature | null;
+}): React.ReactElement {
+  return (
+    <span className="commit-author">
+      {name || '—'}{' '}
+      <span style={{ color: 'var(--text-faint, #6e7681)' }}>&lt;{email || '—'}&gt;</span>
+      {signature && <SignatureBadge signature={signature} />}
+    </span>
+  );
+}
 
 function formatTime(value: unknown): string {
   const number = Number(value);
@@ -148,6 +224,28 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
   const [detail, setDetail] = React.useState<CommitSummary | null>(null);
   const [detailLoading, setDetailLoading] = React.useState(false);
   const [detailError, setDetailError] = React.useState<string | null>(null);
+
+  // GIT-98: signature verification is an on-demand read. A stale reply from a
+  // previous selection is dropped, and a failed lookup simply hides the badge
+  // (verification is informational, never a blocker for inspecting a commit).
+  const [signature, setSignature] = React.useState<CommitSignature | null>(null);
+  const signatureRequestRef = React.useRef(0);
+  React.useEffect(() => {
+    const request = ++signatureRequestRef.current;
+    setSignature(null);
+    const path = snapshot?.path;
+    if (!hash || !path) return;
+    getCommitSignature(path, hash)
+      .then((result) => {
+        if (request === signatureRequestRef.current) setSignature(result);
+      })
+      .catch(() => {
+        // A missing GPG agent or a rewritten commit must not break the panel.
+      });
+    return () => {
+      signatureRequestRef.current += 1;
+    };
+  }, [hash, snapshot?.path]);
 
   const [summaries, setSummaries] = React.useState<FileDiffSummary[]>([]);
   const [loading, setLoading] = React.useState(false);
@@ -602,7 +700,11 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
             >
               <dt style={{ color: 'var(--text-muted, #8b949e)' }}>Author</dt>
               <dd style={{ margin: 0, color: 'var(--text, #c9d1d9)' }}>
-                {displayCommit.authorName || '—'} <span style={{ color: 'var(--text-faint, #6e7681)' }}>&lt;{displayCommit.authorEmail || '—'}&gt;</span>
+                <CommitAuthor
+                  name={displayCommit.authorName}
+                  email={displayCommit.authorEmail}
+                  signature={signature}
+                />
                 <div style={{ color: 'var(--text-faint, #6e7681)', fontSize: 11 }}>
                   {formatTime(displayCommit.authorTime)}
                 </div>

@@ -957,6 +957,9 @@ for the decision and rationale.
 | `head_label` | `headLabel` | `path` | `string` |
 | `get_command_log` | `getCommandLog` | `repoPath` (optional), `limit` (optional) | `GitCommandLogEntry[]` |
 | `clear_command_log` | `clearCommandLog` | (none) | `void` |
+| `get_repo_commit_config` | `getRepoCommitConfig` | `path` | `RepoCommitConfig` |
+| `set_repo_identity` | `setRepoIdentity` | `path`, `name`, `email` | `void` |
+| `get_commit_signature` | `getCommitSignature` | `path`, `oid` | `CommitSignature` |
 
 GIT-64 adds a lightweight summary model and three lazy diff paths. The UI opens
 a commit with `getCommitFiles` (raw + numstat, no hunks), then loads each visible
@@ -1248,6 +1251,36 @@ The shared UI fetches all entries and filters "mutations only" and "current
 repo only" client-side; `CommandLogDrawer` is closed by default and refreshes
 while open after repo actions. Both hosts register the two commands in the
 registry above.
+### Commit signing, identity and message guides (GIT-98)
+
+`get_repo_commit_config(path)` returns the effective `user.name` / `user.email`
+(local override or global/system fallback), `isLocalIdentity` (either field is
+overridden in `--local` config), the UTF-8 content of `commit.template` read via
+`git config --path commit.template` (capped at 64 KiB, `null` when missing or
+unreadable — the file is never executed) and `gpgSignEnabled` from
+`git config --bool commit.gpgsign`. The free function lives in
+`git-core/src/commit.rs` and is re-exported by `lib.rs` alongside
+`set_repo_identity(path, name, email)`.
+
+`set_repo_identity` trims both fields, rejects blank values and any newline or
+NUL, then writes only `git config --local user.name` / `user.email`. It is a
+config mutation, so **both** hosts refresh `WatcherState` through
+`blocking_with_clean`. The UI's identity pill opens an Edit Local Identity
+popover that calls this command.
+
+`get_commit_signature(path, oid)` validates/resolves the OID and runs
+`git log -1 --format=%G?%x00%GS%x00%GK <oid>` with `GIT_TERMINAL_PROMPT=0`, so a
+missing GPG agent or keyserver never blocks the webview. The `%G?` code maps to
+`good` (`G`), `bad` (`B`), `untrusted` (`U`), `expired_key` (`X`),
+`expired_sig` (`Y`), `revoked` (`R`), `no_key` (`E`), `unsigned` (`N`) (and
+`unknown` for future codes); `%GS`/`%GK` become nullable `signer`/`keyId`. The
+free function lives in `git-core/src/history.rs`. The Inspector renders a
+signature badge next to the author unless the status is `unsigned`.
+
+The UI also renders a 50-character subject counter (amber above 50, red above
+72), a subtle 72-column guide in the monospace body textarea, and a Load
+Template action (with one-time auto-prefill for an empty, non-amend composer).
+
 ### Submodule status & update actions (GIT-95)
 
 `list_submodules(path)` and `update_submodules(path, submodulePath?, init,
