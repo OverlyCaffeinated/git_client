@@ -1,8 +1,21 @@
 import * as React from 'react';
-import { getCommitDetail, getCommitDiff, getCommitFileDiff, getCommitFiles } from '../api';
-import type { CommitSummary, FileDiff, FileDiffSummary, RepoSnapshot } from '../types';
+import {
+  getCommitDetail,
+  getCommitDiff,
+  getCommitFileDiff,
+  getCommitFiles,
+  getTagDetails,
+} from '../api';
+import type {
+  CommitSummary,
+  FileDiff,
+  FileDiffSummary,
+  RepoSnapshot,
+  TagDetails,
+} from '../types';
 import { DiffView, statusBadge } from './DiffView';
 import { apiDiffOptions, useDiffOptions } from './diffOptions';
+import { TagDetailsCard } from './TagDetailsCard';
 
 export interface InspectorProps {
   snapshot: RepoSnapshot;
@@ -18,6 +31,12 @@ export interface InspectorProps {
   onFileHistory?: (filePath: string) => void;
   /** GIT-87: open blame for one changed file at this commit's OID. */
   onBlame?: (filePath: string, rev: string) => void;
+  /** GIT-92: tag clicked in the Sidebar; auto-expands that tag's details. */
+  selectedTagName?: string | null;
+  /** Increments on every tag navigation so re-clicking the same tag re-expands it. */
+  tagNavKey?: number;
+  /** GIT-92: delete shortcut in the tag card (App still asks for confirmation). */
+  onDeleteTag?: (name: string) => void;
 }
 
 /* Semantic tokens with the dark desktop palette as fallbacks: in a VS Code
@@ -100,11 +119,28 @@ function placeholderFile(summary: FileDiffSummary): FileDiff {
  * only the selected file's patch is fetched, and cached by `${hash}:${path}`.
  */
 export const Inspector = (props: InspectorProps): React.ReactElement => {
-  const { snapshot, hash, onSelect, onExpandDiff, onFileHistory, onBlame } = props;
+  const {
+    snapshot,
+    hash,
+    onSelect,
+    onExpandDiff,
+    onFileHistory,
+    onBlame,
+    selectedTagName,
+    tagNavKey = 0,
+    onDeleteTag,
+  } = props;
 
   const commit = React.useMemo(
     () => (hash ? (snapshot?.commits ?? []).find((entry) => entry.hash === hash) ?? null : null),
     [hash, snapshot],
+  );
+
+  // A commit's tags come from the snapshot index (lightweight and annotated
+  // alike), so the pills need no extra IPC round trip.
+  const tagsForCommit = React.useMemo(
+    () => (snapshot?.tags ?? []).filter((tag) => tag.targetHash === hash),
+    [snapshot?.tags, hash],
   );
 
   // A sidebar ref or parent link can point outside the loaded page. Those
@@ -124,6 +160,14 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
   const [allLoading, setAllLoading] = React.useState(false);
   const [allError, setAllError] = React.useState<string | null>(null);
   const [copied, setCopied] = React.useState(false);
+
+  // GIT-92: tag details are loaded on demand. A tag pill click or a Sidebar
+  // tag navigation expands the annotated-tag card for the selected commit.
+  const [activeTagName, setActiveTagName] = React.useState<string | null>(null);
+  const [tagDetails, setTagDetails] = React.useState<TagDetails | null>(null);
+  const [tagDetailsLoading, setTagDetailsLoading] = React.useState(false);
+  const [tagDetailsError, setTagDetailsError] = React.useState<string | null>(null);
+  const tagRequestRef = React.useRef(0);
 
   // Patches survive hash switches within this mount: `${hash}:${path}` is the
   // cache key, so returning to a previously viewed file needs no IPC call.
@@ -152,6 +196,51 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
     setSelectedFile(null);
     setCopied(false);
   }, [hash]);
+
+  React.useEffect(() => {
+    // Navigating from a Sidebar tag carries the tag name; a plain commit click
+    // clears any card that belonged to the previous selection.
+    setActiveTagName(selectedTagName ?? null);
+  }, [hash, selectedTagName, tagNavKey]);
+
+  // A tag deleted from the Sidebar, the card itself or another client can
+  // disappear from the snapshot while its card is still expanded. Close the
+  // stale card instead of leaving a dead "Delete tag" action mounted.
+  React.useEffect(() => {
+    if (activeTagName && !(snapshot?.tags ?? []).some((tag) => tag.name === activeTagName)) {
+      setActiveTagName(null);
+    }
+  }, [activeTagName, snapshot?.tags]);
+
+  // GIT-92: load full details for the active tag. Stale replies from a
+  // different tag/repository are dropped by the request id.
+  React.useEffect(() => {
+    const requestId = ++tagRequestRef.current;
+    const invalidate = () => {
+      tagRequestRef.current += 1;
+    };
+    const path = snapshot?.path;
+    setTagDetails(null);
+    setTagDetailsError(null);
+    if (!activeTagName || !path) {
+      setTagDetailsLoading(false);
+      return invalidate;
+    }
+    setTagDetailsLoading(true);
+    getTagDetails(path, activeTagName)
+      .then((result) => {
+        if (requestId !== tagRequestRef.current) return;
+        setTagDetails(result);
+        setTagDetailsLoading(false);
+      })
+      .catch((reason: unknown) => {
+        if (requestId !== tagRequestRef.current) return;
+        setTagDetails(null);
+        setTagDetailsError(formatError(reason));
+        setTagDetailsLoading(false);
+      });
+    return invalidate;
+  }, [activeTagName, snapshot?.path]);
 
   // A different repository can reuse commit hashes; its patches must not be
   // served from the previous repository's cache.
@@ -422,6 +511,63 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
           </button>
         </div>
       </section>
+
+      {/* GIT-92: a tag clicked in the Sidebar (or a pill below) expands its
+          full details right at the top of the Inspector. */}
+      {activeTagName && (
+        <section style={{ marginBottom: 8 }} aria-label="Tag details">
+          {tagDetails && tagDetails.name === activeTagName ? (
+            <TagDetailsCard details={tagDetails} onDelete={onDeleteTag} />
+          ) : tagDetailsError ? (
+            <div
+              role="alert"
+              style={{ fontSize: 12, color: 'var(--red, #ff7b72)', marginBottom: 18 }}
+            >
+              Could not load tag details: {tagDetailsError}
+            </div>
+          ) : (
+            <div style={{ fontSize: 12, color: 'var(--text-muted, #8b949e)', marginBottom: 18 }}>
+              {tagDetailsLoading ? 'Loading tag details…' : 'Tag details are unavailable.'}
+            </div>
+          )}
+        </section>
+      )}
+
+      {tagsForCommit.length > 0 && (
+        <section style={{ marginBottom: 18 }} aria-label="Tags on this commit">
+          <h3 style={SECTION_TITLE_STYLE}>Tags</h3>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {tagsForCommit.map((tag) => (
+              <button
+                key={tag.name}
+                type="button"
+                className={`tag-pill${activeTagName === tag.name ? ' tag-pill--active' : ''}`}
+                title={
+                  tag.annotated
+                    ? `Annotated tag ${tag.name} — click to inspect its details`
+                    : `Lightweight tag ${tag.name} — click to inspect`
+                }
+                onClick={() => setActiveTagName((prev) => (prev === tag.name ? null : tag.name))}
+                style={{
+                  background:
+                    activeTagName === tag.name
+                      ? 'var(--accent-soft, rgba(88, 166, 255, 0.22))'
+                      : 'var(--button-bg, #21262d)',
+                  color: 'var(--accent, #79c0ff)',
+                  border: '1px solid var(--border, #30363d)',
+                  borderRadius: 12,
+                  padding: '3px 10px',
+                  fontSize: 11,
+                  cursor: 'pointer',
+                }}
+              >
+                ◆ {tag.name}
+                {tag.annotated && <span className="tag-pill-annotated"> (annotated)</span>}
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
 
       {displayCommit && (
         <>

@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::Output;
 
 use crate::error::{GitError, GitErrorKind, Result};
-use crate::model::{CommitOptions, CommitSummary, ResetMode};
+use crate::model::{CommitOptions, CommitSummary, ResetMode, TagDetails};
 use crate::util::{run_git, run_git_checked, run_git_no_editor, run_git_stdin};
 use crate::GitRepo;
 
@@ -121,6 +121,109 @@ impl GitRepo {
             }
         }
         Ok(())
+    }
+
+    /// GIT-92: delete one local tag. The name passes the same ref-format guard
+    /// as `create_tag` (so a leading dash can never become a git option), and
+    /// an exact-ref check gives a friendly error before `git tag -d` runs.
+    /// This never touches remotes — remote tag deletion is a separate feature.
+    pub fn delete_tag(&self, name: &str) -> Result<()> {
+        let root = self.root();
+        validate_tag_name(root, name)?;
+        let full_ref = format!("refs/tags/{name}");
+        if !tag_exists(root, &full_ref) {
+            return Err(GitError::new(
+                GitErrorKind::BranchNotFound,
+                format!("Tag '{name}' no longer exists."),
+            ));
+        }
+        // `--` keeps a validated but unusual name from being read as a flag.
+        run_git(root, ["tag", "-d", "--", name])?;
+        Ok(())
+    }
+
+    /// GIT-92: inspect one local tag without checking it out. A single
+    /// `for-each-ref` call distinguishes lightweight from annotated tags and
+    /// carries the peeled OID, tagger identity/date and the complete tag body.
+    /// Tags on non-commit objects are reported as-is instead of being peeled
+    /// into a commit that does not exist.
+    pub fn get_tag_details(&self, name: &str) -> Result<TagDetails> {
+        let root = self.root();
+        validate_tag_name(root, name)?;
+        let full_ref = format!("refs/tags/{name}");
+        if !tag_exists(root, &full_ref) {
+            return Err(GitError::new(
+                GitErrorKind::BranchNotFound,
+                format!("Tag '{name}' no longer exists."),
+            ));
+        }
+
+        // 0x1f separates fields, 0x1e terminates a ref record (`for-each-ref`
+        // uses `%1f`/`%1e`, not the `%xNN` spelling of `git log`). Both bytes
+        // are rejected in a ref name by check-ref-format, so parsing stays
+        // unambiguous even when the annotated tag message spans many lines.
+        let format = concat!(
+            "%(refname)%1f%(objecttype)%1f%(objectname)%1f",
+            "%(*objecttype)%1f%(*objectname)%1f%(taggername)%1f",
+            "%(taggeremail)%1f%(taggerdate:iso-strict)%1f%(contents)%1e",
+        );
+        let format_arg = format!("--format={format}");
+        // `--` keeps the validated ref pattern from being read as an option.
+        let output = run_git(root, [
+            "for-each-ref",
+            format_arg.as_str(),
+            "--",
+            full_ref.as_str(),
+        ])?;
+        let raw = String::from_utf8_lossy(&output.stdout);
+
+        // `for-each-ref` appends one newline after each formatted record;
+        // `%(contents)` itself may contain newlines. Drop exactly that one
+        // terminator so the tag body keeps its own trailing newline.
+        let record = raw
+            .split('\x1e')
+            .map(|part| part.strip_suffix('\n').unwrap_or(part))
+            .map(|part| part.strip_suffix('\r').unwrap_or(part))
+            .find(|part| part.split('\x1f').next() == Some(full_ref.as_str()))
+            .ok_or_else(|| {
+                GitError::new(
+                    GitErrorKind::BranchNotFound,
+                    format!("Tag '{name}' no longer exists."),
+                )
+            })?;
+
+        let mut fields = record.splitn(9, '\x1f');
+        let _refname = fields.next();
+        let object_type = fields.next().unwrap_or("");
+        let object_oid = fields.next().unwrap_or("");
+        let _peeled_type = fields.next().unwrap_or("");
+        let peeled_oid = fields.next().unwrap_or("");
+        let tagger_name = fields.next().unwrap_or("");
+        let tagger_email = fields.next().unwrap_or("");
+        let tagger_date = fields.next().unwrap_or("");
+        let contents = fields.next().unwrap_or("");
+
+        let is_annotated = object_type == "tag";
+        let target_oid = if peeled_oid.is_empty() {
+            object_oid
+        } else {
+            peeled_oid
+        };
+        // Lightweight tags have no tag object: `%(taggername)`/`%(contents)`
+        // would otherwise describe the pointed-at commit, not the tag.
+        Ok(TagDetails {
+            name: name.to_string(),
+            target_oid: target_oid.to_string(),
+            is_annotated,
+            tagger_name: is_annotated.then(|| non_empty(tagger_name)).flatten(),
+            tagger_email: is_annotated
+                .then(|| non_empty(tagger_email.trim_matches(|c| c == '<' || c == '>')))
+                .flatten(),
+            tagger_date: is_annotated.then(|| non_empty(tagger_date)).flatten(),
+            // `%(contents)` on a lightweight tag is the *commit* message; it
+            // is discarded above so lightweight `message` stays null.
+            message: is_annotated.then(|| non_empty(contents)).flatten(),
+        })
     }
 
     /// Apply a commit's changes to HEAD (GIT-74). Conflicts stop the sequence
@@ -328,6 +431,24 @@ fn validate_tag_name(root: &Path, name: &str) -> Result<()> {
             "That tag name is not valid. Avoid spaces, '..', '~', '^', ':', '?' and '*'.",
             String::from_utf8_lossy(&outcome.stderr).trim().to_string(),
         ))
+    }
+}
+
+/// Exact local-tag existence check (`show-ref --verify`, not `rev-parse`, which
+/// would also accept rev-syntax and tag names nested under the requested one).
+fn tag_exists(root: &Path, full_ref: &str) -> bool {
+    run_git_checked(root, ["show-ref", "--verify", "--quiet", full_ref])
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
+/// Git's `%(...)` atoms are empty strings when they do not apply; map those to
+/// `None` so the wire model carries real nulls for lightweight tags.
+fn non_empty(value: &str) -> Option<String> {
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
     }
 }
 
@@ -744,6 +865,111 @@ mod tests {
             .expect_err("unknown target");
         assert_eq!(bad_target.kind, GitErrorKind::BranchNotFound);
         assert_eq!(t.repo.list_tags().expect("tags unchanged").len(), 2);
+    }
+
+    #[test]
+    fn get_tag_details_distinguishes_lightweight_and_annotated_tags() {
+        let t = TestRepo::new();
+        t.write("a.txt", b"a\n");
+        t.repo.stage_all().expect("stage");
+        let hash = t
+            .repo
+            .commit(&TestRepo::options("base", ""))
+            .expect("base")
+            .hash;
+
+        t.repo.create_tag("v-light", &hash, None).expect("lightweight");
+        // `create_tag` takes one -m; write the multi-line body directly so the
+        // full annotated message (including blank lines) is exercised.
+        t.git(&[
+            "tag",
+            "-a",
+            "-m",
+            "release one\n\nnotes\nsecond line",
+            "v-ann",
+            &hash,
+        ]);
+
+        let light = t.repo.get_tag_details("v-light").expect("light details");
+        assert_eq!(light.name, "v-light");
+        assert_eq!(light.target_oid, hash);
+        assert!(!light.is_annotated);
+        assert_eq!(light.tagger_name, None);
+        assert_eq!(light.tagger_email, None);
+        assert_eq!(light.tagger_date, None);
+        assert_eq!(light.message, None);
+
+        let ann = t.repo.get_tag_details("v-ann").expect("annotated details");
+        assert_eq!(ann.name, "v-ann");
+        assert_eq!(ann.target_oid, hash, "peeled commit OID");
+        assert!(ann.is_annotated);
+        assert_eq!(ann.tagger_name.as_deref(), Some("Test User"));
+        assert_eq!(ann.tagger_email.as_deref(), Some("test@example.com"));
+        let date = ann.tagger_date.expect("tagger date");
+        assert!(date.contains('T') && date.len() >= 20, "ISO date: {date}");
+        let message = ann.message.expect("tag message");
+        assert!(message.contains("release one"), "message: {message:?}");
+        assert!(message.contains("\n\n"), "blank line preserved: {message:?}");
+        assert!(message.contains("second line"), "multiline: {message:?}");
+    }
+
+    #[test]
+    fn get_tag_details_handles_non_commit_targets_and_missing_tags() {
+        let t = TestRepo::new();
+        t.write("blob.txt", b"just bytes\n");
+        let blob = t.git(&["hash-object", "-w", "blob.txt"]);
+        assert_eq!(blob.len(), 40);
+
+        // A lightweight tag on a blob has no peel; an annotated one peels to
+        // the blob object itself. Neither may be treated as a commit.
+        t.git(&["tag", "blob-light", &blob]);
+        t.git(&["tag", "-a", "-m", "blob tag", "blob-ann", &blob]);
+
+        let light = t.repo.get_tag_details("blob-light").expect("blob tag");
+        assert_eq!(light.target_oid, blob);
+        assert!(!light.is_annotated);
+        assert_eq!(light.message, None);
+
+        let ann = t.repo.get_tag_details("blob-ann").expect("annotated blob tag");
+        assert_eq!(ann.target_oid, blob);
+        assert!(ann.is_annotated);
+        assert!(ann.tagger_name.is_some());
+
+        let missing = t
+            .repo
+            .get_tag_details("no-such-tag")
+            .expect_err("missing tag");
+        assert_eq!(missing.kind, GitErrorKind::BranchNotFound);
+        let dash = t.repo.get_tag_details("-bad").expect_err("leading dash");
+        assert_eq!(dash.kind, GitErrorKind::Other);
+    }
+
+    #[test]
+    fn delete_tag_removes_local_tag_and_rejects_bad_names() {
+        let t = TestRepo::new();
+        t.write("a.txt", b"a\n");
+        t.repo.stage_all().expect("stage");
+        let hash = t
+            .repo
+            .commit(&TestRepo::options("base", ""))
+            .expect("base")
+            .hash;
+        t.repo.create_tag("v-one", &hash, None).expect("first tag");
+        t.repo.create_tag("v-two", &hash, None).expect("second tag");
+
+        t.repo.delete_tag("v-one").expect("delete local tag");
+        assert!(t.git(&["tag", "-l"]).lines().all(|name| name != "v-one"));
+        let tags = t.repo.list_tags().expect("tags");
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].name, "v-two");
+
+        let missing = t.repo.delete_tag("v-one").expect_err("already deleted");
+        assert_eq!(missing.kind, GitErrorKind::BranchNotFound);
+        let dash = t.repo.delete_tag("-bad").expect_err("leading dash");
+        assert_eq!(dash.kind, GitErrorKind::Other);
+        let invalid = t.repo.delete_tag("bad name").expect_err("invalid ref");
+        assert_eq!(invalid.kind, GitErrorKind::Other);
+        assert_eq!(t.git(&["tag", "-l"]), "v-two", "failed deletes change nothing");
     }
 
     #[test]

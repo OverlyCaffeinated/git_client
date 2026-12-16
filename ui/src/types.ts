@@ -190,6 +190,18 @@ export interface TagInfo {
   annotated: boolean;
 }
 
+/** GIT-92: full details for one tag. Tagger/message are null for lightweight
+ * tags; annotated tags carry the complete multi-line body. */
+export interface TagDetails {
+  name: string;
+  targetOid: string;
+  isAnnotated: boolean;
+  taggerName: string | null;
+  taggerEmail: string | null;
+  taggerDate: string | null;
+  message: string | null;
+}
+
 export interface FileChange {
   path: string;
   oldPath: string | null;

@@ -96,6 +96,8 @@ pub fn run() {
             commands::checkout_commit,
             commands::create_branch,
             commands::create_tag,
+            commands::delete_tag,
+            commands::get_tag_details,
             commands::delete_branch,
             commands::merge_branch,
             commands::rebase_branch,

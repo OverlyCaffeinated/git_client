@@ -284,6 +284,9 @@ for (const [method, key] of [
   ['create_tag', 'name'],
   ['create_tag', 'target'],
   ['create_tag', 'message'],
+  // GIT-92: local tag management/inspection take a flat camelCase name.
+  ['delete_tag', 'name'],
+  ['get_tag_details', 'name'],
   ['cherry_pick', 'hash'],
   ['revert_commit', 'hash'],
   ['reset_branch', 'hash'],
@@ -389,6 +392,52 @@ for (const method of [
   ) {
     fail(`${method}: git-rpc arm must use blocking_with_clean (GIT-77)`);
   }
+}
+
+// GIT-92: deleting a local tag mutates refs, so BOTH hosts must refresh the
+// watcher through blocking_with_clean. Reading details stays read-only.
+{
+  const tauriPos = sources.tauri.indexOf('pub async fn delete_tag(');
+  if (
+    tauriPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.tauri.slice(tauriPos, tauriPos + 900))
+  ) {
+    fail('delete_tag: Tauri command must use blocking_with_clean (GIT-92)');
+  }
+  const rpcPos = sources.rpc.indexOf('"delete_tag" =>');
+  if (
+    rpcPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.rpc.slice(rpcPos, rpcPos + 900))
+  ) {
+    fail('delete_tag: git-rpc arm must use blocking_with_clean (GIT-92)');
+  }
+}
+
+requireFields(
+  sources.types,
+  'export interface TagDetails {',
+  ['name', 'targetOid', 'isAnnotated', 'taggerName', 'taggerEmail', 'taggerDate', 'message'],
+  'TagDetails (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct TagDetails {',
+  [
+    'pub name',
+    'pub target_oid',
+    'pub is_annotated',
+    'pub tagger_name',
+    'pub tagger_email',
+    'pub tagger_date',
+    'pub message',
+  ],
+  'TagDetails (git-core/src/model.rs)',
+);
+if (!hasCamelCaseSerde(sources.model, 'TagDetails')) {
+  fail('TagDetails (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]');
+}
+if (!/Tag management & annotated tag details \(GIT-92\)/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document the GIT-92 tag details contract');
 }
 
 // GIT-84: applying an interactive rebase can stop at a conflict or `edit`, so
