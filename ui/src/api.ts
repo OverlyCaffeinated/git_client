@@ -36,6 +36,7 @@ import type {
   RepoValidation,
   ResetMode,
   SnapshotOptions,
+  SubmoduleInfo,
   TagDetails,
   WorkingTreeStatus,
 } from './types';
@@ -418,6 +419,21 @@ export const unlockWorktree = (path: string, worktreePath: string): Promise<void
 
 export const pruneWorktrees = (path: string): Promise<void> =>
   host.invoke<void>('prune_worktrees', { path });
+
+/* GIT-95: submodule listing is read-only (fast path with no .gitmodules sends
+ * no git subprocess at all); updates mutate the submodule working trees and
+ * refresh both hosts' watcher baselines before the UI does one scoped reload. */
+export const listSubmodules = (path: string): Promise<SubmoduleInfo[]> =>
+  host.invoke<SubmoduleInfo[]>('list_submodules', { path });
+
+export const updateSubmodules = (
+  path: string,
+  submodulePath: string | null,
+  init: boolean,
+  recursive: boolean,
+): Promise<string> =>
+  host.invoke<string>('update_submodules', { path, submodulePath, init, recursive });
+
 /** GIT-72: stash mutations return void; the UI does one scoped refresh. */
 export const stashPush = (
   path: string,

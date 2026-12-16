@@ -948,6 +948,8 @@ for the decision and rationale.
 | `lock_worktree` | `lockWorktree` | `path`, `worktreePath`, `reason` | `void` |
 | `unlock_worktree` | `unlockWorktree` | `path`, `worktreePath` | `void` |
 | `prune_worktrees` | `pruneWorktrees` | `path` | `void` |
+| `list_submodules` | `listSubmodules` | `path` | `SubmoduleInfo[]` |
+| `update_submodules` | `updateSubmodules` | `path`, `submodulePath` (optional), `init`, `recursive` | `string` |
 | `stash_push` | `stashPush` | `path`, `message`, `includeUntracked` | `void` |
 | `stash_apply` | `stashApply` | `path`, `reference` | `void` |
 | `stash_pop` | `stashPop` | `path`, `reference` | `void` |
@@ -1246,6 +1248,58 @@ The shared UI fetches all entries and filters "mutations only" and "current
 repo only" client-side; `CommandLogDrawer` is closed by default and refreshes
 while open after repo actions. Both hosts register the two commands in the
 registry above.
+### Submodule status & update actions (GIT-95)
+
+`list_submodules(path)` and `update_submodules(path, submodulePath?, init,
+recursive)` are flat camelCase commands on all three surfaces (Tauri,
+`git-rpc` and the shared `ui/src/api.ts`). Both are implemented as free
+functions in `git-core/src/submodules.rs` and re-exported from `lib.rs`; the
+camelCase `SubmoduleInfo` model is mirrored field-for-field in
+`ui/src/types.ts`.
+
+`list_submodules` is read-only and refreshes **no** watcher baseline. When
+`<repo>/.gitmodules` is absent it returns `Ok(vec![])` with zero git spawns, so
+ordinary repositories pay nothing. Otherwise it runs a fixed argv
+`git submodule status --recursive` (never a shell, `GIT_TERMINAL_PROMPT=0` come
+from the shared command builder) and parses each
+`[ -+U]<sha> <path> [(<describe>)]` line: `' '` → `clean`, `'-'` →
+`uninitialized`, `'+'` → `modified` (HEAD differs from the superproject index),
+`'U'` → `conflicted`. Each entry carries `path` (repo-relative POSIX),
+`absPath` (resolved absolute path for the multi-tab "Open in New Tab" flow),
+`oid`, `shortOid`, `describe`, `status` and an optional `url` read with
+`git config --file .gitmodules --get submodule.<name>.url`.
+
+`update_submodules` mutates submodule working trees, so **both** hosts wrap it
+in `blocking_with_clean`. Its argv is built from literals:
+`git submodule update [--init] [--recursive] [-- <path>]`. A supplied
+`submodulePath` must be a safe repo-relative path (no `..`, no leading `-`, no
+absolute path) and must exist in `.gitmodules`; the `--` separator keeps it
+from ever being parsed as an option. `GIT_TERMINAL_PROMPT=0` makes an
+auth-requiring update fail cleanly instead of hanging. The result is git's
+stdout as a string.
+
+```ts
+type SubmoduleStatus = 'clean' | 'uninitialized' | 'modified' | 'conflicted';
+
+interface SubmoduleInfo {
+  path: string;        // repo-relative POSIX path
+  absPath: string;     // resolved absolute path (open in a new tab)
+  oid: string;         // full pinned OID
+  shortOid: string;    // seven-character OID
+  describe: string | null;
+  status: SubmoduleStatus;
+  url: string | null;
+}
+```
+
+The Sidebar renders a collapsible Submodules section only for repositories
+that have at least one submodule. Its header offers **Update All**
+(`submodulePath: null`, `init: true`, `recursive: true`) with a loading spinner;
+each row offers **Update** (one submodule) and **Open in New Tab** (through the
+existing worktree/tab-open flow using `absPath`, disabled while uninitialized).
+The Command Palette gains "Update Submodules (Init & Recursive)" only when the
+current repository has submodules.
+
 ### Reflog viewer & commit recovery (GIT-93)
 
 `get_reflog(path, maxCount?)` is a read-only command on all three surfaces

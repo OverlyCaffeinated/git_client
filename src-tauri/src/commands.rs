@@ -15,8 +15,8 @@ use git_core::{
     FileBlobContent, FileDiff, FileDiffSummary, FileHistoryPage, GitCommandLogEntry, GitError,
     GitErrorKind, GitRepo, HistoryOptions, HistoryPage, OperationOutcome, PatchTarget,
     PullStrategy, PushOptions, RebasePlanEntry, RebaseTodo, ReflogEntry, RemoteInfo, RepoSnapshot,
-    RepoValidation, RepoWatcher, ResetMode, Result, SnapshotOptions, TagDetails, WatcherState,
-    WorkingTreeStatus,
+    RepoValidation, RepoWatcher, ResetMode, Result, SnapshotOptions, SubmoduleInfo, TagDetails,
+    WatcherState, WorkingTreeStatus,
 };
 
 fn repo(path: &str) -> Result<GitRepo> {
@@ -1044,6 +1044,31 @@ pub async fn prune_worktrees(path: String, state: State<'_, WatcherState>) -> Re
         let r = repo(&path)?;
         r.prune_worktrees()?;
         Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+/// GIT-95: submodule listing is read-only — no watcher baseline is refreshed.
+/// Repositories without `.gitmodules` return an empty list without spawning git.
+#[tauri::command]
+pub async fn list_submodules(path: String) -> Result<Vec<SubmoduleInfo>> {
+    blocking(move || git_core::list_submodules(repo(&path)?.root())).await
+}
+
+/// GIT-95: updating submodules mutates their working trees, so both hosts
+/// refresh `WatcherState` through `blocking_with_clean` after the git call.
+#[tauri::command]
+pub async fn update_submodules(
+    path: String,
+    submodule_path: Option<String>,
+    init: bool,
+    recursive: bool,
+    state: State<'_, WatcherState>,
+) -> Result<String> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        let output = git_core::update_submodules(r.root(), submodule_path, init, recursive)?;
+        Ok((r.root().to_path_buf(), output))
     })
     .await
 }

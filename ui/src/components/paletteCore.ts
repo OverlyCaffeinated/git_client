@@ -57,7 +57,8 @@ export type PaletteAction =
         | 'openReflog'
         | 'toggleLeftSidebar'
         | 'toggleRightSidebar'
-        | 'toggleCommandLog';
+        | 'toggleCommandLog'
+        | 'updateSubmodules';
     }
   | { type: 'setScope'; scope: HistoryScope }
   /** GIT-99: only emitted when the host owns the desktop theme. */
@@ -335,6 +336,8 @@ export interface PaletteOptionalActions {
   stash?: boolean;
   compare?: boolean;
   newWorktree?: boolean;
+  /** GIT-95: only offered when the current repo declares submodules. */
+  submodules?: boolean;
   /** GIT-99: desktop-only theme commands; VS Code uses its native theme. */
   themeSwitcher?: boolean;
 }
@@ -640,6 +643,18 @@ export function buildCommands(input: PaletteBuildInput): PaletteCommand[] {
       keywords: ['worktree', 'add'],
       disabled: !hasRepo,
       action: { type: 'newWorktree' },
+    });
+  }
+  // GIT-95: available only for repositories that actually have submodules.
+  if (optional.submodules) {
+    push({
+      id: 'action:updateSubmodules',
+      category: 'action',
+      label: 'Update Submodules (Init & Recursive)',
+      detail: 'Initialize and update every submodule',
+      keywords: ['submodule', 'update', 'init', 'recursive', 'gitlink'],
+      disabled: !hasRepo || busy,
+      action: { type: 'updateSubmodules' },
     });
   }
 
