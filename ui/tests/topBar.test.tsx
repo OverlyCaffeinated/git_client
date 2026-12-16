@@ -13,6 +13,7 @@ import { TopBar } from '../src/components/TopBar';
 import { PULL_CHOICES } from '../src/components/pullStrategy';
 import { host } from '../src/host';
 import { AppProvider, SETTINGS_STORAGE_KEY } from '../src/store';
+import { disposeTheme, getThemeState, setThemePreference } from '../src/theme';
 import type { PullStrategy, RepoSnapshot } from '../src/types';
 
 // The provider's polling/visibility effects touch window/document. Keep them
@@ -21,6 +22,7 @@ const noop = (): void => {};
 const listeners = new Map<string, Array<() => void>>();
 const fakeDocument = {
   hidden: false,
+  documentElement: { dataset: {} as Record<string, string> },
   addEventListener: (type: string, fn: () => void) => {
     listeners.set(type, [...(listeners.get(type) ?? []), fn]);
   },
@@ -249,9 +251,68 @@ async function main(): Promise<void> {
     act(() => renderer.unmount());
   }
 
+  /* 7. GIT-99: the compact theme switcher is desktop-only, cycles the three
+        preferences and updates <html data-theme> synchronously. */
+  disposeTheme();
+  setThemePreference('system'); // no matchMedia in this fake window -> dark
+  const themeSupported = host.supportsThemeSwitcher;
+  host.supportsThemeSwitcher = true;
+  const themeButtonsOf = (r: TestRenderer.ReactTestRenderer): Button[] =>
+    r.root.findAll(
+      (node) =>
+        node.type === 'button' &&
+        typeof node.props['aria-label'] === 'string' &&
+        node.props['aria-label'].startsWith('Theme:'),
+    );
+
+  act(() => {
+    renderer = TestRenderer.create(
+      <AppProvider>
+        <TopBar {...props} />
+      </AppProvider>,
+    );
+  });
+  try {
+    let themeButtons = themeButtonsOf(renderer);
+    assert.equal(themeButtons.length, 1, 'desktop renders one theme switcher');
+    assert.match(themeButtons[0].props['aria-label'], /^Theme: System/);
+    assert.equal(themeButtons[0].props.title, themeButtons[0].props['aria-label'], 'tooltip');
+    assert.equal(fakeDocument.documentElement.dataset.theme, 'dark');
+
+    click(renderer, themeButtons[0]);
+    assert.equal(getThemeState().preference, 'light');
+    assert.equal(fakeDocument.documentElement.dataset.theme, 'light');
+    themeButtons = themeButtonsOf(renderer);
+    assert.match(themeButtons[0].props['aria-label'], /^Theme: Light/);
+
+    click(renderer, themeButtons[0]);
+    assert.equal(getThemeState().preference, 'dark');
+    assert.equal(fakeDocument.documentElement.dataset.theme, 'dark');
+
+    click(renderer, themeButtonsOf(renderer)[0]);
+    assert.equal(getThemeState().preference, 'system');
+    assert.equal(fakeDocument.documentElement.dataset.theme, 'dark');
+
+    // VS Code owns the palette: no switcher is rendered there.
+    host.supportsThemeSwitcher = false;
+    act(() => {
+      renderer.update(
+        <AppProvider>
+          <TopBar {...props} />
+        </AppProvider>,
+      );
+    });
+    assert.equal(themeButtonsOf(renderer).length, 0, 'VS Code hides the switcher');
+  } finally {
+    host.supportsThemeSwitcher = themeSupported;
+    act(() => renderer.unmount());
+    setThemePreference('system');
+    disposeTheme();
+  }
+
   host.getStoredValue = originalGet;
   host.setStoredValue = originalSet;
-  console.log('TopBar pull strategy UI tests passed');
+  console.log('TopBar pull strategy + theme switcher UI tests passed');
 }
 
 main().catch((error) => {
