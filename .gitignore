@@ -18,6 +18,7 @@ ui/.vite/
 ui/tests/.commandPalette.test.cjs
 ui/tests/.graphWindow.test.cjs
 ui/tests/.hostVscode.test.cjs
+ui/tests/.theme.test.cjs
 ui/tests/.shortcuts.test.cjs
 ui/tests/.branchTree.test.cjs
 ui/tests/.worktrees.test.cjs
