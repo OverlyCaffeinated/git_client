@@ -61,6 +61,9 @@ export interface PushSplitButtonProps {
   disabled?: boolean;
   busy?: boolean;
   ahead?: number;
+  /** Explains why the group is disabled (detached/unborn HEAD); used as the
+   * tooltip instead of the normal action hints while disabled. */
+  blockedTitle?: string;
   /** Test hook: render the dropdown already open in a static render. */
   defaultMenuOpen?: boolean;
 }
@@ -75,10 +78,17 @@ export function PushSplitButton({
   disabled = false,
   busy = false,
   ahead = 0,
+  blockedTitle,
   defaultMenuOpen = false,
 }: PushSplitButtonProps) {
   const [open, setOpen] = useState(defaultMenuOpen);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+
+  // If the button becomes disabled (e.g. HEAD goes detached or a sync starts)
+  // while the menu is open, collapse it so no action can be chosen stale.
+  useEffect(() => {
+    if (disabled) setOpen(false);
+  }, [disabled]);
 
   useEffect(() => {
     if (!open) return;
@@ -109,7 +119,7 @@ export function PushSplitButton({
         onClick={onPush}
         disabled={disabled}
         aria-busy={busy}
-        title="Push local changes to remote"
+        title={disabled && blockedTitle ? blockedTitle : 'Push local changes to remote'}
       >
         <span aria-hidden="true">↑</span> {busy ? 'Pushing…' : 'Push'}
         {ahead > 0 && (
@@ -124,13 +134,17 @@ export function PushSplitButton({
         onClick={() => setOpen((value) => !value)}
         disabled={disabled}
         aria-haspopup="menu"
-        aria-expanded={open}
+        aria-expanded={open && !disabled}
         aria-label="More push options"
-        title="More push options: force push with lease, push all tags"
+        title={
+          disabled && blockedTitle
+            ? blockedTitle
+            : 'More push options: force push with lease, push all tags'
+        }
       >
         ▾
       </button>
-      {open && (
+      {open && !disabled && (
         <div className="push-split-menu" role="menu" aria-label="Push options">
           <button type="button" role="menuitem" onClick={choose(onPush)}>
             Push

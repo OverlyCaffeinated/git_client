@@ -347,7 +347,6 @@ export default function App() {
     action: 'push' | 'delete';
     remote: string;
   } | null>(null);
-  const [tagBusy, setTagBusy] = useState(false);
   // Worktree lifecycle dialogs (GIT-77). A removal is always confirmed and
   // records whether force is needed; locking takes an optional reason.
   const [worktreeDialogOpen, setWorktreeDialogOpen] = useState(false);
@@ -461,6 +460,9 @@ export default function App() {
   const [syncingTabs, setSyncingTabs] = useState<Record<string, SyncOperation | null>>({});
   const syncInFlight = useRef<Record<string, boolean>>({});
   const syncing = syncingTabs[activeTabId] ?? null;
+  // GIT-89: tag buttons are busy only for this tab's in-flight remote op, so a
+  // slow push in another tab cannot lock them here.
+  const tagBusy = syncing !== null;
 
   // On-demand delete info must never land in a different tab/repo, and a
   // second click must not leave two confirmation steps stacked (GIT-62).
@@ -665,6 +667,11 @@ export default function App() {
     setStashDialogOpen(false);
     setStashDropReference(null);
     setDeleteDialog(null);
+    // GIT-89: force-push/tag confirmations are scoped to the tab/repo they
+    // were opened from; a stale dialog must never mutate repository B.
+    setForcePushOpen(false);
+    setPushTagsOpen(false);
+    setTagRemoteDialog(null);
     // Worktree dialogs belong to the tab they were opened from; never let a
     // confirmation for repository A pop over repository B after a tab switch.
     setWorktreeDialogOpen(false);
@@ -1306,7 +1313,7 @@ export default function App() {
       operation: SyncOperation,
       call: (path: string) => Promise<unknown>,
       success: string,
-      errorAction?: (message: string) => ToastAction | undefined,
+      errorAction?: (message: string, details?: string) => ToastAction | undefined,
     ): Promise<void> => {
       const originTabId = activeTabId;
       const originPath = repoPath;
@@ -1321,7 +1328,8 @@ export default function App() {
         pushToast('success', success);
       } catch (error) {
         const message = errorMessage(error);
-        pushToast('error', message, errorDetails(error), errorAction?.(message));
+        const details = errorDetails(error);
+        pushToast('error', message, details, errorAction?.(message, details));
       } finally {
         syncInFlight.current[originTabId] = false;
         setSyncingTabs((prev) => ({ ...prev, [originTabId]: null }));
@@ -1340,16 +1348,24 @@ export default function App() {
 
   const handlePush = useCallback(() => {
     // A rewritten remote branch is the one case where offering a safer retry
-    // is helpful; the retry still has to pass the confirmation dialog.
-    void runSync('push', api.pushRepo, 'Pushed changes to remote.', (message) =>
-      isNonFastForward(message)
+    // is helpful; the retry still has to pass the confirmation dialog. Git
+    // translates the rejection into a friendly message that omits the
+    // "non-fast-forward" phrase, so the raw details must be checked too.
+    const originTabId = activeTabId;
+    void runSync('push', api.pushRepo, 'Pushed changes to remote.', (message, details) =>
+      isNonFastForward(details ?? '') || isNonFastForward(message)
         ? {
             label: 'Force Push (with lease)…',
-            onClick: () => setForcePushOpen(true),
+            // A toast can outlive its tab: never open the confirmation against
+            // a different repository after a tab switch.
+            onClick: () => {
+              if (activeTabIdRef.current !== originTabId) return;
+              setForcePushOpen(true);
+            },
           }
         : undefined,
     );
-  }, [runSync]);
+  }, [runSync, activeTabId]);
 
   const handleForcePush = useCallback(() => setForcePushOpen(true), []);
 
@@ -1398,7 +1414,6 @@ export default function App() {
       if (!originPath || syncInFlight.current[originTabId]) return;
       syncInFlight.current[originTabId] = true;
       setSyncingTabs((prev) => ({ ...prev, [originTabId]: 'push' }));
-      setTagBusy(true);
       void (async () => {
         try {
           const output =
@@ -1417,7 +1432,6 @@ export default function App() {
         } finally {
           syncInFlight.current[originTabId] = false;
           setSyncingTabs((prev) => ({ ...prev, [originTabId]: null }));
-          setTagBusy(false);
         }
       })();
     },
@@ -2734,9 +2748,9 @@ export default function App() {
           onCancel={() => setPushTagsOpen(false)}
         >
           <p>
-            Publish all local tags to their configured remotes. Existing remote
-            tags with the same name are updated; tags are never deleted by this
-            action.
+            Push all local tags to the current branch&apos;s remote without force:
+            a remote tag that already points somewhere else is left untouched
+            rather than overwritten. No tags are deleted by this action.
           </p>
         </ConfirmDialog>
       )}

@@ -52,6 +52,38 @@ assert.match(
 assert.equal(isNonFastForward('[rejected] main -> main (non-fast-forward)'), true);
 assert.equal(isNonFastForward('fatal: unable to access remote: authentication failed'), false);
 
+// A real GitError is serialized with a friendly message that deliberately
+// omits the git jargon (git-core/src/error.rs); only `details` retains it.
+// handlePush therefore checks both fields — a recovery action keyed off the
+// friendly message alone is unreachable in production.
+const serializedPushError = {
+  kind: 'network',
+  message: 'failed to push some refs to /tmp/remote.git',
+  hint: null,
+  details: 'git push origin main\nerror: failed to push some refs\nerror: (non-fast-forward)',
+  friendly:
+    'The push was rejected because the remote branch has newer commits. ' +
+    'Pull those changes first, then push again.',
+};
+const friendlyMessage = serializedPushError.friendly; // errorMessage() prefers `friendly`
+const rawDetails = serializedPushError.details; // errorDetails() reads `details`
+assert.equal(
+  isNonFastForward(friendlyMessage),
+  false,
+  'the friendly message hides the non-fast-forward phrase',
+);
+assert.equal(isNonFastForward(rawDetails ?? ''), true, 'raw details still contain the phrase');
+assert.equal(
+  isNonFastForward(rawDetails ?? '') || isNonFastForward(friendlyMessage),
+  true,
+  'the force-with-lease recovery action is offered from details even when the message is friendly',
+);
+assert.equal(
+  isNonFastForward('authentication failed') || isNonFastForward(''),
+  false,
+  'a non-rejection error must not offer the recovery action',
+);
+
 assert.equal(DEFAULT_REMOTE, 'origin');
 assert.deepEqual(
   remoteChoices({
@@ -92,6 +124,22 @@ const collapsed = renderToStaticMarkup(
 );
 assert.doesNotMatch(collapsed, /Force Push \(with lease\)/, 'default Push stays primary');
 assert.match(collapsed, /aria-haspopup="menu"/);
+
+// A detached/unborn HEAD disables the group: the menu must not render and the
+// explanatory title replaces the normal action hints.
+const blocked = renderToStaticMarkup(
+  <PushSplitButton
+    onPush={() => {}}
+    onForcePush={() => {}}
+    onPushTags={() => {}}
+    disabled
+    blockedTitle="Check out a branch to pull or push (HEAD is detached)."
+    defaultMenuOpen
+  />,
+);
+assert.doesNotMatch(blocked, /role="menu"/, 'a disabled group must not expose its dropdown');
+assert.match(blocked, /aria-expanded="false"/);
+assert.match(blocked, /Check out a branch to pull or push/);
 
 // --- Confirmation: the warning is shown before any mutation ------------------
 

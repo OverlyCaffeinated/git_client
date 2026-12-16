@@ -143,12 +143,13 @@ fn validate_remote(root: &Path, remote: &str) -> Result<()> {
 /// Validate a tag name and return its fully qualified ref. `check-ref-format`
 /// rejects `..`, spaces, control characters and other malformed refs; the
 /// explicit leading-`-` check closes the option-injection hole even for names
-/// git itself would accept (e.g. `--foo`).
+/// git itself would accept (e.g. `--foo`). A NUL is rejected locally so the
+/// malformed ref never reaches argv (where Rust would panic on a CString).
 fn validate_tag_ref(root: &Path, tag_name: &str) -> Result<String> {
-    if tag_name.is_empty() || tag_name.starts_with('-') {
+    if tag_name.is_empty() || tag_name.starts_with('-') || tag_name.contains('\0') {
         return Err(GitError::new(
             GitErrorKind::Other,
-            "Invalid tag name. Tag names cannot be empty or start with '-'.",
+            "Invalid tag name. Tag names cannot be empty, start with '-', or contain NUL bytes.",
         ));
     }
     let full = format!("refs/tags/{tag_name}");
@@ -177,14 +178,43 @@ fn push_args(options: &PushOptions, remote: Option<&str>, branch: &str) -> Vec<S
         if options.set_upstream {
             args.push("-u".to_string());
         }
+        // End option parsing before the positional remote/branch so neither
+        // can ever be interpreted as a flag.
+        args.push("--".to_string());
         args.push(remote.to_string());
         args.push(branch.to_string());
     }
     args
 }
 
+/// Redact the `user:pass@` userinfo of any URL embedded in git's output so a
+/// credential-bearing remote address cannot leak into a success toast.
+fn redact_url_credentials(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find("://") {
+        out.push_str(&rest[..index + 3]);
+        let after = &rest[index + 3..];
+        let authority_end = after
+            .find(|c: char| c == '/' || c.is_whitespace())
+            .unwrap_or(after.len());
+        let authority = &after[..authority_end];
+        match authority.rfind('@') {
+            Some(at) => {
+                out.push_str("***@");
+                out.push_str(&authority[at + 1..]);
+            }
+            None => out.push_str(authority),
+        }
+        rest = &after[authority_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Git writes push progress to stderr; return both streams so the UI can show
-/// what happened without losing the remote's diagnostics.
+/// what happened without losing the remote's diagnostics. URLs are redacted
+/// before the text reaches a success toast.
 fn push_output_text(output: &Output) -> String {
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -194,7 +224,7 @@ fn push_output_text(output: &Output) -> String {
         }
         text.push_str(&stderr);
     }
-    text.trim().to_string()
+    redact_url_credentials(text.trim())
 }
 
 impl GitRepo {
@@ -351,7 +381,15 @@ mod tests {
         let first = push_args(&options, Some("origin"), "main");
         assert_eq!(
             first,
-            ["push", "--force-with-lease", "--tags", "-u", "origin", "main"]
+            [
+                "push",
+                "--force-with-lease",
+                "--tags",
+                "-u",
+                "--",
+                "origin",
+                "main"
+            ]
         );
         for args in [&tracked, &first] {
             assert!(!args.iter().any(|arg| arg == "--force"));
@@ -373,6 +411,46 @@ mod tests {
             recorder.calls().is_empty(),
             "validation must happen locally, before spawning git: {:?}",
             recorder.calls()
+        );
+    }
+
+    #[test]
+    fn tag_validation_rejects_nul_bytes() {
+        let recorder = Recorder::start();
+        let err = validate_tag_ref(Path::new("/nonexistent"), "bad\0tag").unwrap_err();
+        assert_eq!(err.kind, GitErrorKind::Other);
+        assert!(err.message.contains("NUL"), "{}", err.message);
+        assert!(
+            recorder.calls().is_empty(),
+            "a NUL must be rejected before argv construction: {:?}",
+            recorder.calls()
+        );
+    }
+
+    #[test]
+    fn push_output_redacts_embedded_url_credentials() {
+        let text = "To https://alice:secret@example.com/org/repo.git\n * [new tag] v1 -> v1";
+        let redacted = redact_url_credentials(text);
+        assert!(
+            !redacted.contains("secret"),
+            "credentials must not surface: {redacted}"
+        );
+        assert!(
+            !redacted.contains("alice:"),
+            "userinfo must be removed: {redacted}"
+        );
+        assert!(
+            redacted.contains("https://***@example.com/org/repo.git"),
+            "host/path must remain: {redacted}"
+        );
+        assert!(
+            redacted.contains("[new tag] v1"),
+            "progress text must be preserved"
+        );
+        assert_eq!(redact_url_credentials("no url here"), "no url here");
+        assert_eq!(
+            redact_url_credentials("To ssh://git@example.com/repo.git"),
+            "To ssh://***@example.com/repo.git"
         );
     }
 }

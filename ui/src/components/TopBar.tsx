@@ -293,6 +293,7 @@ export function TopBar({
             disabled={syncBusy || branchBlocked}
             busy={syncing === 'push'}
             ahead={snapshot.ahead}
+            blockedTitle={branchBlockTitle}
           />
         </div>
       ) : (

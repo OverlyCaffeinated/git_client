@@ -1280,6 +1280,15 @@ fn push_tag_and_delete_remote_tag_only_touch_tag_refs() {
     let branch_tip = git_text(root, &["rev-parse", &format!("refs/heads/{branch}")]);
     git(root, &["tag", "v1"]);
 
+    // A remote branch with the exact same name as the tag makes the explicit
+    // :refs/tags/v1 refspec observable: a bare-name deletion would kill it.
+    git(root, &["push", "-q", "origin", &format!("{branch}:v1")]);
+    let remote_branch_v1_tip = remote.tip("v1");
+    assert!(
+        remote.has_branch("v1"),
+        "remote branch v1 must exist for this test"
+    );
+
     let output = local.repo.push_tag("origin", "v1").expect("publish tag");
     assert!(
         output.contains("v1") || output.is_empty(),
@@ -1321,7 +1330,19 @@ fn push_tag_and_delete_remote_tag_only_touch_tag_refs() {
         branch_tip,
         "local branch must be untouched"
     );
-    assert!(remote.has_branch(&branch), "remote branch must be untouched");
+    assert!(
+        remote.has_branch(&branch),
+        "remote branch must be untouched"
+    );
+    assert!(
+        remote.has_branch("v1"),
+        "delete_remote_tag must not delete the same-named remote branch refs/heads/v1"
+    );
+    assert_eq!(
+        remote.tip("v1"),
+        remote_branch_v1_tip,
+        "refs/heads/v1 must be byte-for-byte unchanged"
+    );
 
     // Invalid inputs are rejected before any push happens.
     assert_eq!(
