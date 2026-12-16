@@ -494,15 +494,17 @@ Also export `openRepository`, `validatePath`, `getCommitDiff`,
 `checkoutBranch`, `createBranch`, `deleteBranch`, `mergeBranch`, `rebaseBranch`,
 `renameBranch`, `continueOperation`, `abortOperation`, `stageFiles`,
 `unstageFiles`, `discardFiles`, `stageAll`, `unstageAll`, `commitChanges`,
-`headLabel`.
+`squashCommits`, `createFixupCommit`, `headLabel`.
 `checkoutBranch`, `createBranch`, `deleteBranch`, `mergeBranch`, `rebaseBranch`,
 `renameBranch`, `continueOperation`, `abortOperation`, `checkoutCommit`,
-`createTag`, `cherryPick`, `revertCommit`, `resetBranch`, `stageFiles`,
-`unstageFiles`, `discardFiles`, `stageAll`, `unstageAll`, `commitChanges`,
-`stashPush`, `stashApply`, `stashPop`, `stashDrop`, `headLabel`.
+`createTag`, `cherryPick`, `revertCommit`, `resetBranch`, `squashCommits`,
+`createFixupCommit`, `stageFiles`, `unstageFiles`, `discardFiles`, `stageAll`,
+`unstageAll`, `commitChanges`, `stashPush`, `stashApply`, `stashPop`,
+`stashDrop`, `headLabel`.
 `checkoutBranch`, `createBranch`, `checkoutCommit`, `createTag`, `cherryPick`,
-`revertCommit`, `resetBranch`, `deleteBranch`, `stageFiles`, `unstageFiles`,
-`discardFiles`, `stageAll`, `unstageAll`, `commitChanges`, `headLabel`.
+`revertCommit`, `resetBranch`, `squashCommits`, `createFixupCommit`,
+`deleteBranch`, `stageFiles`, `unstageFiles`, `discardFiles`, `stageAll`,
+`unstageAll`, `commitChanges`, `headLabel`.
 `checkoutBranch`, `createBranch`, `deleteBranch`, `stageFiles`, `unstageFiles`,
 `discardFiles`, `applyWorkingPatch`, `stageAll`, `unstageAll`, `commitChanges`,
 `stashPush`, `stashApply`, `stashPop`, `stashDrop`, `headLabel`.
@@ -715,6 +717,8 @@ for the decision and rationale.
 | `cherry_pick` | `cherryPick` | `path`, `hash` | `void` |
 | `revert_commit` | `revertCommit` | `path`, `hash` | `void` |
 | `reset_branch` | `resetBranch` | `path`, `hash`, `mode` | `void` |
+| `squash_commits` | `squashCommits` | `path`, `oldestOid`, `message` | `string` |
+| `create_fixup_commit` | `createFixupCommit` | `path`, `targetOid` | `string` |
 | `delete_branch` | `deleteBranch` | `path`, `name`, `force`, `deleteRemote` | `void` |
 | `merge_branch` | `mergeBranch` | `path`, `name`, `noFastForward` | `void` |
 | `rebase_branch` | `rebaseBranch` | `path`, `onto` | `void` |
@@ -806,6 +810,9 @@ impl GitRepo {
     pub fn cherry_pick(&self, hash: &str) -> Result<()>;            // git cherry-pick <oid>
     pub fn revert_commit(&self, hash: &str) -> Result<()>;          // git revert --no-edit <oid>
     pub fn reset_branch(&self, hash: &str, mode: ResetMode) -> Result<()>;
+    pub fn squash_commits(&self, oldest_oid: &str,
+                          message: &str) -> Result<String>;        // reset --soft + commit -F -
+    pub fn create_fixup_commit(&self, target_oid: &str) -> Result<String>; // commit --fixup=<oid>
 }
 
 #[derive(Serialize, Deserialize)]
@@ -815,10 +822,20 @@ pub enum ResetMode { Soft, Mixed, Hard }  // "soft" | "mixed" | "hard"
 
 `create_tag`'s `message` is sent explicitly (`null` for a lightweight tag) on
 all three surfaces. `reset_branch` takes a flat `mode` string, not a nested
-opts object. All five commands run via `blocking_with_clean` on both hosts,
+opts object. Those five commands run via `blocking_with_clean` on both hosts,
 return `void`, and are followed by exactly one scoped UI `refreshTab`; the
 destructive `checkout --detach` and `reset --hard` paths are confirmed in the
 UI before the command is invoked.
+
+GIT-85 adds `squash_commits` (`path`, `oldestOid`, `message`) and
+`create_fixup_commit` (`path`, `targetOid`). Their params are flat camelCase on
+all three surfaces and both return the new commit OID as a `string`. Both run
+via `blocking_with_clean` on both hosts. `squash_commits` refuses staged
+changes, merge commits inside `oldestOid..HEAD`, a root `oldestOid` and a
+non-ancestor/HEAD target before mutating; it feeds the message to
+`git commit -F -` through stdin and rolls HEAD back to the original commit if
+the commit fails. `create_fixup_commit` requires staged changes and runs
+`git commit --fixup=<oid>` with `GIT_EDITOR=true` / `GIT_TERMINAL_PROMPT=0`.
 
 ### Webview ↔ extension messages (GIT-55)
 

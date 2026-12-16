@@ -1248,6 +1248,57 @@ fn reset_branch_soft_mixed_and_hard_over_stdio() {
     assert_eq!(bad_mode["ok"], false);
     assert_eq!(bad_mode["error"]["kind"], "other");
 }
+
+#[test]
+fn squash_and_fixup_commits_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    let root = commit_with_message(&repo, "root.txt", "root");
+    let oldest = commit_with_message(&repo, "a.txt", "first");
+    commit_with_message(&repo, "b.txt", "second");
+    commit_with_message(&repo, "c.txt", "third");
+    let tree = git(&repo.path, &["rev-parse", "HEAD^{tree}"]);
+
+    // GIT-85: the flat camelCase params travel over stdio and return the OID.
+    let squashed = assert_ok(&client.send(
+        "squash_commits",
+        json!({ "path": path, "oldestOid": oldest, "message": "  Combined  " }),
+    ));
+    let head = git(&repo.path, &["rev-parse", "HEAD"]);
+    assert_eq!(squashed.as_str(), Some(head.as_str()));
+    assert_eq!(git(&repo.path, &["rev-list", "--count", "HEAD"]), "2"); // root + squash
+    assert_eq!(git(&repo.path, &["log", "-1", "--format=%s"]), "Combined");
+    assert_eq!(git(&repo.path, &["rev-parse", "HEAD^{tree}"]), tree);
+
+    // A root commit is refused without moving HEAD.
+    let failed = client.send(
+        "squash_commits",
+        json!({ "path": path, "oldestOid": root, "message": "nope" }),
+    );
+    assert_eq!(failed["ok"], false);
+    assert_eq!(git(&repo.path, &["rev-parse", "HEAD"]), head);
+
+    // Fixup needs staged changes and copies the target subject.
+    repo.write("a.txt", "amended\n");
+    git(&repo.path, &["add", "-A"]);
+    let fixup = assert_ok(&client.send(
+        "create_fixup_commit",
+        json!({ "path": path, "targetOid": head.clone() }),
+    ));
+    let fixup_head = git(&repo.path, &["rev-parse", "HEAD"]);
+    assert_eq!(fixup.as_str(), Some(fixup_head.as_str()));
+    assert_eq!(git(&repo.path, &["log", "-1", "--format=%s"]), "fixup! Combined");
+
+    let no_staged = client.send(
+        "create_fixup_commit",
+        json!({ "path": path, "targetOid": head }),
+    );
+    assert_eq!(no_staged["ok"], false);
+    assert_eq!(no_staged["error"]["kind"], "nothingToCommit");
+}
+
 #[test]
 fn history_search_message_author_and_sha_over_stdio() {
     let repo = TempRepo::new();
