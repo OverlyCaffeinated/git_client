@@ -34,6 +34,8 @@ ui/tests/.conflictParser.test.cjs
 ui/tests/.conflictResolver.test.cjs
 ui/tests/.paneLayout.test.cjs
 ui/tests/.clipboard.test.cjs
+ui/tests/.blameView.test.cjs
+ui/tests/.blameModal.test.cjs
 
 # VS Code extension build output (generated from ui/dist-vscode)
 vscode-ext/dist/

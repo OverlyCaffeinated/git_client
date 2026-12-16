@@ -491,6 +491,12 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             let old_path = param_opt_value::<String>(params, "oldPath")?;
             to_value(GitRepo::open(&path)?.commit_file_diff(&hash, &file_path, old_path.as_deref())?)
         }
+        "get_file_blame" => {
+            let path = param_string(params, "path")?;
+            let file_path = param_string(params, "filePath")?;
+            let rev = param_opt_value::<String>(params, "rev")?;
+            to_value(git_core::get_file_blame(Path::new(&path), &file_path, rev)?)
+        }
         "get_compare_files" => {
             let path = param_string(params, "path")?;
             let base = param_string(params, "base")?;

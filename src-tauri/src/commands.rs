@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use tauri::State;
 
 use git_core::{
-    root_and_fingerprint, BranchDeleteInfo, BranchOptions, CommitOptions, CommitSummary,
+    root_and_fingerprint, BlameResult, BranchDeleteInfo, BranchOptions, CommitOptions, CommitSummary,
     ConflictFileContent, ConflictResolution, CreateWorktreeOptions, FileDiff, FileDiffSummary,
     GitError, GitErrorKind, GitRepo, HistoryOptions, HistoryPage, OperationOutcome, PatchTarget,
     RebasePlanEntry, RebaseTodo, RepoSnapshot, RepoValidation, RepoWatcher, ResetMode, Result,
@@ -182,6 +182,17 @@ pub async fn get_commit_diff(path: String, hash: String) -> Result<Vec<FileDiff>
 #[tauri::command]
 pub async fn get_commit_files(path: String, hash: String) -> Result<Vec<FileDiffSummary>> {
     blocking(move || repo(&path)?.commit_files(&hash)).await
+}
+
+/// GIT-87: line-by-line authorship for one tracked file. Read-only, so no
+/// watcher baseline is needed; blocking work stays off the IPC event loop.
+#[tauri::command]
+pub async fn get_file_blame(
+    path: String,
+    file_path: String,
+    rev: Option<String>,
+) -> Result<BlameResult> {
+    blocking(move || git_core::get_file_blame(Path::new(&path), &file_path, rev)).await
 }
 
 /// One file's patch from a commit; `oldPath` is supplied for renames.

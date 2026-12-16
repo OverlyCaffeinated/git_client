@@ -5,6 +5,7 @@
 //! The whole crate returns one [`error::GitError`] type, which the UI translates
 //! into actionable notifications (GIT-25).
 
+pub mod blame;
 pub mod branches;
 pub mod commit;
 pub mod conflicts;
@@ -24,6 +25,7 @@ pub mod util;
 pub mod watcher;
 pub mod worktrees;
 
+pub use blame::{get_file_blame, BlameCommitMeta, BlameLine, BlameResult};
 pub use conflicts::{get_conflict_file, resolve_conflict_file, ConflictFileContent, ConflictKind, ConflictResolution};
 pub use editor_helper::{maybe_run as maybe_run_editor_helper, run_editor_helper};
 pub use error::{GitError, GitErrorKind, Result};

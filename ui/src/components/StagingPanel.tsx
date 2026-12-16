@@ -20,6 +20,8 @@ export interface StagingPanelProps {
   /** GIT-83: quick one-click resolutions from the conflict row. */
   onUseOurs(path: string): void;
   onUseTheirs(path: string): void;
+  /** GIT-87: blame a tracked working-tree file at HEAD. */
+  onBlame?(path: string): void;
 }
 
 type FileStatusValue = FileChange['status'];
@@ -246,6 +248,7 @@ interface FileRowProps {
   onResolve(): void;
   onUseOurs(): void;
   onUseTheirs(): void;
+  onBlame?(): void;
 }
 
 function FileRow({
@@ -259,6 +262,7 @@ function FileRow({
   onResolve,
   onUseOurs,
   onUseTheirs,
+  onBlame,
 }: FileRowProps) {
   const actionLabel = staged ? 'Unstage' : 'Stage';
   // `--untracked-files=normal` reports a whole untracked directory as `dir/`.
@@ -349,6 +353,17 @@ function FileRow({
           </button>
         </span>
       )}
+      {onBlame && !isUntracked && (
+        <button
+          type="button"
+          className="blame-action"
+          onClick={onBlame}
+          aria-label={`Blame ${change.path}`}
+          title={`Blame ${change.path} at HEAD`}
+        >
+          Blame
+        </button>
+      )}
       <button type="button" style={styles.miniButton} onClick={onAction} aria-label={`${actionLabel} ${change.path}`}>
         {actionLabel}
       </button>
@@ -371,6 +386,7 @@ interface FileSectionProps {
   onResolve(path: string): void;
   onUseOurs(path: string): void;
   onUseTheirs(path: string): void;
+  onBlame?(path: string): void;
 }
 
 function FileSection({
@@ -388,6 +404,7 @@ function FileSection({
   onResolve,
   onUseOurs,
   onUseTheirs,
+  onBlame,
 }: FileSectionProps) {
   const prefix = staged ? 's:' : 'u:';
   const sectionPaths = new Set(files.map((file) => file.path));
@@ -446,6 +463,7 @@ function FileSection({
                 onResolve={() => onResolve(change.path)}
                 onUseOurs={() => onUseOurs(change.path)}
                 onUseTheirs={() => onUseTheirs(change.path)}
+                onBlame={onBlame ? () => onBlame(change.path) : undefined}
               />
             );
           })}
@@ -468,6 +486,7 @@ export function StagingPanel({
   onResolve,
   onUseOurs,
   onUseTheirs,
+  onBlame,
 }: StagingPanelProps) {
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
 
@@ -612,6 +631,7 @@ export function StagingPanel({
             onResolve={onResolve}
             onUseOurs={onUseOurs}
             onUseTheirs={onUseTheirs}
+            onBlame={onBlame}
           />
           <FileSection
             title="Unstaged / Untracked Changes"
@@ -628,6 +648,7 @@ export function StagingPanel({
             onResolve={onResolve}
             onUseOurs={onUseOurs}
             onUseTheirs={onUseTheirs}
+            onBlame={onBlame}
           />
         </>
       )}

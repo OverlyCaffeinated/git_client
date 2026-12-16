@@ -25,6 +25,7 @@ const read = (relative) => readFileSync(join(root, relative), 'utf8');
 
 const sources = {
   ui: read('ui/src/api.ts'),
+  blame: read('git-core/src/blame.rs'),
   tauri: read('src-tauri/src/commands.rs'),
   lib: read('src-tauri/src/lib.rs'),
   rpc: read('git-rpc/src/main.rs'),
@@ -225,6 +226,10 @@ for (const [method, key] of [
   ['get_commit_files', 'hash'],
   ['get_commit_file_diff', 'filePath'],
   ['get_commit_file_diff', 'oldPath'],
+  // GIT-87: blame takes one literal file path and a nullable revision on all
+  // three surfaces (`rev: null` means HEAD).
+  ['get_file_blame', 'filePath'],
+  ['get_file_blame', 'rev'],
   // GIT-75: both comparison revisions, the three-dot flag and the optional
   // old path (for renames) must use identical camelCase keys on all hosts.
   ['get_compare_files', 'base'],
@@ -602,6 +607,55 @@ requireFields(
 );
 if (!hasCamelCaseSerde(sources.model, 'FileDiffSummary')) {
   fail('FileDiffSummary (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]');
+}
+
+// GIT-87: the blame models live in blame.rs (exported from lib.rs) rather than
+// model.rs, mirroring the conflict models. Their camelCase fields must agree
+// field-for-field with the TypeScript mirrors.
+requireFields(
+  sources.types,
+  'export interface BlameCommitMeta {',
+  ['author', 'authorEmail', 'authorTime', 'summary'],
+  'BlameCommitMeta (ui/src/types.ts)',
+);
+requireFields(
+  sources.blame,
+  'pub struct BlameCommitMeta {',
+  ['pub author', 'pub author_email', 'pub author_time', 'pub summary'],
+  'BlameCommitMeta (git-core/src/blame.rs)',
+);
+requireFields(
+  sources.types,
+  'export interface BlameLine {',
+  ['lineNumber', 'oid', 'content'],
+  'BlameLine (ui/src/types.ts)',
+);
+requireFields(
+  sources.blame,
+  'pub struct BlameLine {',
+  ['pub line_number', 'pub oid', 'pub content'],
+  'BlameLine (git-core/src/blame.rs)',
+);
+requireFields(
+  sources.types,
+  'export interface BlameResult {',
+  ['path', 'rev', 'isBinary', 'truncated', 'commits', 'lines'],
+  'BlameResult (ui/src/types.ts)',
+);
+requireFields(
+  sources.blame,
+  'pub struct BlameResult {',
+  ['pub path', 'pub rev', 'pub is_binary', 'pub truncated', 'pub commits', 'pub lines'],
+  'BlameResult (git-core/src/blame.rs)',
+);
+for (const structName of ['BlameCommitMeta', 'BlameLine', 'BlameResult']) {
+  if (!hasCamelCaseSerde(sources.blame, structName)) {
+    fail(`${structName} (git-core/src/blame.rs) must use #[serde(rename_all = "camelCase")]`);
+  }
+}
+if (!/Git blame \/ annotate viewer \(GIT-87\)/.test(sources.doc) ||
+    !/get_file_blame/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document git blame (GIT-87)');
 }
 
 // GIT-70: PatchTarget and DiffLine.noNewline cross both hosts verbatim, so the

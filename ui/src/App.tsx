@@ -50,6 +50,7 @@ import { Inspector } from './components/Inspector';
 import { DiffView } from './components/DiffView';
 import { StagingPanel } from './components/StagingPanel';
 import { ConflictResolverModal } from './components/ConflictResolverModal';
+import { BlameModal } from './components/BlameModal';
 import { CommitComposer } from './components/CommitComposer';
 import { EmptyState } from './components/EmptyState';
 import { TabBar } from './components/TabBar';
@@ -408,6 +409,13 @@ export default function App() {
         threeDot: boolean;
       };
   const [fullDiff, setFullDiff] = useState<FullDiffTarget | null>(null);
+  // GIT-87: blame state captures path + file + rev so a tab switch cannot
+  // retarget an in-flight blame request at a different repository.
+  const [blame, setBlame] = useState<{
+    path: string;
+    filePath: string;
+    rev: string | null;
+  } | null>(null);
   const [fullDiffFiles, setFullDiffFiles] = useState<FileDiffSummary[]>([]);
   const [fullDiffLoading, setFullDiffLoading] = useState(false);
   const [fullDiffInitialPath, setFullDiffInitialPath] = useState<string | null>(null);
@@ -1010,6 +1018,24 @@ export default function App() {
       setRightTab('inspector');
     },
     [selectCommit],
+  );
+
+  const openBlame = useCallback(
+    (filePath: string, rev: string | null) => {
+      if (repoPath) setBlame({ path: repoPath, filePath, rev });
+    },
+    [repoPath],
+  );
+
+  const closeBlame = useCallback(() => setBlame(null), []);
+
+  /** Clicking a gutter SHA closes the modal and selects its commit (GIT-87). */
+  const blameCommit = useCallback(
+    (oid: string) => {
+      setBlame(null);
+      handleSelect(oid);
+    },
+    [handleSelect],
   );
 
   const handleJumpHead = useCallback(() => {
@@ -1864,7 +1890,9 @@ export default function App() {
   // Escape is handled globally (not just on .modal-card) so it closes the
   // active dialog/overlay even when focus is on static text or document.body.
   const handleEscape = useCallback(() => {
-    if (resolverPaths !== null) {
+    if (blame) {
+      setBlame(null);
+    } else if (resolverPaths !== null) {
       // The modal traps Escape itself (with unsaved-edit confirmation); this
       // branch is a fallback for focus outside the dialog.
       setResolverPaths(null);
@@ -1912,6 +1940,7 @@ export default function App() {
       setShortcutsOpen(false);
     }
   }, [
+    blame,
     resolverPaths,
     paletteOpen,
     interactiveRebase,
@@ -1940,6 +1969,7 @@ export default function App() {
   // Background shortcuts must not fire behind an open modal or shortcuts overlay.
   // Esc stays active via handleEscape so the dialog can always be dismissed.
   const modalsOpen =
+    blame !== null ||
     resolverPaths !== null ||
     paletteOpen ||
     !!interactiveRebase ||
@@ -2263,6 +2293,7 @@ export default function App() {
                   hash={selectedHash}
                   onSelect={handleSelect}
                   onExpandDiff={openCommitDiff}
+                  onBlame={openBlame}
                 />
               ) : (
                 <div className="changes-stack">
@@ -2291,6 +2322,7 @@ export default function App() {
                     onResolve={openResolver}
                     onUseOurs={(path) => resolveQuick(path, { mode: 'ours' })}
                     onUseTheirs={(path) => resolveQuick(path, { mode: 'theirs' })}
+                    onBlame={(filePath) => openBlame(filePath, null)}
                   />
                   <CommitComposer
                     key={`${activeTabId}:${repoPath ?? ''}`}
@@ -2387,7 +2419,20 @@ export default function App() {
           onCompareChange={openCompare}
           onApplyPatch={handleApplyPatch}
           reloadToken={patchRevision}
+          onBlame={openBlame}
           onClose={closeFullDiff}
+        />
+      )}
+
+      {blame && (
+        <BlameModal
+          key={`${blame.path}:${blame.filePath}:${blame.rev ?? 'HEAD'}`}
+          open
+          repoPath={blame.path}
+          filePath={blame.filePath}
+          rev={blame.rev}
+          onClose={closeBlame}
+          onCommit={blameCommit}
         />
       )}
 

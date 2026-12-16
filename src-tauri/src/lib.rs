@@ -81,6 +81,7 @@ pub fn run() {
             commands::get_branch_delete_info,
             commands::check_external_changes,
             commands::get_commit_diff,
+            commands::get_file_blame,
             commands::get_commit_files,
             commands::get_commit_file_diff,
             commands::get_compare_files,

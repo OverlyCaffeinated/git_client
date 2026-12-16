@@ -731,7 +731,7 @@ spec: no `jsonrpc` version field, no `error.code`/`error.message` object, no
 notifications, and no batch requests. See `docs/adr/0002-dual-host-vscode.md`
 for the decision and rationale.
 
-### Command registry (all 51, names and params from `ui/src/api.ts`)
+### Command registry (names and params from `ui/src/api.ts`)
 
 | `method` | JS export (`ui/src/api.ts`) | `params` keys (camelCase) | `result` |
 | --- | --- | --- | --- |
@@ -743,6 +743,7 @@ for the decision and rationale.
 | `get_commit_diff` | `getCommitDiff` | `path`, `hash` | `FileDiff[]` |
 | `get_commit_files` | `getCommitFiles` | `path`, `hash` | `FileDiffSummary[]` |
 | `get_commit_file_diff` | `getCommitFileDiff` | `path`, `hash`, `filePath`, `oldPath` | `FileDiff \| null` |
+| `get_file_blame` | `getFileBlame` | `path`, `filePath`, `rev` | `BlameResult` |
 | `get_compare_files` | `getCompareFiles` | `path`, `base`, `target`, `threeDot` | `FileDiffSummary[]` |
 | `get_compare_file_diff` | `getCompareFileDiff` | `path`, `base`, `target`, `threeDot`, `filePath`, `oldPath` | `FileDiff \| null` |
 | `get_compare_diff` | `getCompareDiff` | `path`, `base`, `target`, `threeDot` | `FileDiff[]` |
@@ -833,6 +834,53 @@ methods, malformed lines, missing/invalid `params`, and duplicate in-flight
 Adding a command means updating `ui/src/api.ts`, this registry, the Tauri
 handler list, and the `git-rpc` dispatcher together — the wire contract is the
 shared source of truth for both hosts.
+
+### Git blame / annotate viewer (GIT-87)
+
+`get_file_blame(path, filePath, rev)` is read-only on all three surfaces
+(Tauri, `git-rpc`, and the shared UI). `filePath` is validated as a safe
+repo-relative path (`/` separators, no `..`, NUL, leading `-` or `.git`
+component) and passed as a literal pathspec after `--`. `rev` defaults to
+`HEAD` when `null`/omitted; a non-null value may not start with `-` and is
+peeled with `git rev-parse --verify --end-of-options <rev>^{commit}`. Blobs
+larger than 1 MiB are flagged `truncated: true` and binary blobs (NUL byte in
+the first 8 KiB, checked via `git cat-file`) are flagged `isBinary: true`; in
+either case no `git blame` subprocess is started and `lines` is empty. A file
+that does not exist at the revision returns a normal `GitError`.
+
+The command runs `git --literal-pathspecs blame --porcelain <oid> -- <path>`.
+Because `--porcelain` emits `author`, `author-mail`, `author-time` and `summary`
+only the first time an OID appears, the parser caches that metadata per OID in
+`commits`. Zero-OID (uncommitted) lines, if any, are labelled "Not Committed
+Yet". `BlameResult` is camelCase on the wire:
+
+```ts
+interface BlameCommitMeta {
+  author: string;
+  authorEmail: string;
+  authorTime: number;  // Unix ms
+  summary: string;
+}
+interface BlameLine {
+  lineNumber: number;
+  oid: string;
+  content: string;
+}
+interface BlameResult {
+  path: string;
+  rev: string;
+  isBinary: boolean;
+  truncated: boolean;
+  commits: Record<string, BlameCommitMeta>; // deduplicated by full OID
+  lines: BlameLine[];
+}
+```
+
+The Rust models live in `git-core/src/blame.rs` (exported from `lib.rs`) with
+`#[serde(rename_all = "camelCase")]`; `ui/src/types.ts` mirrors them verbatim.
+The UI opens blame from the Inspector (at that commit's OID), the StagingPanel
+(at `HEAD`) and the FullDiffModal header. Clicking a short SHA in the gutter
+closes the modal and selects the full OID in the Timeline/Inspector.
 
 ### Commit-level actions (GIT-74)
 
