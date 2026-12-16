@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { subscribeTheme } from '../theme';
 import type { CommitSummary, Decoration, GraphLayout, GraphRow } from '../types';
 import {
   edgeTargetY,
@@ -23,8 +24,12 @@ const DECORATION_AREA = 240;
 const PILL_GAP = 4;
 const PILL_MAX_WIDTH = 150;
 
-/** Eight-lane palette, chosen to stay legible on a dark surface. */
-const LANE_COLORS = [
+/**
+ * GIT-99: the graph is SVG, so its colors are resolved from CSS custom
+ * properties rather than hardcoded hex. These dark values are only fallbacks
+ * for environments without `getComputedStyle` (e.g. Node component tests).
+ */
+const FALLBACK_LANE_COLORS = [
   '#58a6ff',
   '#f778ba',
   '#ffb454',
@@ -43,12 +48,52 @@ interface PillKindStyle {
 
 type PillKind = 'head' | 'localBranch' | 'remoteBranch' | 'tag';
 
-const PILL_STYLES: Record<PillKind, PillKindStyle> = {
+const FALLBACK_PILL_STYLES: Record<PillKind, PillKindStyle> = {
   head: { background: '#f85149', border: '#ff7b72', text: '#ffffff' },
   localBranch: { background: '#1f6feb', border: '#58a6ff', text: '#ffffff' },
   remoteBranch: { background: '#8957e5', border: '#bc8cff', text: '#ffffff' },
   tag: { background: '#9e6a03', border: '#e3b341', text: '#fff8dc' },
 };
+
+interface GraphPalette {
+  lanes: string[];
+  pills: Record<PillKind, PillKindStyle>;
+}
+
+/** Read a computed CSS custom property, falling back when unavailable/empty. */
+function cssVar(styles: CSSStyleDeclaration | null, name: string, fallback: string): string {
+  const value = styles?.getPropertyValue(name)?.trim();
+  return value || fallback;
+}
+
+/** Resolve the live (light/dark/VS Code) graph palette from the document. */
+function readGraphPalette(): GraphPalette {
+  let styles: CSSStyleDeclaration | null = null;
+  try {
+    if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+      styles = window.getComputedStyle?.(document.documentElement) ?? null;
+    }
+  } catch {
+    styles = null;
+  }
+  const fallbackPills = FALLBACK_PILL_STYLES;
+  const pill = (kind: PillKind): PillKindStyle => ({
+    background: cssVar(styles, `--pill-${kind}-bg`, fallbackPills[kind].background),
+    border: cssVar(styles, `--pill-${kind}-border`, fallbackPills[kind].border),
+    text: cssVar(styles, `--pill-${kind}-text`, fallbackPills[kind].text),
+  });
+  return {
+    lanes: FALLBACK_LANE_COLORS.map((fallback, index) =>
+      cssVar(styles, `--graph-${index}`, fallback),
+    ),
+    pills: {
+      head: pill('head'),
+      localBranch: pill('localBranch'),
+      remoteBranch: pill('remoteBranch'),
+      tag: pill('tag'),
+    },
+  };
+}
 
 interface Pill {
   kind: PillKind;
@@ -183,12 +228,11 @@ function isMerge(kind: unknown): boolean {
 }
 
 /** Lane palette colour of the row an edge leaves (shared by rails and nodes). */
-function laneColor(row: GraphRow): string {
+function laneColor(row: GraphRow, lanes: string[]): string {
   const colorIndex = Number(row.colorIndex ?? row.lane);
   const normalized =
-    ((Number.isFinite(colorIndex) ? colorIndex : 0) % LANE_COLORS.length + LANE_COLORS.length) %
-    LANE_COLORS.length;
-  return LANE_COLORS[normalized] ?? LANE_COLORS[0];
+    ((Number.isFinite(colorIndex) ? colorIndex : 0) % lanes.length + lanes.length) % lanes.length;
+  return lanes[normalized] ?? lanes[0] ?? FALLBACK_LANE_COLORS[0];
 }
 
 /**
@@ -216,6 +260,13 @@ export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
   // Lookups are built from the full layout once per layout change, never once
   // per virtualized row.
   const rowIndexByHash = React.useMemo(() => indexRowsByHash(allRows), [allRows]);
+
+  // GIT-99: CSS variables change with the resolved theme, so re-resolve them
+  // and redraw the SVG whenever the theme store emits a change (including OS
+  // changes while following System).
+  const [themeVersion, setThemeVersion] = React.useState(0);
+  React.useEffect(() => subscribeTheme(() => setThemeVersion((version) => version + 1)), []);
+  const palette = React.useMemo(readGraphPalette, [themeVersion]);
 
   // Every rail crossing this window, including pass-through lanes and rails
   // entering from above. Each one is drawn from its true source row so its
@@ -333,7 +384,7 @@ export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
             key={`edge-${sourceIndex}-${edgeIndex}-${toHash}`}
             d={`M ${sourceX} ${y1} C ${sourceX} ${y1 + bend}, ${targetX} ${y2 - bend}, ${targetX} ${y2}`}
             fill="none"
-            stroke={laneColor(sourceRow)}
+            stroke={laneColor(sourceRow, palette.lanes)}
             strokeWidth={merge ? 1.6 : 2}
             strokeDasharray={merge ? '5 3' : undefined}
             strokeLinecap="round"
@@ -345,7 +396,7 @@ export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
       {decoratedRows.map(({ row, globalIndex, rowTop, pills }) => {
         const y = rowTop + GRAPH_ROW_HEIGHT / 2;
         const x = laneX(row.lane);
-        const color = laneColor(row);
+        const color = laneColor(row, palette.lanes);
         const selected = selectedHash === row.hash;
 
         return (
@@ -375,7 +426,7 @@ export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
             />
 
             {pills.map((pill, pillIndex) => {
-              const style = PILL_STYLES[pill.kind] ?? PILL_STYLES.localBranch;
+              const style = palette.pills[pill.kind] ?? palette.pills.localBranch;
               const clipPath = `url(#${pillClipId(globalIndex, pillIndex)})`;
               return (
                 <g

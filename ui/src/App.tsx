@@ -89,6 +89,7 @@ import { InteractiveRebaseModal } from './components/InteractiveRebaseModal';
 import { RemoteManagerModal } from './components/RemoteManagerModal';
 import { SetUpstreamDialog } from './components/SetUpstreamDialog';
 import { buildCommands, type PaletteAction } from './components/paletteCore';
+import { setThemePreference } from './theme';
 import { stashMessage } from './components/stashes';
 import type { PatchRequest } from './components/patchBuilder';
 import { useShortcuts } from './hooks/useShortcuts';
@@ -609,7 +610,11 @@ export default function App() {
           leftVisible,
           rightVisible,
         },
-        optional: { submodules: submodules.length > 0 },
+        // GIT-95 / GIT-99: host- and repo-scoped optional palette commands.
+        optional: {
+          submodules: submodules.length > 0,
+          themeSwitcher: host.supportsThemeSwitcher,
+        },
       });
     },
     [
@@ -619,6 +624,7 @@ export default function App() {
       activeTabId,
       recentRepos,
       host.kind,
+      host.supportsThemeSwitcher,
       modLabel,
       loading,
       syncing,
@@ -2155,6 +2161,20 @@ export default function App() {
     setShowAllWorkingFiles(false);
   }, []);
 
+  /* GIT-97: StagingPanel calls addToGitignore itself; App owns exactly one
+   * scoped refresh plus the subtle success toast (and the error toast). */
+  const handleIgnoreNotice = useCallback(
+    (message: string) => pushToast('success', message),
+    [pushToast],
+  );
+  const handleIgnoreRefresh = useCallback(() => {
+    void refreshTab(activeTabId);
+  }, [refreshTab, activeTabId]);
+  const handleIgnoreError = useCallback(
+    (message: string, details?: string) => pushToast('error', message, details),
+    [pushToast],
+  );
+
   // The Inspector already loaded this commit's summaries — reuse them so the
   // modal can open focused with no loading flash and fetch patches itself.
   const openCommitDiff = useCallback(
@@ -2371,6 +2391,9 @@ export default function App() {
           break;
         case 'setScope':
           void setHistoryScope(action.scope);
+          break;
+        case 'setTheme':
+          setThemePreference(action.preference);
           break;
         case 'interactiveRebase': {
           // Prefer the selected ancestor; otherwise rebase the range starting
@@ -2989,6 +3012,9 @@ export default function App() {
                     onUseTheirs={(path) => resolveQuick(path, { mode: 'theirs' })}
                     onFileHistory={openFileHistory}
                     onBlame={(filePath) => openBlame(filePath, null)}
+                    onRefresh={handleIgnoreRefresh}
+                    onNotice={handleIgnoreNotice}
+                    onIgnoreError={handleIgnoreError}
                   />
                   <CommitComposer
                     key={`${activeTabId}:${repoPath ?? ''}`}

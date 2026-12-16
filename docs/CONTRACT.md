@@ -575,7 +575,7 @@ Components (props fixed so owners stay independent):
 - `Timeline` + `GraphCanvas` (E): `{ snapshot: RepoSnapshot; layout: GraphLayout; selectedHash: string|null; onSelect(hash:string):void }`
 - `Inspector` (E): `{ snapshot: RepoSnapshot; hash: string|null; onSelect(hash:string):void }`
 - `DiffView` (E): `{ files: FileDiff[]; loading: boolean }` — reusable for commits and working tree.
-- `StagingPanel` (F): `{ snapshot: RepoSnapshot; onStage(paths:string[]):void; onUnstage(paths:string[]):void; onDiscard(paths:string[]):void; onDiscardAll():void; onStageAll():void; onUnstageAll():void; onSelectFile(path:string,staged:boolean,oldPath:string|null):void }`. Discard is offered only on unstaged/untracked rows and always goes through a `ConfirmDialog` in `App`.
+- `StagingPanel` (F): `{ snapshot: RepoSnapshot; onStage(paths:string[]):void; onUnstage(paths:string[]):void; onDiscard(paths:string[]):void; onDiscardAll():void; onStageAll():void; onUnstageAll():void; onSelectFile(path:string,staged:boolean,oldPath:string|null):void; onRefresh():void; onNotice(message:string):void; onIgnoreError?(message:string,details?:string):void }`. Discard is offered only on unstaged/untracked rows and always goes through a `ConfirmDialog` in `App`. Untracked rows also expose an "Ignore…" menu (GIT-97) that calls `addToGitignore`, refreshes the snapshot and shows a toast.
 - `CommitComposer` (F): `{ stagedCount: number; identityOk: boolean; onCommit(summary:string, description:string):void }`
 - `EmptyState`, `ErrorToasts`, `ShortcutsOverlay`, `useShortcuts` (F).
 
@@ -941,6 +941,7 @@ for the decision and rationale.
 | `apply_working_patch` | `applyWorkingPatch` | `path`, `patch`, `target`, `reverse` | `WorkingTreeStatus` |
 | `stage_all` | `stageAll` | `path` | `WorkingTreeStatus` |
 | `unstage_all` | `unstageAll` | `path` | `WorkingTreeStatus` |
+| `add_to_gitignore` | `addToGitignore` | `path`, `pattern` | `AddGitignoreResult` |
 | `commit` | `commitChanges` | `path`, `opts` | `void` |
 | `create_worktree` | `createWorktree` | `path`, `opts` | `string` |
 | `remove_worktree` | `removeWorktree` | `path`, `worktreePath`, `force` | `void` |
@@ -1336,6 +1337,36 @@ refreshes and confirmation guardrails apply: **Create Branch Here** opens the
 `BranchNameDialog` with `startPoint = entry.oid`, **Cherry-Pick** calls
 `cherryPick(path, entry.oid)`, and **Reset Here…** opens `ResetDialog` with
 `hash = entry.oid` (Soft/Mixed/Hard confirmation).
+
+### Add to .gitignore (GIT-97)
+
+`add_to_gitignore(path, pattern)` is a mutating command on all three surfaces
+with flat camelCase `path` / `pattern` params. It returns the camelCase
+`AddGitignoreResult` model (`added`, `alreadyPresent`, `pattern`), defined in
+`git-core/src/staging.rs`, re-exported from `lib.rs` and mirrored in
+`ui/src/types.ts`. Both hosts run it through `WatcherState::blocking_with_clean`
+so the ignored file leaves Untracked and `.gitignore` enters Modified on the
+next refresh.
+
+The core trims and validates the rule (non-empty, single line — CR/LF/NUL are
+rejected) and normalises Windows backslashes to `/`. It resolves
+`<repo>/.gitignore` from the canonical root and rejects a symlink that escapes
+the repository. An exact rule already present (ignoring trailing whitespace) is
+not duplicated: the result reports `alreadyPresent: true`, `added: false`.
+Existing CRLF/LF style is preserved, a missing trailing newline is inserted
+before appending, and the write is atomic (temp file in the repo root plus
+rename). The UI offers three rules for an untracked path from
+`gitignorePatterns.ts`: the exact path, a `*.ext` rule (only when an extension
+exists) and the parent `dir/` rule (only when inside a subdirectory); dotfiles
+like `.env` get no extension rule.
+
+```ts
+interface AddGitignoreResult {
+  added: boolean;         // false when the rule was already present
+  alreadyPresent: boolean;
+  pattern: string;        // trimmed, slash-normalised rule
+}
+```
 
 GIT-85 adds `squash_commits` (`path`, `oldestOid`, `message`) and
 `create_fixup_commit` (`path`, `targetOid`). Their params are flat camelCase on

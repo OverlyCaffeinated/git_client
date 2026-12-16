@@ -126,6 +126,7 @@ pub fn run() {
             commands::set_branch_upstream,
             commands::stage_files,
             commands::unstage_files,
+            commands::add_to_gitignore,
             commands::discard_files,
             commands::apply_working_patch,
             commands::stage_all,

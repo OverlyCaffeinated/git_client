@@ -45,6 +45,8 @@ pub use reflog::get_reflog;
 // GIT-95: submodule status/update are free functions (like reflog/remotes); the
 // camelCase `SubmoduleInfo` model travels on both hosts via the RPC commands.
 pub use submodules::{list_submodules, update_submodules, SubmoduleInfo};
+// GIT-97: add a rule to the repository's .gitignore. Free function like reflog.
+pub use staging::{add_to_gitignore, AddGitignoreResult};
 // GIT-89 / GIT-90 / GIT-91: remote management, pull strategy and push options.
 pub use remotes::{
     add_remote, fetch_repo, list_remotes, pull_repo, redact_credentials, remove_remote,

@@ -38,6 +38,7 @@ const sources = {
   diff: read('git-core/src/diff.rs'),
   conflicts: read('git-core/src/conflicts.rs'),
   submodules: read('git-core/src/submodules.rs'),
+  staging: read('git-core/src/staging.rs'),
   doc: read('docs/CONTRACT.md'),
 };
 
@@ -341,6 +342,10 @@ for (const [method, key] of [
   ['remove_remote', 'name'],
   ['set_branch_upstream', 'branch'],
   ['set_branch_upstream', 'upstream'],
+  // GIT-97: adding an ignore rule uses flat camelCase path + pattern on all
+  // three surfaces.
+  ['add_to_gitignore', 'path'],
+  ['add_to_gitignore', 'pattern'],
 ]) {
   if (!ui.get(method)?.params.has(key)) fail(`${method}: UI does not send camelCase key '${key}'`);
   if (!tauri.get(method)?.has(key)) fail(`${method}: Tauri does not accept camelCase key '${key}'`);
@@ -1400,6 +1405,48 @@ for (const variant of ['clean', 'uninitialized', 'modified', 'conflicted']) {
 }
 if (!/Submodule status & update actions \(GIT-95\)/.test(sources.doc)) {
   fail('docs/CONTRACT.md must document the GIT-95 submodule status/update contract');
+}
+
+// GIT-97: add_to_gitignore mutates the work tree, so both hosts must refresh
+// WatcherState through blocking_with_clean or the next poll reports a false
+// external change.
+{
+  const method = 'add_to_gitignore';
+  const tauriPos = sources.tauri.indexOf(`pub async fn ${method}(`);
+  if (
+    tauriPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.tauri.slice(tauriPos, tauriPos + 900))
+  ) {
+    fail(`${method}: Tauri command must use blocking_with_clean (GIT-97)`);
+  }
+  const rpcPos = sources.rpc.indexOf(`"${method}" =>`);
+  if (
+    rpcPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.rpc.slice(rpcPos, rpcPos + 900))
+  ) {
+    fail(`${method}: git-rpc arm must use blocking_with_clean (GIT-97)`);
+  }
+}
+
+// GIT-97: the camelCase AddGitignoreResult model crosses both hosts verbatim.
+requireFields(
+  sources.types,
+  'export interface AddGitignoreResult {',
+  ['added', 'alreadyPresent', 'pattern'],
+  'AddGitignoreResult (ui/src/types.ts)',
+);
+requireFields(
+  sources.staging,
+  'pub struct AddGitignoreResult {',
+  ['pub added', 'pub already_present', 'pub pattern'],
+  'AddGitignoreResult (git-core/src/staging.rs)',
+);
+if (!hasCamelCaseSerde(sources.staging, 'AddGitignoreResult')) {
+  fail('AddGitignoreResult (git-core/src/staging.rs) must use #[serde(rename_all = "camelCase")]');
+}
+if (!/Add to \.gitignore \(GIT-97\)/.test(sources.doc) ||
+    !/add_to_gitignore/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document the GIT-97 add-to-gitignore contract');
 }
 
 if (problems.length > 0) {

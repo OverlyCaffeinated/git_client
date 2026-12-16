@@ -948,6 +948,18 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             })?;
             to_value(status)
         }
+        // GIT-97: append one rule to .gitignore. The watcher baseline is refreshed
+        // in the blocking pool so the ignored file leaves Untracked immediately.
+        "add_to_gitignore" => {
+            let path = param_string(params, "path")?;
+            let pattern = param_string(params, "pattern")?;
+            let result = blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let result = git_core::add_to_gitignore(repo.root(), &pattern)?;
+                Ok((repo.root().to_path_buf(), result))
+            })?;
+            to_value(result)
+        }
         // GIT-69: restore tracked work-tree edits and delete untracked entries,
         // both from explicit path lists. Same status-only return as staging.
         "discard_files" => {

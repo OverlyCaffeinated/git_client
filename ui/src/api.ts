@@ -7,6 +7,7 @@
  */
 import { host } from './host';
 import type {
+  AddGitignoreResult,
   BlameResult,
   BranchDeleteInfo,
   BranchOptions,
@@ -386,6 +387,10 @@ export const stageAll = (path: string): Promise<WorkingTreeStatus> =>
 
 export const unstageAll = (path: string): Promise<WorkingTreeStatus> =>
   host.invoke<WorkingTreeStatus>('unstage_all', { path });
+
+/** GIT-97: append one ignore rule. Flat camelCase `path` / `pattern` params. */
+export const addToGitignore = (path: string, pattern: string): Promise<AddGitignoreResult> =>
+  host.invoke<AddGitignoreResult>('add_to_gitignore', { path, pattern });
 
 /** The Rust command is called `commit`; the JS export avoids shadowing it. */
 export const commitChanges = (path: string, opts: CommitOptions): Promise<void> =>

@@ -73,15 +73,18 @@ export interface FullDiffModalProps {
   onClose(): void;
 }
 
+/* Semantic tokens with the dark desktop palette as fallbacks (as in
+   Inspector.tsx): var(--green)/var(--accent)/… follow the active theme, so
+   these badges stay readable in the desktop light theme and VS Code Light+. */
 const BADGE_COLORS: Record<string, { background: string; text: string }> = {
-  A: { background: 'rgba(46, 160, 67, 0.22)', text: '#7ee787' },
-  M: { background: 'rgba(210, 153, 34, 0.22)', text: '#e3b341' },
-  D: { background: 'rgba(248, 81, 73, 0.22)', text: '#ff7b72' },
-  R: { background: 'rgba(88, 166, 255, 0.22)', text: '#79c0ff' },
-  C: { background: 'rgba(88, 166, 255, 0.18)', text: '#a5d6ff' },
-  U: { background: 'rgba(163, 113, 247, 0.22)', text: '#d2a8ff' },
-  T: { background: 'rgba(210, 153, 34, 0.22)', text: '#e3b341' },
-  X: { background: 'rgba(248, 81, 73, 0.3)', text: '#ffa198' },
+  A: { background: 'var(--green-soft, rgba(46, 160, 67, 0.22))', text: 'var(--green, #7ee787)' },
+  M: { background: 'var(--amber-soft, rgba(210, 153, 34, 0.22))', text: 'var(--amber, #e3b341)' },
+  D: { background: 'var(--red-soft, rgba(248, 81, 73, 0.22))', text: 'var(--red, #ff7b72)' },
+  R: { background: 'var(--accent-soft, rgba(88, 166, 255, 0.22))', text: 'var(--accent, #79c0ff)' },
+  C: { background: 'var(--accent-soft, rgba(88, 166, 255, 0.18))', text: 'var(--accent, #a5d6ff)' },
+  U: { background: 'var(--purple-soft, rgba(163, 113, 247, 0.22))', text: 'var(--purple, #d2a8ff)' },
+  T: { background: 'var(--amber-soft, rgba(210, 153, 34, 0.22))', text: 'var(--amber, #e3b341)' },
+  X: { background: 'var(--red-soft, rgba(248, 81, 73, 0.3))', text: 'var(--red, #ffa198)' },
 };
 
 const fileId = (index: number): string => `full-diff-file-${index}`;
@@ -717,7 +720,10 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
             <div className="full-diff-file-list">
               {matchingFiles.map((file, index) => {
                 const badge = statusBadge(file.status);
-                const color = BADGE_COLORS[badge] ?? { background: '#30363d', text: '#c9d1d9' };
+                const color = BADGE_COLORS[badge] ?? {
+                  background: 'var(--bg-row, #30363d)',
+                  text: 'var(--text, #c9d1d9)',
+                };
                 const pathLabel =
                   file.oldPath && file.oldPath !== file.path
                     ? `${file.oldPath} → ${file.path}`

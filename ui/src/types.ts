@@ -236,6 +236,14 @@ export interface WorkingTreeStatus {
   hasConflicts: boolean;
 }
 
+/** GIT-97: outcome of appending one rule to `.gitignore`. Mirrors the
+  * camelCase `AddGitignoreResult` model from `git-core`. */
+export interface AddGitignoreResult {
+  added: boolean;
+  alreadyPresent: boolean;
+  pattern: string;
+}
+
 /**
  * The two buckets used by `discardFiles` (GIT-69). The UI derives them from the
  * status it displayed to the user; the backend never guesses which paths are
