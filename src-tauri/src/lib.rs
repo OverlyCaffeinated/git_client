@@ -101,6 +101,8 @@ pub fn run() {
             commands::cherry_pick,
             commands::revert_commit,
             commands::reset_branch,
+            commands::squash_commits,
+            commands::create_fixup_commit,
             commands::fetch_remote,
             commands::pull_remote,
             commands::push_remote,

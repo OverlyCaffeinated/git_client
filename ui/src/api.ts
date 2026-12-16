@@ -150,6 +150,17 @@ export const revertCommit = (path: string, hash: string): Promise<void> =>
 export const resetBranch = (path: string, hash: string, mode: ResetMode): Promise<void> =>
   host.invoke<void>('reset_branch', { path, hash, mode });
 
+/* GIT-85: quick squash / fixup commits. Flat camelCase params on every host;
+ * each returns the new commit OID and is followed by one scoped UI refresh. */
+export const squashCommits = (
+  path: string,
+  oldestOid: string,
+  message: string,
+): Promise<string> => host.invoke<string>('squash_commits', { path, oldestOid, message });
+
+export const createFixupCommit = (path: string, targetOid: string): Promise<string> =>
+  host.invoke<string>('create_fixup_commit', { path, targetOid });
+
 export const deleteBranch = (
   path: string,
   name: string,

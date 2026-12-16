@@ -329,6 +329,16 @@ export interface CommitOptions {
   amend?: boolean;
 }
 
+/**
+ * Availability of a Timeline context-menu action (GIT-85). `reason` is shown as
+ * the button's tooltip when the action is visible but disabled.
+ */
+export interface CommitActionState {
+  visible: boolean;
+  disabled: boolean;
+  reason?: string;
+}
+
 export interface BranchOptions {
   name: string;
   /** Commit hash or ref to branch from. Defaults to HEAD. */
