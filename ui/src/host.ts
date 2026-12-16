@@ -45,6 +45,13 @@ export type HostEvent =
 export interface HostBridge {
   kind: HostKind;
 
+  /**
+   * GIT-99: only the Tauri desktop owns the app chrome, so only it exposes the
+   * Light / Dark / System switcher. In the VS Code webview the `--vscode-*`
+   * tokens drive the palette and this switcher must stay hidden.
+   */
+  supportsThemeSwitcher: boolean;
+
   /** Invoke a command by its canonical name; args use camelCase keys. */
   invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
 

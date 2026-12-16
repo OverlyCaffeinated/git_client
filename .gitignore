@@ -18,6 +18,7 @@ ui/.vite/
 ui/tests/.commandPalette.test.cjs
 ui/tests/.graphWindow.test.cjs
 ui/tests/.hostVscode.test.cjs
+ui/tests/.theme.test.cjs
 ui/tests/.shortcuts.test.cjs
 ui/tests/.branchTree.test.cjs
 ui/tests/.worktrees.test.cjs
@@ -42,10 +43,13 @@ ui/tests/.tagManagement.test.cjs
 ui/tests/.commandLog.test.cjs
 ui/tests/.reflog.test.cjs
 ui/tests/.cloneRepo.test.cjs
+ui/tests/.commitQuality.test.cjs
 ui/tests/.pullStrategy.test.cjs
 ui/tests/.topBar.test.cjs
 ui/tests/.pushTags.test.cjs
 ui/tests/.remoteManager.test.cjs
+ui/tests/.submodules.test.cjs
+ui/tests/.gitignore.test.cjs
 
 # VS Code extension build output (generated from ui/dist-vscode)
 vscode-ext/dist/

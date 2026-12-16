@@ -10,12 +10,13 @@ use std::path::{Path, PathBuf};
 use tauri::State;
 
 use git_core::{
-    root_and_fingerprint, BlameResult, BranchDeleteInfo, BranchOptions, CommitOptions,
-    CommitSummary, ConflictFileContent, ConflictResolution, CreateWorktreeOptions, DiffOptions,
-    FileBlobContent, FileDiff, FileDiffSummary, FileHistoryPage, GitCommandLogEntry, GitError,
-    GitErrorKind, GitRepo, HistoryOptions, HistoryPage, OperationOutcome, PatchTarget,
-    PullStrategy, PushOptions, RebasePlanEntry, RebaseTodo, ReflogEntry, RemoteInfo, RepoSnapshot,
-    RepoValidation, RepoWatcher, ResetMode, Result, SnapshotOptions, TagDetails, WatcherState,
+    root_and_fingerprint, AddGitignoreResult, BlameResult, BranchDeleteInfo, BranchOptions,
+    CommitOptions, CommitSignature, CommitSummary, ConflictFileContent, ConflictResolution,
+    CreateWorktreeOptions, DiffOptions, FileBlobContent, FileDiff, FileDiffSummary,
+    FileHistoryPage, GitCommandLogEntry, GitError, GitErrorKind, GitRepo, HistoryOptions,
+    HistoryPage, OperationOutcome, PatchTarget, PullStrategy, PushOptions, RebasePlanEntry,
+    RebaseTodo, ReflogEntry, RemoteInfo, RepoCommitConfig, RepoSnapshot, RepoValidation,
+    RepoWatcher, ResetMode, Result, SnapshotOptions, SubmoduleInfo, TagDetails, WatcherState,
     WorkingTreeStatus,
 };
 
@@ -724,6 +725,23 @@ pub async fn unstage_all(path: String, state: State<'_, WatcherState>) -> Result
     .await
 }
 
+/// GIT-97: append one rule to the repository's `.gitignore`. This mutates the
+/// work tree (the ignored file leaves Untracked and `.gitignore` enters
+/// Modified), so the watcher baseline is refreshed like every other mutation.
+#[tauri::command]
+pub async fn add_to_gitignore(
+    path: String,
+    pattern: String,
+    state: State<'_, WatcherState>,
+) -> Result<AddGitignoreResult> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        let result = git_core::add_to_gitignore(r.root(), &pattern)?;
+        Ok((r.root().to_path_buf(), result))
+    })
+    .await
+}
+
 /// History/ref mutations do not build a snapshot here. The UI performs a
 /// single scoped `get_snapshot` refresh after success, so the commit walk and
 /// ref listing happen exactly once (never twice as before).
@@ -1031,6 +1049,31 @@ pub async fn prune_worktrees(path: String, state: State<'_, WatcherState>) -> Re
     .await
 }
 
+/// GIT-95: submodule listing is read-only — no watcher baseline is refreshed.
+/// Repositories without `.gitmodules` return an empty list without spawning git.
+#[tauri::command]
+pub async fn list_submodules(path: String) -> Result<Vec<SubmoduleInfo>> {
+    blocking(move || git_core::list_submodules(repo(&path)?.root())).await
+}
+
+/// GIT-95: updating submodules mutates their working trees, so both hosts
+/// refresh `WatcherState` through `blocking_with_clean` after the git call.
+#[tauri::command]
+pub async fn update_submodules(
+    path: String,
+    submodule_path: Option<String>,
+    init: bool,
+    recursive: bool,
+    state: State<'_, WatcherState>,
+) -> Result<String> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        let output = git_core::update_submodules(r.root(), submodule_path, init, recursive)?;
+        Ok((r.root().to_path_buf(), output))
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn head_label(path: String) -> Result<String> {
     blocking(move || repo(&path)?.head_label()).await
@@ -1074,6 +1117,39 @@ pub async fn init_repository(
     default_branch: Option<String>,
 ) -> Result<String> {
     blocking(move || git_core::init_repository(Path::new(&target_dir), default_branch)).await
+}
+
+// --- GIT-98: commit signing, identity and message guides --------------------
+
+/// GIT-98: effective identity / template / gpgsign settings. Read-only, so it
+/// never takes a watcher baseline.
+#[tauri::command]
+pub async fn get_repo_commit_config(path: String) -> Result<RepoCommitConfig> {
+    blocking(move || git_core::get_repo_commit_config(Path::new(&path))).await
+}
+
+/// GIT-98: write the repository-local identity. Like other ref/config mutations
+/// it refreshes `WatcherState` so the next poll cannot report our own change.
+#[tauri::command]
+pub async fn set_repo_identity(
+    path: String,
+    name: String,
+    email: String,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let root = repo(&path)?.root().to_path_buf();
+        git_core::set_repo_identity(&root, &name, &email)?;
+        Ok((root, ()))
+    })
+    .await
+}
+
+/// GIT-98: signature verification for one commit. Read-only; the core sets
+/// `GIT_TERMINAL_PROMPT=0` so no keyserver prompt can block the webview.
+#[tauri::command]
+pub async fn get_commit_signature(path: String, oid: String) -> Result<CommitSignature> {
+    blocking(move || git_core::get_commit_signature(Path::new(&path), &oid)).await
 }
 
 // Ensure GitError is part of the public command surface's error type.

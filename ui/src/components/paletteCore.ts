@@ -8,6 +8,7 @@
  */
 import { isShortcutEnabled, type ShortcutHostKind } from '../hooks/shortcutPolicy';
 import { rootKey } from '../path';
+import type { ThemePreference } from '../theme';
 import { PULL_CHOICES } from './pullStrategy';
 import type {
   BranchInfo,
@@ -59,9 +60,12 @@ export type PaletteAction =
         | 'openReflog'
         | 'toggleLeftSidebar'
         | 'toggleRightSidebar'
-        | 'toggleCommandLog';
+        | 'toggleCommandLog'
+        | 'updateSubmodules';
     }
   | { type: 'setScope'; scope: HistoryScope }
+  /** GIT-99: only emitted when the host owns the desktop theme. */
+  | { type: 'setTheme'; preference: ThemePreference }
   /** GIT-91: pull with an explicit strategy, bypassing the persisted default. */
   | { type: 'pullWithStrategy'; strategy: PullStrategy }
   | { type: 'interactiveRebase' }
@@ -335,6 +339,10 @@ export interface PaletteOptionalActions {
   stash?: boolean;
   compare?: boolean;
   newWorktree?: boolean;
+  /** GIT-95: only offered when the current repo declares submodules. */
+  submodules?: boolean;
+  /** GIT-99: desktop-only theme commands; VS Code uses its native theme. */
+  themeSwitcher?: boolean;
 }
 
 export interface PaletteBuildInput {
@@ -609,6 +617,24 @@ export function buildCommands(input: PaletteBuildInput): PaletteCommand[] {
     action: { type: 'shortcuts' },
   });
 
+  /* ---------- Desktop theme (GIT-99) ---------- */
+  if (optional.themeSwitcher) {
+    for (const [preference, label, detail] of [
+      ['light', 'Theme: Light', 'Use the high-contrast light desktop theme'],
+      ['dark', 'Theme: Dark', 'Use the dark desktop theme'],
+      ['system', 'Theme: Follow System', 'Follow the OS light/dark preference'],
+    ] as const) {
+      push({
+        id: `action:theme:${preference}`,
+        category: 'action',
+        label,
+        detail,
+        keywords: ['theme', 'appearance', 'color', 'scheme', preference],
+        action: { type: 'setTheme', preference },
+      });
+    }
+  }
+
   if (optional.stash) {
     push({
       id: 'action:stash',
@@ -640,6 +666,18 @@ export function buildCommands(input: PaletteBuildInput): PaletteCommand[] {
       keywords: ['worktree', 'add'],
       disabled: !hasRepo,
       action: { type: 'newWorktree' },
+    });
+  }
+  // GIT-95: available only for repositories that actually have submodules.
+  if (optional.submodules) {
+    push({
+      id: 'action:updateSubmodules',
+      category: 'action',
+      label: 'Update Submodules (Init & Recursive)',
+      detail: 'Initialize and update every submodule',
+      keywords: ['submodule', 'update', 'init', 'recursive', 'gitlink'],
+      disabled: !hasRepo || busy,
+      action: { type: 'updateSubmodules' },
     });
   }
 

@@ -23,6 +23,7 @@ pub mod repository;
 pub mod staging;
 pub mod stashes;
 pub mod status;
+pub mod submodules;
 pub mod util;
 pub mod watcher;
 pub mod worktrees;
@@ -31,12 +32,14 @@ pub mod worktrees;
 // handle; both hosts expose these two functions as plain commands.
 pub use activity::{clear_command_log, get_command_log, GitCommandLogEntry};
 pub use blame::{get_file_blame, BlameCommitMeta, BlameLine, BlameResult};
+pub use commit::{get_repo_commit_config, set_repo_identity};
 pub use conflicts::{get_conflict_file, resolve_conflict_file, ConflictFileContent, ConflictKind, ConflictResolution};
 pub use diff::{get_file_content_at_rev, DiffOptions, FileBlobContent};
 pub use editor_helper::{maybe_run as maybe_run_editor_helper, run_editor_helper};
 pub use error::{GitError, GitErrorKind, Result};
 // GIT-86: per-file history commands (free-function form, like conflict reading).
-pub use history::{get_file_diff_at_commit, get_file_history};
+// GIT-98: signature verification joins them as another read-only free function.
+pub use history::{get_commit_signature, get_file_diff_at_commit, get_file_history};
 pub use model::*;
 // GIT-93: reflog reading is a free function (like file history/blame); the
 // camelCase `ReflogEntry` model is exported by `pub use model::*` above.
@@ -44,6 +47,11 @@ pub use reflog::get_reflog;
 // GIT-96: clone/init create a repository from scratch and return its canonical
 // path; they are free functions (like `get_reflog`), not `GitRepo` methods.
 pub use repository::{clone_repository, init_repository};
+// GIT-95: submodule status/update are free functions (like reflog/remotes); the
+// camelCase `SubmoduleInfo` model travels on both hosts via the RPC commands.
+pub use submodules::{list_submodules, update_submodules, SubmoduleInfo};
+// GIT-97: add a rule to the repository's .gitignore. Free function like reflog.
+pub use staging::{add_to_gitignore, AddGitignoreResult};
 // GIT-89 / GIT-90 / GIT-91: remote management, pull strategy and push options.
 pub use remotes::{
     add_remote, fetch_repo, list_remotes, pull_repo, redact_credentials, remove_remote,

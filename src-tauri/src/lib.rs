@@ -129,6 +129,7 @@ pub fn run() {
             commands::set_branch_upstream,
             commands::stage_files,
             commands::unstage_files,
+            commands::add_to_gitignore,
             commands::discard_files,
             commands::apply_working_patch,
             commands::stage_all,
@@ -144,8 +145,13 @@ pub fn run() {
             commands::lock_worktree,
             commands::unlock_worktree,
             commands::prune_worktrees,
+            commands::list_submodules,
+            commands::update_submodules,
             commands::get_command_log,
             commands::clear_command_log,
+            commands::get_repo_commit_config,
+            commands::set_repo_identity,
+            commands::get_commit_signature,
         ])
         .run(tauri::generate_context!())
         .expect("error while running the Git client application");

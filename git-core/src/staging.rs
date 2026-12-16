@@ -1,8 +1,11 @@
 //! Index staging and working-tree diffs (GIT-21).
 
 use std::fs;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
 
 use crate::diff::{
     cap_total_lines, parse_unified_diff, DiffOptions, MAX_COMMIT_DIFF_LINES, MAX_DIFF_LINES,
@@ -651,6 +654,158 @@ fn stream_preview_lines<R: BufRead>(reader: &mut R) -> std::io::Result<PreviewSc
 /// Match `str::lines()`: drop a CR before LF and replace invalid UTF-8.
 fn preview_line(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes.strip_suffix(b"\r").unwrap_or(bytes)).into_owned()
+}
+
+/// Outcome of an "Add to .gitignore" request (GIT-97). `added` is false and
+/// `alreadyPresent` true when the exact rule was already in the file, so the UI
+/// can show a distinct, non-duplicating toast. `pattern` is the trimmed,
+/// slash-normalised rule that was checked/appended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddGitignoreResult {
+    pub added: bool,
+    pub already_present: bool,
+    pub pattern: String,
+}
+
+/// Distinguish concurrent temp files created by parallel "ignore" requests.
+static GITIGNORE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Validate a single `.gitignore` rule supplied by the UI (GIT-97).
+///
+/// The rule is trimmed, must be non-empty and single-line (no CR/LF/NUL), and
+/// Windows backslashes are normalised to `/` for Git's ignore syntax.
+fn normalize_ignore_pattern(pattern: &str) -> Result<String> {
+    // Check the raw input: `trim()` would otherwise hide a trailing newline and
+    // let one command inject several ignore rules.
+    if pattern.contains(['\r', '\n', '\0']) {
+        return Err(GitError::new(
+            GitErrorKind::InvalidPath,
+            "An ignore pattern must be a single line (no newlines or NUL bytes).",
+        ));
+    }
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Err(GitError::new(
+            GitErrorKind::InvalidPath,
+            "An ignore pattern must not be empty.",
+        ));
+    }
+    Ok(trimmed.replace('\\', "/"))
+}
+
+/// Write `contents` to `target` via a fresh temp file in the repository root
+/// and an atomic rename, so a crash mid-write can never leave a truncated
+/// `.gitignore`. The temp file lives beside the target (never in a temp dir)
+/// to keep the rename on one filesystem and out of symlinked directories.
+fn write_atomic_in_root(root: &Path, target: &Path, contents: &[u8]) -> Result<()> {
+    let seq = GITIGNORE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = root.join(format!(
+        ".gitignore.tmp-{}-{}",
+        std::process::id(),
+        seq
+    ));
+
+    let write = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        drop(file);
+        // `fs::rename` replaces an existing target on every platform (Windows
+        // uses MOVEFILE_REPLACE_EXISTING). Never delete the old `.gitignore`
+        // first: that would leave a window where a failed rename loses it.
+        fs::rename(&temp, target)
+    })();
+
+    if write.is_err() {
+        // Best effort: never leave the temp file behind on a failed write.
+        let _ = fs::remove_file(&temp);
+    }
+    write.map_err(GitError::io)
+}
+
+/// Append one rule to `<repo_path>/.gitignore` (GIT-97).
+///
+/// Safety: the repository root is canonicalised; if `.gitignore` resolves
+/// through a symlink, the resolved file must still sit directly in that root.
+/// A rule that is already present (ignoring trailing whitespace) is not
+/// duplicated. Existing line-ending style is preserved and a missing trailing
+/// newline is inserted before appending, so the last existing rule is never
+/// corrupted. Both hosts wrap this in `WatcherState::blocking_with_clean`.
+pub fn add_to_gitignore(repo_path: &Path, pattern: &str) -> Result<AddGitignoreResult> {
+    let normalized = normalize_ignore_pattern(pattern)?;
+    let root = fs::canonicalize(repo_path).map_err(GitError::io)?;
+    let gitignore = root.join(".gitignore");
+
+    // Resolve symlinks, then require the file to live directly in the repo
+    // root. A `.gitignore` pointing outside the repository is rejected.
+    let invalid_target = || {
+        GitError::new(
+            GitErrorKind::InvalidPath,
+            ".gitignore must resolve inside the repository root.",
+        )
+    };
+    let target = if fs::symlink_metadata(&gitignore)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        // A dangling symlink canonicalizes to NotFound. Falling back to the
+        // symlink path would replace the link itself, so a symlink must always
+        // resolve successfully to a file directly inside the repository root.
+        fs::canonicalize(&gitignore).map_err(|_| invalid_target())?
+    } else {
+        match fs::canonicalize(&gitignore) {
+            Ok(resolved) => resolved,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => gitignore.clone(),
+            Err(err) => return Err(GitError::io(err)),
+        }
+    };
+    if target.parent() != Some(root.as_path()) {
+        return Err(invalid_target());
+    }
+
+    let existing: Option<Vec<u8>> = match fs::read(&target) {
+        Ok(bytes) => Some(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(GitError::io(err)),
+    };
+
+    // An existing CRLF file keeps CRLF; new files default to LF.
+    let eol = if existing
+        .as_deref()
+        .is_some_and(|bytes| bytes.windows(2).any(|pair| pair == b"\r\n"))
+    {
+        "\r\n"
+    } else {
+        "\n"
+    };
+
+    if let Some(bytes) = &existing {
+        let already_present = String::from_utf8_lossy(bytes)
+            .lines()
+            .any(|line| line.trim_end().replace('\\', "/") == normalized);
+        if already_present {
+            return Ok(AddGitignoreResult {
+                added: false,
+                already_present: true,
+                pattern: normalized,
+            });
+        }
+    }
+
+    let mut contents = existing.unwrap_or_default();
+    if !contents.is_empty() && !contents.ends_with(b"\n") {
+        contents.extend_from_slice(eol.as_bytes());
+    }
+    contents.extend_from_slice(normalized.as_bytes());
+    contents.extend_from_slice(eol.as_bytes());
+
+    write_atomic_in_root(&root, &target, &contents)?;
+    Ok(AddGitignoreResult {
+        added: true,
+        already_present: false,
+        pattern: normalized,
+    })
 }
 
 #[cfg(test)]
@@ -1779,5 +1934,124 @@ mod tests {
             fs::read_to_string(t.dir.join("file.txt")).expect("file unchanged"),
             "a\nb\nc\n"
         );
+    }
+
+    // --- GIT-97: Add to .gitignore ---------------------------------------
+
+    #[test]
+    fn add_to_gitignore_creates_file_with_trailing_newline() {
+        let t = TestRepo::new();
+        // Surrounding whitespace is trimmed; the rule itself is preserved.
+        let result = add_to_gitignore(&t.dir, "  *.log  ").expect("add rule");
+        assert_eq!(
+            result,
+            AddGitignoreResult {
+                added: true,
+                already_present: false,
+                pattern: "*.log".to_string(),
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(t.dir.join(".gitignore")).expect("gitignore"),
+            "*.log\n"
+        );
+    }
+
+    #[test]
+    fn add_to_gitignore_appends_cleanly_without_trailing_newline() {
+        let t = TestRepo::new();
+        t.write(".gitignore", b"node_modules/");
+        let result = add_to_gitignore(&t.dir, "dist/").expect("append rule");
+        assert!(result.added && !result.already_present);
+        assert_eq!(
+            fs::read_to_string(t.dir.join(".gitignore")).expect("gitignore"),
+            "node_modules/\ndist/\n"
+        );
+    }
+
+    #[test]
+    fn add_to_gitignore_normalizes_backslashes_and_preserves_crlf() {
+        let t = TestRepo::new();
+        t.write(".gitignore", b"node_modules/\r\n");
+        let result = add_to_gitignore(&t.dir, "logs\\*.log").expect("append rule");
+        assert_eq!(result.pattern, "logs/*.log");
+        assert_eq!(
+            fs::read_to_string(t.dir.join(".gitignore")).expect("gitignore"),
+            "node_modules/\r\nlogs/*.log\r\n"
+        );
+    }
+
+    #[test]
+    fn add_to_gitignore_dedups_existing_pattern_ignoring_trailing_whitespace() {
+        let t = TestRepo::new();
+        t.write(".gitignore", b"*.log   \nnode_modules/\n");
+        let result = add_to_gitignore(&t.dir, "*.log").expect("dedup");
+        assert_eq!(
+            result,
+            AddGitignoreResult {
+                added: false,
+                already_present: true,
+                pattern: "*.log".to_string(),
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(t.dir.join(".gitignore")).expect("gitignore unchanged"),
+            "*.log   \nnode_modules/\n"
+        );
+    }
+
+    #[test]
+    fn add_to_gitignore_rejects_multiline_nul_and_empty_patterns() {
+        let t = TestRepo::new();
+        for bad in ["*.log\nsecret", "*.log\rsecret", "*.log\0secret", "   "] {
+            let err = add_to_gitignore(&t.dir, bad).expect_err("pattern must be rejected");
+            assert_eq!(err.kind, GitErrorKind::InvalidPath, "pattern {bad:?}");
+        }
+        assert!(!t.dir.join(".gitignore").exists(), "no file created");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_to_gitignore_rejects_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let t = TestRepo::new();
+        let outside = std::env::temp_dir().join(scratch_name("gitignore-outside"));
+        fs::write(&outside, b"outside secret\n").expect("outside file");
+        symlink(&outside, t.dir.join(".gitignore")).expect("symlink");
+
+        let err = add_to_gitignore(&t.dir, "*.log").expect_err("symlink escape must be rejected");
+        assert_eq!(err.kind, GitErrorKind::InvalidPath);
+        assert_eq!(
+            fs::read_to_string(&outside).expect("outside target intact"),
+            "outside secret\n"
+        );
+        let _ = fs::remove_file(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_to_gitignore_rejects_dangling_symlink_outside_repo() {
+        use std::os::unix::fs::symlink;
+
+        let t = TestRepo::new();
+        // The link points outside the work tree and its target does not exist,
+        // so canonicalize fails with NotFound. The caller used to treat that as
+        // "no .gitignore yet" and replace the symlink itself.
+        let outside = std::env::temp_dir().join(scratch_name("gitignore-dangling"));
+        assert!(!outside.exists());
+        symlink(&outside, t.dir.join(".gitignore")).expect("dangling symlink");
+
+        let err = add_to_gitignore(&t.dir, "*.log")
+            .expect_err("dangling symlink escape must be rejected");
+        assert_eq!(err.kind, GitErrorKind::InvalidPath);
+        // Neither the symlink nor its intended target may have been created.
+        assert!(
+            fs::symlink_metadata(t.dir.join(".gitignore"))
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false),
+            "the symlink must be left in place"
+        );
+        assert!(!outside.exists(), "no file created outside the repo");
     }
 }

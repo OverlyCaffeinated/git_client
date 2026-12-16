@@ -10,6 +10,7 @@ import type { HostBridge } from './host';
 
 export const host: HostBridge = {
   kind: 'tauri',
+  supportsThemeSwitcher: true,
 
   invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
     return tauriInvoke<T>(command, args);

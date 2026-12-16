@@ -96,6 +96,38 @@ export interface CommitSummary {
   body: string | null;
 }
 
+/** GIT-98: effective commit-authoring settings for the open repository. */
+export interface RepoCommitConfig {
+  /** Effective `user.name` (local override or global/system fallback). */
+  userName: string | null;
+  /** Effective `user.email` (local override or global/system fallback). */
+  userEmail: string | null;
+  /** True when either identity field is overridden in `--local` config. */
+  isLocalIdentity: boolean;
+  /** UTF-8 content of `commit.template`, capped at 64 KiB by the core. */
+  commitTemplate: string | null;
+  /** `git config --bool commit.gpgsign` resolved to true. */
+  gpgSignEnabled: boolean;
+}
+
+/** GIT-98: git's `%G?` verification status plus the optional signer/key id. */
+export type CommitSignatureStatus =
+  | 'good'
+  | 'bad'
+  | 'untrusted'
+  | 'expired_key'
+  | 'expired_sig'
+  | 'revoked'
+  | 'no_key'
+  | 'unsigned'
+  | 'unknown';
+
+export interface CommitSignature {
+  status: CommitSignatureStatus;
+  signer: string | null;
+  keyId: string | null;
+}
+
 /**
  * `Decoration` is ADJACENTLY tagged in Rust:
  * `#[serde(rename_all = "camelCase", tag = "type", content = "data")]`.
@@ -253,6 +285,14 @@ export interface WorkingTreeStatus {
   hasConflicts: boolean;
 }
 
+/** GIT-97: outcome of appending one rule to `.gitignore`. Mirrors the
+  * camelCase `AddGitignoreResult` model from `git-core`. */
+export interface AddGitignoreResult {
+  added: boolean;
+  alreadyPresent: boolean;
+  pattern: string;
+}
+
 /**
  * The two buckets used by `discardFiles` (GIT-69). The UI derives them from the
  * status it displayed to the user; the backend never guesses which paths are
@@ -295,6 +335,26 @@ export interface WorktreeInfo {
   isLocked: boolean;
   /** True when the worktree directory is missing on disk. */
   isPrunable: boolean;
+}
+
+/** Status of one submodule relative to the superproject index (GIT-95). */
+export type SubmoduleStatus = 'clean' | 'uninitialized' | 'modified' | 'conflicted';
+
+/** One entry from `git submodule status --recursive` (GIT-95). */
+export interface SubmoduleInfo {
+  /** Repository-relative POSIX path. */
+  path: string;
+  /** Resolved absolute path, used by the "Open in New Tab" action. */
+  absPath: string;
+  /** Full pinned commit OID recorded by the superproject. */
+  oid: string;
+  /** Short (seven-character) OID for compact display. */
+  shortOid: string;
+  /** Git's `describe` suffix when available. */
+  describe: string | null;
+  status: SubmoduleStatus;
+  /** URL from `.gitmodules`, when declared. */
+  url: string | null;
 }
 
 /** One conflicted file for the GIT-83 resolver. Wire values are snake_case. */

@@ -27,6 +27,8 @@ const sources = {
   ui: read('ui/src/api.ts'),
   activity: read('git-core/src/activity.rs'),
   blame: read('git-core/src/blame.rs'),
+  commit: read('git-core/src/commit.rs'),
+  history: read('git-core/src/history.rs'),
   remotes: read('git-core/src/remotes.rs'),
   tauri: read('src-tauri/src/commands.rs'),
   lib: read('src-tauri/src/lib.rs'),
@@ -37,6 +39,8 @@ const sources = {
   remotes: read('git-core/src/remotes.rs'),
   diff: read('git-core/src/diff.rs'),
   conflicts: read('git-core/src/conflicts.rs'),
+  submodules: read('git-core/src/submodules.rs'),
+  staging: read('git-core/src/staging.rs'),
   doc: read('docs/CONTRACT.md'),
 };
 
@@ -271,6 +275,13 @@ for (const [method, key] of [
   ['lock_worktree', 'reason'],
   ['unlock_worktree', 'worktreePath'],
   ['prune_worktrees', 'path'],
+  // GIT-95: submodule commands use flat camelCase keys on all three surfaces;
+  // submodulePath is nullable (null/omitted means update every submodule).
+  ['list_submodules', 'path'],
+  ['update_submodules', 'path'],
+  ['update_submodules', 'submodulePath'],
+  ['update_submodules', 'init'],
+  ['update_submodules', 'recursive'],
   // GIT-89: push options and remote-tag refspec inputs use flat camelCase keys
   // on all three surfaces; forceWithLease is the only exposed force mode.
   ['push_remote', 'options'],
@@ -333,6 +344,18 @@ for (const [method, key] of [
   ['remove_remote', 'name'],
   ['set_branch_upstream', 'branch'],
   ['set_branch_upstream', 'upstream'],
+  // GIT-98: commit authoring config/signature reads and the local identity
+  // write use flat camelCase keys on all three surfaces.
+  ['get_repo_commit_config', 'path'],
+  ['set_repo_identity', 'path'],
+  ['set_repo_identity', 'name'],
+  ['set_repo_identity', 'email'],
+  ['get_commit_signature', 'path'],
+  ['get_commit_signature', 'oid'],
+  // GIT-97: adding an ignore rule uses flat camelCase path + pattern on all
+  // three surfaces.
+  ['add_to_gitignore', 'path'],
+  ['add_to_gitignore', 'pattern'],
 ]) {
   if (!ui.get(method)?.params.has(key)) fail(`${method}: UI does not send camelCase key '${key}'`);
   if (!tauri.get(method)?.has(key)) fail(`${method}: Tauri does not accept camelCase key '${key}'`);
@@ -418,6 +441,36 @@ for (const method of [
     !/blocking_with_clean\(/.test(sources.rpc.slice(rpcPos, rpcPos + 900))
   ) {
     fail(`${method}: git-rpc arm must use blocking_with_clean (GIT-77)`);
+  }
+}
+
+// GIT-95: updating submodules mutates their working trees, so BOTH hosts must
+// refresh WatcherState; listing is read-only and must not touch it.
+{
+  const tauriPos = sources.tauri.indexOf('pub async fn update_submodules(');
+  if (
+    tauriPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.tauri.slice(tauriPos, tauriPos + 900))
+  ) {
+    fail('update_submodules: Tauri command must use blocking_with_clean (GIT-95)');
+  }
+  const rpcPos = sources.rpc.indexOf('"update_submodules" =>');
+  if (
+    rpcPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.rpc.slice(rpcPos, rpcPos + 900))
+  ) {
+    fail('update_submodules: git-rpc arm must use blocking_with_clean (GIT-95)');
+  }
+  for (const [surface, source, methodName] of [
+    ['Tauri', sources.tauri, 'pub async fn list_submodules('],
+    ['git-rpc', sources.rpc, '"list_submodules" =>'],
+  ]) {
+    const at = source.indexOf(methodName);
+    // Keep the window inside this single small arm/function: the immediately
+    // following update_submodules arm legitimately uses blocking_with_clean.
+    if (at === -1 || /blocking_with_clean/.test(source.slice(at, at + 160))) {
+      fail(`${methodName}: ${surface} must not refresh WatcherState (GIT-95)`);
+    }
   }
 }
 
@@ -1358,6 +1411,174 @@ if (!/Remote management & fetch --prune \(GIT-90\)/.test(sources.doc) ||
     !/RemoteInfo/.test(sources.doc)) {
   fail('docs/CONTRACT.md must document remote management and RemoteInfo (GIT-90)');
 }
+// GIT-95: SubmoduleInfo crosses both hosts verbatim. The Rust struct lives in
+// submodules.rs (exported from lib.rs) and the TS mirror lives in types.ts.
+requireFields(
+  sources.types,
+  'export interface SubmoduleInfo {',
+  ['path', 'absPath', 'oid', 'shortOid', 'describe', 'status', 'url'],
+  'SubmoduleInfo (ui/src/types.ts)',
+);
+requireFields(
+  sources.submodules,
+  'pub struct SubmoduleInfo {',
+  [
+    'pub path',
+    'pub abs_path',
+    'pub oid',
+    'pub short_oid',
+    'pub describe',
+    'pub status',
+    'pub url',
+  ],
+  'SubmoduleInfo (git-core/src/submodules.rs)',
+);
+if (!hasCamelCaseSerde(sources.submodules, 'SubmoduleInfo')) {
+  fail('SubmoduleInfo (git-core/src/submodules.rs) must use #[serde(rename_all = "camelCase")]');
+}
+const submoduleStatusTs = sources.types.match(/export type SubmoduleStatus = [^;]+;/)?.[0] ?? '';
+for (const variant of ['clean', 'uninitialized', 'modified', 'conflicted']) {
+  if (!submoduleStatusTs.includes(`'${variant}'`)) {
+    fail(`SubmoduleStatus (ui/src/types.ts) is missing wire value '${variant}' (GIT-95)`);
+  }
+}
+if (!/Submodule status & update actions \(GIT-95\)/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document the GIT-95 submodule status/update contract');
+}
+
+// GIT-97: add_to_gitignore mutates the work tree, so both hosts must refresh
+// WatcherState through blocking_with_clean or the next poll reports a false
+// external change.
+{
+  const method = 'add_to_gitignore';
+  const tauriPos = sources.tauri.indexOf(`pub async fn ${method}(`);
+  if (
+    tauriPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.tauri.slice(tauriPos, tauriPos + 900))
+  ) {
+    fail(`${method}: Tauri command must use blocking_with_clean (GIT-97)`);
+  }
+  const rpcPos = sources.rpc.indexOf(`"${method}" =>`);
+  if (
+    rpcPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.rpc.slice(rpcPos, rpcPos + 900))
+  ) {
+    fail(`${method}: git-rpc arm must use blocking_with_clean (GIT-97)`);
+  }
+}
+
+// GIT-97: the camelCase AddGitignoreResult model crosses both hosts verbatim.
+requireFields(
+  sources.types,
+  'export interface AddGitignoreResult {',
+  ['added', 'alreadyPresent', 'pattern'],
+  'AddGitignoreResult (ui/src/types.ts)',
+);
+requireFields(
+  sources.staging,
+  'pub struct AddGitignoreResult {',
+  ['pub added', 'pub already_present', 'pub pattern'],
+  'AddGitignoreResult (git-core/src/staging.rs)',
+);
+if (!hasCamelCaseSerde(sources.staging, 'AddGitignoreResult')) {
+  fail('AddGitignoreResult (git-core/src/staging.rs) must use #[serde(rename_all = "camelCase")]');
+}
+if (!/Add to \.gitignore \(GIT-97\)/.test(sources.doc) ||
+    !/add_to_gitignore/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document the GIT-97 add-to-gitignore contract');
+}
+
+// GIT-98: commit signing, identity and message guides. Both read models cross
+// every host verbatim, and the identity write refreshes WatcherState in BOTH
+// hosts so a poll cannot mistake our own config change for an external one.
+{
+  const tauriPos = sources.tauri.indexOf('pub async fn set_repo_identity(');
+  if (
+    tauriPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.tauri.slice(tauriPos, tauriPos + 900))
+  ) {
+    fail('set_repo_identity: Tauri command must use blocking_with_clean (GIT-98)');
+  }
+  const rpcPos = sources.rpc.indexOf('"set_repo_identity" =>');
+  if (
+    rpcPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.rpc.slice(rpcPos, rpcPos + 900))
+  ) {
+    fail('set_repo_identity: git-rpc arm must use blocking_with_clean (GIT-98)');
+  }
+  for (const [surface, source, methodName] of [
+    ['Tauri', sources.tauri, 'pub async fn get_repo_commit_config('],
+    ['git-rpc', sources.rpc, '"get_repo_commit_config" =>'],
+    ['Tauri', sources.tauri, 'pub async fn get_commit_signature('],
+    ['git-rpc', sources.rpc, '"get_commit_signature" =>'],
+  ]) {
+    const at = source.indexOf(methodName);
+    if (at === -1 || /blocking_with_clean/.test(source.slice(at, at + 500))) {
+      fail(`${methodName}: ${surface} must not refresh WatcherState (GIT-98)`);
+    }
+  }
+}
+requireFields(
+  sources.types,
+  'export interface RepoCommitConfig {',
+  ['userName', 'userEmail', 'isLocalIdentity', 'commitTemplate', 'gpgSignEnabled'],
+  'RepoCommitConfig (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct RepoCommitConfig {',
+  [
+    'pub user_name',
+    'pub user_email',
+    'pub is_local_identity',
+    'pub commit_template',
+    'pub gpg_sign_enabled',
+  ],
+  'RepoCommitConfig (git-core/src/model.rs)',
+);
+requireFields(
+  sources.types,
+  'export interface CommitSignature {',
+  ['status', 'signer', 'keyId'],
+  'CommitSignature (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct CommitSignature {',
+  ['pub status', 'pub signer', 'pub key_id'],
+  'CommitSignature (git-core/src/model.rs)',
+);
+for (const structName of ['RepoCommitConfig', 'CommitSignature']) {
+  if (!hasCamelCaseSerde(sources.model, structName)) {
+    fail(`${structName} (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]`);
+  }
+}
+const signatureStatusTs = sources.types.match(/export type CommitSignatureStatus =[^;]+;/)?.[0] ?? '';
+const signatureStatusRs = block(sources.history, 'fn signature_status(code: char)');
+for (const [wire, code] of [
+  ['good', 'G'],
+  ['bad', 'B'],
+  ['untrusted', 'U'],
+  ['expired_key', 'X'],
+  ['expired_sig', 'Y'],
+  ['revoked', 'R'],
+  ['no_key', 'E'],
+  ['unsigned', 'N'],
+]) {
+  if (!signatureStatusTs.includes(`'${wire}'`)) {
+    fail(`CommitSignatureStatus (ui/src/types.ts) is missing wire value '${wire}' (GIT-98)`);
+  }
+  if (!new RegExp(`'${code}'\\s*=>\\s*"${wire}"`).test(signatureStatusRs)) {
+    fail(`signature_status (git-core/src/history.rs) is missing code '${code}' -> '${wire}' (GIT-98)`);
+  }
+}
+if (
+  !/Commit signing, identity and message guides \(GIT-98\)/.test(sources.doc) ||
+  !/get_repo_commit_config/.test(sources.doc)
+) {
+  fail('docs/CONTRACT.md must document the GIT-98 commit quality contract');
+}
+
 if (problems.length > 0) {
   console.error('Contract parity FAILED:');
   for (const problem of problems) console.error(`  - ${problem}`);
