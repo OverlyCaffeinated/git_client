@@ -98,6 +98,13 @@ export type HistoryScope = 'currentBranch' | 'allRefs';
 /** `git reset` mode for `resetBranch` (GIT-74); mirrors `git_core::ResetMode`. */
 export type ResetMode = 'soft' | 'mixed' | 'hard';
 
+/**
+ * GIT-91: wire values of `git_core::PullStrategy` (serde kebab-case). `default`
+ * honours the repository/global `pull.*` config; the other three map to
+ * `--no-rebase`, `--rebase` and `--ff-only` respectively.
+ */
+export type PullStrategy = 'default' | 'merge' | 'rebase' | 'ff-only';
+
 /** Options for one page of history. Omitted/null fields use defaults. */
 export interface HistoryOptions {
   /** Default 1000, clamped to 1..=5000. */

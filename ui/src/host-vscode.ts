@@ -15,6 +15,7 @@
  * is rejected as-is so the shared UI can render its friendly/hint/details
  * fields exactly as the desktop host does.
  */
+import { isPullStrategy } from './components/pullStrategy';
 import type { GitError } from './types';
 import type { HostBridge, HostConfig, HostEvent } from './host';
 
@@ -81,6 +82,11 @@ function configFrom(value: Record<string, unknown>): HostConfig {
   }
   if (typeof value.defaultHistoryScope === 'string') {
     config.defaultHistoryScope = value.defaultHistoryScope;
+  }
+  // GIT-91: ignore an unknown strategy so a stale/invalid host setting cannot
+  // override a valid value already held by the UI.
+  if (isPullStrategy(value.defaultPullStrategy)) {
+    config.defaultPullStrategy = value.defaultPullStrategy;
   }
   return config;
 }

@@ -609,7 +609,23 @@ impl GitRepo {
     /// against `origin` or the sole remote. Detached/unborn HEAD is rejected.
     pub fn push(&self) -> Result<()>;
 }
+
+// GIT-91: explicit pull strategy. `None` == Default (plain `git pull`).
+pub fn pull_repo(repo_path: &Path, strategy: Option<PullStrategy>) -> Result<OperationOutcome>;
+
+#[serde(rename_all = "kebab-case")]
+pub enum PullStrategy { Default, Merge, Rebase, FfOnly }
 ```
+
+`PullStrategy` is deserialized strictly from its four kebab-case wire values
+(`default` | `merge` | `rebase` | `ff-only`); user strings never become git
+flags. It maps to no flag / `--no-rebase` / `--rebase` / `--ff-only`
+respectively. Every pull runs with `GIT_TERMINAL_PROMPT=0` **and**
+`GIT_EDITOR=true`, so a `--no-rebase` merge commit can never block on an
+editor. A merge/rebase conflict is returned as
+`OperationOutcome::Conflicts` (`{ type: 'conflicts', message }`) with the
+operation state left in place for the existing Continue/Abort banner; other
+failures remain `GitError`s.
 
 All git invocations inherit `GIT_TERMINAL_PROMPT=0` from the shared
 `git-core/src/util.rs` command builder, so credential prompts can never hang
@@ -623,22 +639,57 @@ actionable messages; pull merge/rebase conflicts map to
 
 ```rust
 async fn fetch_remote(path: String, state: State<_, WatcherState>) -> Result<()>;
-async fn pull_remote(path: String, state: State<_, WatcherState>) -> Result<()>;
+async fn pull_remote(
+    path: String,
+    strategy: Option<PullStrategy>,
+    state: State<_, WatcherState>,
+) -> Result<OperationOutcome>;
 async fn push_remote(path: String, state: State<_, WatcherState>) -> Result<()>;
 ```
 
-Each uses `blocking_with_clean`: the network I/O runs on the blocking pool and
-`WatcherState` is refreshed so the next external-change poll is not confused by
-our own sync. Each returns `void`; the UI then issues one scoped snapshot
-refresh (GIT-63).
+Fetch and push use `blocking_with_clean`: the network I/O runs on the blocking
+pool and `WatcherState` is refreshed so the next external-change poll is not
+confused by our own sync. They return `void`; the UI then issues one scoped
+snapshot refresh (GIT-63). Pull uses `blocking_with_clean_result` (GIT-91) so a
+merge/rebase conflict still refreshes the baseline and returns an
+`OperationOutcome`; the UI refreshes the originating tab and shows the
+operation banner immediately.
 
 ### Frontend (`ui/src/api.ts`)
 
 ```ts
 fetchRemote(path: string): Promise<void>  // invoke('fetch_remote', { path })
-pullRemote(path: string): Promise<void>   // invoke('pull_remote', { path })
+pullRemote(path: string, strategy?: PullStrategy | null): Promise<OperationOutcome>
+    // invoke('pull_remote', { path, strategy })
 pushRemote(path: string): Promise<void>   // invoke('push_remote', { path })
 ```
+
+`PullStrategy` is a flat string parameter on all three surfaces (ui, Tauri and
+git-rpc), never nested inside an `opts` object. `strategy: null` or an omitted
+field means "Git config default".
+
+### Pull strategy selector (GIT-91)
+
+The TopBar Pull control is a split button. Its primary click invokes
+`pullRemote(path, config.defaultPullStrategy)` with a tooltip naming the active
+strategy (`Pull (Rebase)`); the caret menu offers `Pull (Merge)`,
+`Pull (Rebase)`, `Pull (Fast-Forward Only)`, `Pull (Git Config Default)` and a
+"Set as Default Strategy" item that persists the highlighted choice. Palette
+commands `Pull (Merge)`, `Pull (Rebase)` and `Pull (Fast-Forward Only)` call the
+same handler with an explicit strategy.
+
+`AppConfig.defaultPullStrategy` is persisted with the other preferences through
+`HostBridge.getStoredValue` / `setStoredValue` (`git.settings.config`) and is
+validated against the four allowed values on every load, host event and write.
+The VS Code extension contributes `gitClient.defaultPullStrategy`
+(`default | merge | rebase | ff-only`, default `default`) and pushes it into the
+webview's config event (`HostConfig.defaultPullStrategy`) on `ready` and on
+setting changes; the webview keeps it in `setState` storage when the user
+overrides the default in-app.
+
+A pull returning `{ type: 'conflicts' }` triggers exactly one scoped refresh of
+the originating tab, so `RepoSnapshot.operation` shows the in-progress
+Continue/Abort banner and the conflicted files appear without another click.
 
 ## Dual-host architecture and JSON-RPC wire contract (GIT-53 / GIT-52)
 
@@ -776,7 +827,7 @@ for the decision and rationale.
 | `get_conflict_file` | `getConflictFile` | `path`, `filePath` | `ConflictFileContent` |
 | `resolve_conflict_file` | `resolveConflictFile` | `path`, `filePath`, `resolution` | `void` |
 | `fetch_remote` | `fetchRemote` | `path` | `void` |
-| `pull_remote` | `pullRemote` | `path` | `void` |
+| `pull_remote` | `pullRemote` | `path`, `strategy` | `OperationOutcome` |
 | `push_remote` | `pushRemote` | `path` | `void` |
 | `stage_files` | `stageFiles` | `path`, `paths` | `WorkingTreeStatus` |
 | `unstage_files` | `unstageFiles` | `path`, `paths` | `WorkingTreeStatus` |

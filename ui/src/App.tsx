@@ -20,6 +20,7 @@ import type {
   GraphLayout,
   GraphRow,
   OperationOutcome,
+  PullStrategy,
   RepoSnapshot,
   ResetMode,
   WorkingTreeStatus,
@@ -116,6 +117,21 @@ function errorDetails(error: unknown): string | undefined {
 function isConflictError(error: unknown): boolean {
   const kind = asError(error).kind;
   return typeof kind === 'string' && kind.toLowerCase() === 'conflict';
+}
+
+/** GIT-91: a pull reports conflicts as a normal, tagged OperationOutcome. */
+function asOperationOutcome(value: unknown): OperationOutcome | null {
+  if (!value || typeof value !== 'object') return null;
+  const outcome = value as Partial<OperationOutcome>;
+  if (
+    (outcome.type === 'completed' ||
+      outcome.type === 'stoppedForEdit' ||
+      outcome.type === 'conflicts') &&
+    typeof outcome.message === 'string'
+  ) {
+    return outcome as OperationOutcome;
+  }
+  return null;
 }
 
 /** Staging commands return only WorkingTreeStatus (GIT-63). */
@@ -1295,11 +1311,21 @@ export default function App() {
       setSyncingTabs((prev) => ({ ...prev, [originTabId]: operation }));
       try {
         const result = await call(originPath);
+        const outcome = asOperationOutcome(result);
         const snap = snapshotFrom(result);
         if (snap) applySnapshot(originTabId, snap, originPath);
-        else await refreshTab(originTabId); // one scoped refresh only
-        pushToast('success', success);
+        // GIT-91: a conflicted pull returns an OperationOutcome, so this one
+        // scoped refresh also loads RepoSnapshot.operation and shows the
+        // Continue/Abort banner with the conflicted files immediately.
+        else await refreshTab(originTabId);
+        if (outcome && outcome.type !== 'completed') {
+          pushToast('warning', outcome.message);
+        } else {
+          pushToast('success', success);
+        }
       } catch (error) {
+        // A host that still rejects with a conflict error must refresh too.
+        if (isConflictError(error)) await refreshTab(originTabId);
         pushToast('error', errorMessage(error), errorDetails(error));
       } finally {
         syncInFlight.current[originTabId] = false;
@@ -1313,9 +1339,17 @@ export default function App() {
     void runSync('fetch', api.fetchRemote, 'Fetched remote changes.');
   }, [runSync]);
 
-  const handlePull = useCallback(() => {
-    void runSync('pull', api.pullRemote, 'Pulled latest changes.');
-  }, [runSync]);
+  /** The primary button passes the persisted default; menu/palette pass one. */
+  const handlePull = useCallback(
+    (strategy?: PullStrategy) => {
+      void runSync(
+        'pull',
+        (path) => api.pullRemote(path, strategy ?? null),
+        'Pulled latest changes.',
+      );
+    },
+    [runSync],
+  );
 
   const handlePush = useCallback(() => {
     void runSync('push', api.pushRemote, 'Pushed changes to remote.');
@@ -1822,6 +1856,9 @@ export default function App() {
           break;
         case 'pull':
           handlePull();
+          break;
+        case 'pullWithStrategy':
+          handlePull(action.strategy);
           break;
         case 'push':
           handlePush();

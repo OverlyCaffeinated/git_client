@@ -33,6 +33,8 @@ pub use error::{GitError, GitErrorKind, Result};
 // GIT-86: per-file history commands (free-function form, like conflict reading).
 pub use history::{get_file_diff_at_commit, get_file_history};
 pub use model::*;
+// GIT-91: the pull strategy is a command parameter on both hosts, not a model.
+pub use remotes::{pull_repo, PullStrategy};
 pub use watcher::{root_and_fingerprint, RepoWatcher, WatcherState};
 
 use std::path::PathBuf;

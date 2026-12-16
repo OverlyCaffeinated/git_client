@@ -13,8 +13,9 @@ use common::{
     write_file, write_text, Fixture, TempDir, WithoutIdentity,
 };
 use git_core::{
-    graph, BranchOptions, CommitOptions, CommitSummary, Decoration, FileStatus, GitErrorKind,
-    GitRepo, HistoryOptions, HistoryScope, LineOrigin, RepoOperation, SnapshotOptions,
+    graph, pull_repo, BranchOptions, CommitOptions, CommitSummary, Decoration, FileStatus,
+    GitErrorKind, GitRepo, HistoryOptions, HistoryScope, LineOrigin, OperationOutcome, PullStrategy,
+    RepoOperation, SnapshotOptions,
 };
 
 /// `walk_history` must be topological, and every parent must be present in the
@@ -1081,6 +1082,119 @@ fn pull_integrates_upstream_and_reports_conflicts_detached_and_no_upstream() {
         "conflict markers must be left for the user to resolve"
     );
     assert_eq!(remote.tip(&branch), peer_conflict_tip);
+}
+
+/// Build a diverged pair: each side adds its own file on top of the shared
+/// base commit. Neither side conflicts, so merge and rebase can both succeed.
+fn diverged_pair(label: &str) -> (BareRemote, Fixture, TempDir, String, String) {
+    let (remote, local) = local_with_bare_remote(label);
+    let peer = clone_remote(&remote.url(), &format!("{label}-peer"));
+    write_text(local.path(), "local.txt", "local\n");
+    let local_tip = commit_all(local.path(), "local change");
+    write_text(peer.path(), "peer.txt", "peer\n");
+    let peer_tip = commit_all(peer.path(), "peer change");
+    git(peer.path(), &["push", "-q", "origin", &local.branch]);
+    (remote, local, peer, local_tip, peer_tip)
+}
+
+#[test]
+fn pull_ff_only_refuses_diverged_branches_without_moving_head() {
+    let (remote, local, _peer, local_tip, peer_tip) = diverged_pair("pull-ff-only");
+    let root = local.path();
+
+    let err = pull_repo(root, Some(PullStrategy::FfOnly))
+        .expect_err("--ff-only must refuse a non-fast-forward pull");
+    // A refused fast-forward is not a conflict: no operation state is left.
+    assert_ne!(err.kind, GitErrorKind::Conflict, "{err:?}");
+    assert!(err.message.len() > 20);
+    assert_eq!(git_text(root, &["rev-parse", "HEAD"]), local_tip);
+    assert_eq!(remote.tip(&local.branch), peer_tip);
+    assert!(!root.join("peer.txt").exists(), "remote commit must not be applied");
+    assert_eq!(
+        local.repo.snapshot().expect("snapshot").operation,
+        None,
+        "a refused fast-forward must not start an operation"
+    );
+}
+
+#[test]
+fn pull_merge_creates_two_parent_commit_without_waiting_for_an_editor() {
+    let (_remote, local, _peer, local_tip, peer_tip) = diverged_pair("pull-merge");
+    let root = local.path();
+
+    let outcome = pull_repo(root, Some(PullStrategy::Merge)).expect("merge pull");
+    assert!(matches!(outcome, OperationOutcome::Completed { .. }), "{outcome:?}");
+
+    // A new merge commit has both tips as parents, and neither file was lost.
+    let head_line = git_text(root, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    let hashes: Vec<&str> = head_line.split_whitespace().collect();
+    assert_eq!(hashes.len(), 3, "expected a 2-parent merge commit: {head_line}");
+    assert_eq!(hashes[0], git_text(root, &["rev-parse", "HEAD"]));
+    assert!(hashes[1..].contains(&local_tip.as_str()));
+    assert!(hashes[1..].contains(&peer_tip.as_str()));
+    assert_eq!(read_text(root, "local.txt"), "local\n");
+    assert_eq!(read_text(root, "peer.txt"), "peer\n");
+    assert_eq!(local.repo.snapshot().expect("snapshot").operation, None);
+
+    // GIT_EDITOR=true is installed by the shared no-editor runner, so this
+    // test would hang forever if a commit-message editor were ever launched.
+}
+
+#[test]
+fn pull_rebase_replays_the_local_commit_linearly_on_top_of_upstream() {
+    let (_remote, local, _peer, _local_tip, peer_tip) = diverged_pair("pull-rebase");
+    let root = local.path();
+
+    let outcome = pull_repo(root, Some(PullStrategy::Rebase)).expect("rebase pull");
+    assert!(matches!(outcome, OperationOutcome::Completed { .. }), "{outcome:?}");
+
+    // Rebase creates no merge commit: HEAD has exactly one parent, the tip we
+    // pulled, and the local subject is replayed on top of it.
+    let head_line = git_text(root, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    let hashes: Vec<&str> = head_line.split_whitespace().collect();
+    assert_eq!(hashes.len(), 2, "rebase must stay linear: {head_line}");
+    assert_eq!(hashes[1], peer_tip);
+    assert_eq!(git_text(root, &["log", "-1", "--format=%s"]), "local change");
+    assert_eq!(read_text(root, "local.txt"), "local\n");
+    assert_eq!(read_text(root, "peer.txt"), "peer\n");
+    assert_eq!(local.repo.snapshot().expect("snapshot").operation, None);
+}
+
+#[test]
+fn pull_conflicts_leave_operation_state_and_return_a_conflict_outcome() {
+    for strategy in [PullStrategy::Merge, PullStrategy::Rebase] {
+        let (remote, local, _peer, _local_tip, _peer_tip) =
+            diverged_pair(&format!("pull-conflict-{:?}", strategy));
+        let root = local.path();
+
+        // Both sides edit the SAME line so the integration cannot be automatic.
+        write_text(root, "base.txt", "local version\n");
+        let local_tip = commit_all(root, "local conflicting change");
+        let peer = clone_remote(&remote.url(), &format!("peer-{:?}", strategy));
+        write_text(peer.path(), "base.txt", "peer version\n");
+        let peer_tip = commit_all(peer.path(), "peer conflicting change");
+        git(peer.path(), &["push", "-q", "origin", &local.branch]);
+        assert_ne!(local_tip, peer_tip);
+
+        let outcome = pull_repo(root, Some(strategy)).expect("conflict is a normal outcome");
+        match &outcome {
+            OperationOutcome::Conflicts { message } => {
+                assert!(message.to_lowercase().contains("conflict"), "{message}");
+            }
+            other => panic!("expected Conflicts outcome, got {other:?}"),
+        }
+        let expected = match strategy {
+            PullStrategy::Rebase => RepoOperation::Rebase,
+            _ => RepoOperation::Merge,
+        };
+        let snapshot = local.repo.snapshot().expect("snapshot after conflicting pull");
+        assert_eq!(snapshot.operation, Some(expected));
+        assert!(
+            snapshot.status.expect("status").has_conflicts,
+            "conflicted paths must be visible without another refresh"
+        );
+        assert!(read_text(root, "base.txt").contains("<<<<<<<"));
+    }
 }
 
 #[test]

@@ -6,7 +6,8 @@ import {
   MIN_HISTORY_LIMIT,
   useApp,
 } from '../store';
-import type { RepoSnapshot } from '../types';
+import { PULL_CHOICES, choiceFor, highlightStrategy, pullTooltip } from './pullStrategy';
+import type { PullStrategy, RepoSnapshot } from '../types';
 
 /** The remote operation currently in flight for the active tab. */
 export type SyncOperation = 'fetch' | 'pull' | 'push';
@@ -23,7 +24,8 @@ export interface TopBarProps {
   onJumpHead?: () => void;
   /** Optional remote sync handlers; rendered only while a repo is open. */
   onFetch?: () => void;
-  onPull?: () => void;
+  /** The primary button passes the persisted default; menu items pass theirs. */
+  onPull?: (strategy?: PullStrategy) => void;
   onPush?: () => void;
   /** Active sync operation for this tab, or null when idle. */
   syncing?: SyncOperation | null;
@@ -113,8 +115,13 @@ export function TopBar({
   // Keep the page size as a draft string while typing: clamping on every
   // keystroke would turn "2" into "100" before "250" can be entered.
   const [pageSizeDraft, setPageSizeDraft] = useState(String(config.pageSize));
+  // GIT-91: the caret menu highlights a strategy for "Set as Default" without
+  // changing the persisted default until that item is actually clicked.
+  const [pullMenuOpen, setPullMenuOpen] = useState(false);
+  const [pullHighlighted, setPullHighlighted] = useState<PullStrategy | null>(null);
   const pathInputRef = useRef<HTMLInputElement | null>(null);
   const settingsRef = useRef<HTMLDivElement | null>(null);
+  const pullMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setPathInput(repoPath ?? snapshot?.path ?? '');
@@ -152,6 +159,25 @@ export function TopBar({
       document.removeEventListener('keydown', onKeyDown);
     };
   }, [settingsOpen]);
+
+  // The pull menu shares the settings popover's dismiss behaviour: outside
+  // click or Escape, with the listeners on `document` so focus on the caret
+  // itself does not swallow the event.
+  useEffect(() => {
+    if (!pullMenuOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!pullMenuRef.current?.contains(event.target as Node)) setPullMenuOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setPullMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [pullMenuOpen]);
 
   const head = snapshot?.head;
   const headText = !head || head.unborn
@@ -260,25 +286,96 @@ export function TopBar({
             <span aria-hidden="true">↓</span>{' '}
             {syncing === 'fetch' ? 'Fetching…' : 'Fetch'}
           </button>
-          <button
-            className="btn btn--ghost"
-            type="button"
-            onClick={onPull}
-            disabled={syncBusy || branchBlocked}
-            aria-busy={syncing === 'pull'}
-            title={branchBlockTitle ?? 'Pull latest changes from remote'}
-          >
-            <span aria-hidden="true">↓</span>{' '}
-            {syncing === 'pull' ? 'Pulling…' : 'Pull'}
-            {snapshot.behind > 0 && (
-              <span
-                className="sync-badge sync-badge--behind"
-                title={`${snapshot.behind} commit(s) behind upstream`}
-              >
-                {snapshot.behind}
-              </span>
+          <div className="pull-split" ref={pullMenuRef} role="group" aria-label="Pull">
+            <button
+              className="btn btn--ghost pull-split__primary"
+              type="button"
+              onClick={() => onPull?.(config.defaultPullStrategy)}
+              disabled={syncBusy || branchBlocked}
+              aria-busy={syncing === 'pull'}
+              title={branchBlockTitle ?? pullTooltip(config.defaultPullStrategy)}
+            >
+              <span aria-hidden="true">↓</span>{' '}
+              {syncing === 'pull' ? 'Pulling…' : 'Pull'}
+              {snapshot.behind > 0 && (
+                <span
+                  className="sync-badge sync-badge--behind"
+                  title={`${snapshot.behind} commit(s) behind upstream`}
+                >
+                  {snapshot.behind}
+                </span>
+              )}
+            </button>
+            <button
+              className="btn btn--ghost pull-split__caret"
+              type="button"
+              onClick={() => {
+                setPullHighlighted(null);
+                setPullMenuOpen((open) => !open);
+              }}
+              disabled={syncBusy}
+              aria-expanded={pullMenuOpen}
+              aria-haspopup="menu"
+              aria-label="Pull strategy options"
+              title="Choose a pull strategy"
+            >
+              <span aria-hidden="true">▾</span>
+            </button>
+            {pullMenuOpen && (
+              <div className="pull-menu" role="menu" aria-label="Pull strategy">
+                <div className="settings-title">Pull</div>
+                {PULL_CHOICES.map((choice) => (
+                  <button
+                    key={choice.strategy}
+                    className={`pull-menu__item${config.defaultPullStrategy === choice.strategy ? ' pull-menu__item--default' : ''}`}
+                    type="button"
+                    role="menuitem"
+                    disabled={branchBlocked}
+                    onMouseEnter={() => setPullHighlighted(choice.strategy)}
+                    onFocus={() => setPullHighlighted(choice.strategy)}
+                    onClick={() => {
+                      onPull?.(choice.strategy);
+                      setPullMenuOpen(false);
+                    }}
+                    title={choice.detail}
+                  >
+                    <span className="pull-menu__check" aria-hidden="true">
+                      {config.defaultPullStrategy === choice.strategy ? '✓' : ''}
+                    </span>
+                    <span>{choice.label}</span>
+                  </button>
+                ))}
+                <div className="pull-menu__divider" />
+                <button
+                  className="pull-menu__item pull-menu__item--set-default"
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={config.defaultPullStrategy === highlightStrategy(config.defaultPullStrategy, pullHighlighted)}
+                  onClick={() => {
+                    setConfig({
+                      defaultPullStrategy: highlightStrategy(
+                        config.defaultPullStrategy,
+                        pullHighlighted,
+                      ),
+                    });
+                    setPullHighlighted(null);
+                  }}
+                  title={`Make ${choiceFor(highlightStrategy(config.defaultPullStrategy, pullHighlighted)).name} the default pull strategy`}
+                >
+                  <span className="pull-menu__check" aria-hidden="true">
+                    {config.defaultPullStrategy ===
+                    highlightStrategy(config.defaultPullStrategy, pullHighlighted)
+                      ? '✓'
+                      : ''}
+                  </span>
+                  <span>Set as Default Strategy</span>
+                </button>
+                <div className="pull-menu__hint">
+                  Current default: {choiceFor(config.defaultPullStrategy).name}
+                </div>
+              </div>
             )}
-          </button>
+          </div>
           <button
             className="btn btn--ghost"
             type="button"
