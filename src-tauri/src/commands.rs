@@ -14,8 +14,8 @@ use git_core::{
     CommitSummary, ConflictFileContent, ConflictResolution, CreateWorktreeOptions, DiffOptions,
     FileBlobContent, FileDiff, FileDiffSummary, FileHistoryPage, GitError, GitErrorKind, GitRepo,
     HistoryOptions, HistoryPage, OperationOutcome, PatchTarget, PullStrategy, PushOptions,
-    RebasePlanEntry, RebaseTodo, RepoSnapshot, RepoValidation, RepoWatcher, ResetMode, Result,
-    SnapshotOptions, TagDetails,
+    RebasePlanEntry, RebaseTodo, RemoteInfo, RepoSnapshot, RepoValidation, RepoWatcher, ResetMode,
+    Result, SnapshotOptions, TagDetails,
     WatcherState, WorkingTreeStatus,
 };
 
@@ -794,15 +794,88 @@ pub async fn stash_drop(
     .await
 }
 
-/// Remote sync commands (GIT-50). All three run off the event loop through
+/// Remote sync commands (GIT-50). All run off the event loop through
 /// `blocking_with_clean` so a slow remote never freezes the UI and the watcher
 /// baseline is refreshed from the resulting repository state.
 
+/// GIT-90: `prune: true` passes `--prune` so stale remote-tracking branches are
+/// removed; a plain fetch leaves them alone.
 #[tauri::command]
-pub async fn fetch_remote(path: String, state: State<'_, WatcherState>) -> Result<()> {
+pub async fn fetch_repo(
+    path: String,
+    prune: Option<bool>,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
-        r.fetch()?;
+        git_core::fetch_repo(r.root(), prune)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+/// GIT-90: remote management. Listing is read-only, so it only needs the
+/// blocking pool; every mutation also refreshes the watcher baseline.
+#[tauri::command]
+pub async fn list_remotes(path: String) -> Result<Vec<RemoteInfo>> {
+    blocking(move || git_core::list_remotes(repo(&path)?.root())).await
+}
+
+#[tauri::command]
+pub async fn add_remote(
+    path: String,
+    name: String,
+    url: String,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        git_core::add_remote(r.root(), &name, &url)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_remote_url(
+    path: String,
+    name: String,
+    url: String,
+    push_url: Option<String>,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        git_core::set_remote_url(r.root(), &name, &url, push_url.as_deref())?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn remove_remote(
+    path: String,
+    name: String,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        git_core::remove_remote(r.root(), &name)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_branch_upstream(
+    path: String,
+    branch: String,
+    upstream: Option<String>,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        git_core::set_branch_upstream(r.root(), &branch, upstream.as_deref())?;
         Ok((r.root().to_path_buf(), ()))
     })
     .await

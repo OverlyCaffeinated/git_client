@@ -23,10 +23,10 @@ use serde::Serialize;
 use serde_json::Value;
 
 use git_core::{
-    root_and_fingerprint, BranchOptions, CommitOptions, ConflictResolution, CreateWorktreeOptions,
+    add_remote, fetch_repo, list_remotes, remove_remote, root_and_fingerprint, set_branch_upstream,
+    set_remote_url, BranchOptions, CommitOptions, ConflictResolution, CreateWorktreeOptions,
     DiffOptions, GitError, GitErrorKind, GitRepo, HistoryOptions, PatchTarget, PullStrategy,
-    PushOptions,
-    RebasePlanEntry, RepoWatcher, ResetMode, Result, SnapshotOptions, WatcherState,
+    PushOptions, RebasePlanEntry, RepoWatcher, ResetMode, Result, SnapshotOptions, WatcherState,
 };
 
 /// Removes an id from the in-flight set when a worker finishes (or panics), so
@@ -817,11 +817,14 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             })?;
             to_value(oid)
         }
-        "fetch_remote" => {
+        // GIT-90: fetch takes an optional prune flag; all remote mutations run
+        // through blocking_with_clean so both hosts refresh their watcher.
+        "fetch_repo" => {
             let path = param_string(params, "path")?;
+            let prune = param_opt_value::<bool>(params, "prune")?;
             blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
-                repo.fetch()?;
+                fetch_repo(repo.root(), prune)?;
                 Ok((repo.root().to_path_buf(), ()))
             })?;
             to_value(())
@@ -869,6 +872,55 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
                 Ok((repo.root().to_path_buf(), output))
             })?;
             to_value(output)
+        }
+        // Listing is read-only: no watcher baseline refresh is needed.
+        "list_remotes" => {
+            let path = param_string(params, "path")?;
+            to_value(list_remotes(GitRepo::open(&path)?.root())?)
+        }
+        "add_remote" => {
+            let path = param_string(params, "path")?;
+            let name = param_string(params, "name")?;
+            let url = param_string(params, "url")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                add_remote(repo.root(), &name, &url)?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        "set_remote_url" => {
+            let path = param_string(params, "path")?;
+            let name = param_string(params, "name")?;
+            let url = param_string(params, "url")?;
+            let push_url = param_opt_value::<String>(params, "pushUrl")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                set_remote_url(repo.root(), &name, &url, push_url.as_deref())?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        "remove_remote" => {
+            let path = param_string(params, "path")?;
+            let name = param_string(params, "name")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                remove_remote(repo.root(), &name)?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        "set_branch_upstream" => {
+            let path = param_string(params, "path")?;
+            let branch = param_string(params, "branch")?;
+            let upstream = param_opt_value::<String>(params, "upstream")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                set_branch_upstream(repo.root(), &branch, upstream.as_deref())?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
         }
         // Staging changes only the index: return the new status, not a full
         // snapshot, so no commit history or ref list is re-walked.

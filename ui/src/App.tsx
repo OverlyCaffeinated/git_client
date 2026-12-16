@@ -21,11 +21,13 @@ import type {
   GraphRow,
   OperationOutcome,
   PullStrategy,
+  RemoteInfo,
   RepoSnapshot,
   ResetMode,
   ToastAction,
   WorkingTreeStatus,
 } from './types';
+import { redactCredentials } from './redact';
 import { conflictCount, operationLabel } from './operation';
 import {
   CENTER_MIN,
@@ -79,6 +81,8 @@ import { FullDiffModal, type FullDiffSource } from './components/FullDiffModal';
 import { FileHistoryModal } from './components/FileHistoryModal';
 import { CommandPalette } from './components/CommandPalette';
 import { InteractiveRebaseModal } from './components/InteractiveRebaseModal';
+import { RemoteManagerModal } from './components/RemoteManagerModal';
+import { SetUpstreamDialog } from './components/SetUpstreamDialog';
 import { buildCommands, type PaletteAction } from './components/paletteCore';
 import { stashMessage } from './components/stashes';
 import type { PatchRequest } from './components/patchBuilder';
@@ -111,15 +115,17 @@ function asError(error: unknown): ErrorLike {
 
 function errorMessage(error: unknown): string {
   const err = asError(error);
-  return (
+  const message =
     errorText(err.friendly) ??
     errorText(err.message) ??
-    (typeof error === 'string' ? error : 'The operation could not be completed.')
-  );
+    (typeof error === 'string' ? error : 'The operation could not be completed.');
+  // GIT-90: never show credentials embedded in an authenticated remote URL.
+  return redactCredentials(message);
 }
 
 function errorDetails(error: unknown): string | undefined {
-  return errorText(asError(error).details);
+  const details = errorText(asError(error).details);
+  return details ? redactCredentials(details) : undefined;
 }
 
 /** A conflicting stash apply/pop still writes conflict markers and index entries. */
@@ -487,6 +493,16 @@ export default function App() {
   // slow push in another tab cannot lock them here.
   const tagBusy = syncing !== null;
 
+  // GIT-90: the remote manager and upstream picker are scoped to the tab/repo
+  // they were opened from, so a tab switch cannot retarget a remote mutation.
+  const [remoteManager, setRemoteManager] = useState<{
+    path: string;
+    remotes: RemoteInfo[];
+    loading: boolean;
+  } | null>(null);
+  const [remoteBusy, setRemoteBusy] = useState(false);
+  const [upstreamDialog, setUpstreamDialog] = useState<string | null>(null);
+
   // On-demand delete info must never land in a different tab/repo, and a
   // second click must not leave two confirmation steps stacked (GIT-62).
   const activeTabIdRef = useRef(activeTabId);
@@ -499,6 +515,10 @@ export default function App() {
   tabsRef.current = tabs;
   const removeRequestRef = useRef(0);
   const deleteRequestRef = useRef(0);
+  // GIT-90: invalidate in-flight remote listings on tab/repo switches or a
+  // close/reopen, and serialize remote mutations against concurrent config writes.
+  const remoteRequestRef = useRef(0);
+  const remoteBusyRef = useRef(false);
 
   // Track the window so the panes can shrink (and later grow back) without
   // ever pushing the detail pane outside a narrow window.
@@ -732,6 +752,13 @@ export default function App() {
     // GIT-87: a blame modal is scoped to the tab/repo it was opened from.
     setBlame(null);
     setFileHistory(null);
+    // GIT-90: a remote manager / upstream picker belongs to the tab it was
+    // opened from. Never let its confirmation mutate the newly active repo.
+    setRemoteManager(null);
+    setUpstreamDialog(null);
+    remoteRequestRef.current += 1;
+    remoteBusyRef.current = false;
+    setRemoteBusy(false);
   }, [activeTabId, repoPath]);
 
   useEffect(() => {
@@ -1390,7 +1417,16 @@ export default function App() {
   );
 
   const handleFetch = useCallback(() => {
-    void runSync('fetch', api.fetchRemote, 'Fetched remote changes.');
+    void runSync('fetch', api.fetchRepo, 'Fetched remote changes.');
+  }, [runSync]);
+
+  /** GIT-90: prune is opt-in; plain fetch deliberately leaves stale refs. */
+  const handleFetchPrune = useCallback(() => {
+    void runSync(
+      'fetch',
+      (path) => api.fetchRepo(path, true),
+      'Fetched remote changes and pruned stale branches.',
+    );
   }, [runSync]);
 
   /** The primary button and palette use the persisted default; menu items override. */
@@ -1436,6 +1472,115 @@ export default function App() {
       'Force-pushed with lease.',
     );
   }, [runSync]);
+
+  /* GIT-90: remote management. Listing is read-only; each mutation uses the
+   * same runMutation path as every other ref change, then reloads the list so
+   * the modal never shows a stale URL. A request id invalidates results from a
+   * previous open after a rapid close/reopen or a tab switch. */
+  const loadRemotes = useCallback(
+    async (path: string): Promise<RemoteInfo[]> => {
+      try {
+        return await api.listRemotes(path);
+      } catch (error) {
+        pushToast('error', errorMessage(error), errorDetails(error));
+        return [];
+      }
+    },
+    [pushToast],
+  );
+
+  const openRemoteManager = useCallback(() => {
+    if (!repoPath) return;
+    const path = repoPath;
+    const requestId = ++remoteRequestRef.current;
+    setRemoteManager({ path, remotes: [], loading: true });
+    void loadRemotes(path).then((remotes) => {
+      if (requestId !== remoteRequestRef.current) return;
+      setRemoteManager((current) =>
+        current?.path === path ? { ...current, remotes, loading: false } : current,
+      );
+    });
+  }, [repoPath, loadRemotes]);
+
+  const runRemoteMutation = useCallback(
+    async (action: (path: string) => Promise<unknown>, success: string): Promise<boolean> => {
+      const originPath = remoteManager?.path;
+      if (!originPath || remoteBusyRef.current) return false;
+      remoteBusyRef.current = true;
+      setRemoteBusy(true);
+      try {
+        const ok = await runMutation(action, success);
+        if (ok) {
+          const requestId = ++remoteRequestRef.current;
+          const remotes = await loadRemotes(originPath);
+          if (requestId === remoteRequestRef.current) {
+            setRemoteManager((current) =>
+              current?.path === originPath ? { ...current, remotes, loading: false } : current,
+            );
+          }
+        }
+        return ok;
+      } finally {
+        remoteBusyRef.current = false;
+        setRemoteBusy(false);
+      }
+    },
+    [remoteManager, runMutation, loadRemotes],
+  );
+
+  const handleAddRemote = useCallback(
+    (name: string, url: string) =>
+      runRemoteMutation((path) => api.addRemote(path, name, url), `Added remote ${name}.`),
+    [runRemoteMutation],
+  );
+
+  const handleEditRemote = useCallback(
+    (name: string, url: string, pushUrl: string | null) =>
+      runRemoteMutation(
+        (path) => api.setRemoteUrl(path, name, url, pushUrl),
+        `Updated remote ${name}.`,
+      ),
+    [runRemoteMutation],
+  );
+
+  const handleRemoveRemote = useCallback(
+    (name: string) =>
+      runRemoteMutation((path) => api.removeRemote(path, name), `Removed remote ${name}.`),
+    [runRemoteMutation],
+  );
+
+  const openSetUpstream = useCallback((branch: string) => {
+    setUpstreamDialog(branch);
+  }, []);
+
+  const handleSetUpstream = useCallback(
+    (branch: string, upstream: string) => {
+      void runMutation(
+        (path) => api.setBranchUpstream(path, branch, upstream),
+        `${branch} now tracks ${upstream}.`,
+      );
+    },
+    [runMutation],
+  );
+
+  const handleUnsetUpstream = useCallback(
+    (branch: string) => {
+      void runMutation(
+        (path) => api.setBranchUpstream(path, branch, null),
+        `${branch} no longer tracks an upstream.`,
+      );
+    },
+    [runMutation],
+  );
+
+  const confirmSetUpstream = useCallback(
+    (upstream: string) => {
+      const branch = upstreamDialog;
+      setUpstreamDialog(null);
+      if (branch) handleSetUpstream(branch, upstream);
+    },
+    [upstreamDialog, handleSetUpstream],
+  );
 
   const handlePushTags = useCallback(() => setPushTagsOpen(true), []);
 
@@ -2024,6 +2169,12 @@ export default function App() {
         case 'fetch':
           handleFetch();
           break;
+        case 'fetchPrune':
+          handleFetchPrune();
+          break;
+        case 'manageRemotes':
+          openRemoteManager();
+          break;
         case 'pull':
           handlePull();
           break;
@@ -2108,6 +2259,8 @@ export default function App() {
     [
       handleRefresh,
       handleFetch,
+      handleFetchPrune,
+      openRemoteManager,
       handlePull,
       handlePush,
       handleNewBranch,
@@ -2147,6 +2300,10 @@ export default function App() {
       setResolverPaths(null);
     } else if (paletteOpen) {
       setPaletteOpen(false);
+    } else if (upstreamDialog) {
+      setUpstreamDialog(null);
+    } else if (remoteManager) {
+      setRemoteManager(null);
     } else if (interactiveRebase) {
       setInteractiveRebase(null);
     } else if (patchDialog) {
@@ -2202,6 +2359,8 @@ export default function App() {
     closeFileHistory,
     resolverPaths,
     paletteOpen,
+    upstreamDialog,
+    remoteManager,
     interactiveRebase,
     patchDialog,
     fullDiff,
@@ -2236,6 +2395,8 @@ export default function App() {
     fileHistory !== null ||
     resolverPaths !== null ||
     paletteOpen ||
+    remoteManager !== null ||
+    upstreamDialog !== null ||
     !!interactiveRebase ||
     shortcutsOpen ||
     branchDialogOpen ||
@@ -2364,6 +2525,8 @@ export default function App() {
         onPalette={openPalette}
         onJumpHead={handleJumpHead}
         onFetch={handleFetch}
+        onFetchPrune={handleFetchPrune}
+        onManageRemotes={openRemoteManager}
         onPull={handlePull}
         onPush={handlePush}
         onForcePush={handleForcePush}
@@ -2467,6 +2630,9 @@ export default function App() {
               onLockWorktree={handleLockWorktree}
               onUnlockWorktree={handleUnlockWorktree}
               onRemoveWorktree={handleRemoveWorktree}
+              onManageRemotes={openRemoteManager}
+              onSetUpstream={openSetUpstream}
+              onUnsetUpstream={handleUnsetUpstream}
               onStashApply={handleStashApply}
               onStashPop={handleStashPop}
               onStashDrop={handleStashDrop}
@@ -3160,6 +3326,29 @@ export default function App() {
           }}
           onResolved={handleResolverResolved}
           onError={resolverError}
+        />
+      )}
+
+      {remoteManager && (
+        <RemoteManagerModal
+          path={remoteManager.path}
+          remotes={remoteManager.remotes}
+          loading={remoteManager.loading}
+          busy={remoteBusy || syncing !== null}
+          onClose={() => setRemoteManager(null)}
+          onAdd={handleAddRemote}
+          onEdit={handleEditRemote}
+          onFetchPrune={handleFetchPrune}
+          onRemove={handleRemoveRemote}
+        />
+      )}
+
+      {upstreamDialog && (
+        <SetUpstreamDialog
+          branch={upstreamDialog}
+          candidates={(snapshot?.remoteBranches ?? []).map((branch) => branch.fullName)}
+          onConfirm={confirmSetUpstream}
+          onCancel={() => setUpstreamDialog(null)}
         />
       )}
     </div>

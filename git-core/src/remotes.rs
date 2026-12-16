@@ -8,6 +8,7 @@
 //! GIT-89 adds safe history-rewriting pushes (`--force-with-lease`, never the
 //! destructive raw `--force`) and explicit single-tag publish/delete refspecs.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Output;
 
@@ -137,6 +138,329 @@ fn remote_names(root: &Path) -> Vec<String> {
         .filter(|name| !name.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+/// One configured remote, as shown by `git remote -v` (GIT-90).
+///
+/// `git remote -v` prints two lines per remote (fetch + push). They are folded
+/// into one record so the UI can show the fetch URL and, when it differs, the
+/// push URL. Rust fields are snake_case; the wire mirrors them in camelCase.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteInfo {
+    pub name: String,
+    pub fetch_url: String,
+    pub push_url: String,
+}
+
+/// Characters that terminate a `scheme://user:pass@host` authority segment.
+fn is_authority_terminator(c: char) -> bool {
+    c == '/' || c == '"' || c == '\'' || c == '(' || c == ')' || c == ',' || c.is_whitespace()
+}
+
+/// Remove `user:pass@` from a string before it is shown to the user.
+///
+/// Credential helpers can put an authenticated URL in git's stderr (e.g. a
+/// failed fetch), and `git remote -v` prints the configured URL verbatim. This
+/// is deliberately a small scanner rather than a regex dependency: it redacts
+/// the userinfo segment of any `scheme://user:pass@host` (or bare
+/// `user:pass@host`) while leaving SSH `git@host` and plain emails untouched.
+///
+/// Within an authority the *last* `@` separates userinfo from the host, so a
+/// password may itself contain `@` (e.g. `https://alice:p@ss@example.com/repo`).
+/// Redacting at the first `@` would leak the rest of the password.
+pub fn redact_credentials(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0usize;
+    let ats: Vec<usize> = input.match_indices('@').map(|(index, _)| index).collect();
+    for at in ats {
+        if at < copied {
+            continue; // folded into an earlier redaction
+        }
+        // The authority starts after the last terminator before this '@' ...
+        let segment_start = input[copied..at]
+            .char_indices()
+            .rev()
+            .find(|(_, c)| is_authority_terminator(*c))
+            .map(|(index, c)| copied + index + c.len_utf8())
+            .unwrap_or(copied);
+        // ... and ends at the first terminator after it.
+        let segment_end = input[at..]
+            .char_indices()
+            .find(|(_, c)| is_authority_terminator(*c))
+            .map(|(index, _)| at + index)
+            .unwrap_or(input.len());
+        // Only the last '@' in that span is the userinfo/host separator;
+        // earlier ones belong to the password and must be redacted along with it.
+        let Some(last_at) = input[segment_start..segment_end]
+            .char_indices()
+            .rev()
+            .find(|(_, c)| *c == '@')
+            .map(|(index, _)| segment_start + index)
+        else {
+            continue;
+        };
+        if last_at != at {
+            continue;
+        }
+        let candidate = &input[segment_start..last_at];
+        // A credential has both a user and a password and contains no control
+        // characters (which keeps error frames intact).
+        if let Some((user, password)) = candidate.split_once(':') {
+            if !user.is_empty()
+                && !password.is_empty()
+                && !candidate.chars().any(char::is_control)
+            {
+                out.push_str(&input[copied..segment_start]);
+                out.push_str("***@");
+                copied = last_at + 1;
+            }
+        }
+    }
+    out.push_str(&input[copied..]);
+    out
+}
+
+/// Redact credentials in an error before it reaches an error toast.
+fn redact_error(mut error: GitError) -> GitError {
+    error.message = redact_credentials(&error.message);
+    error.details = error.details.map(|details| redact_credentials(&details));
+    error
+}
+
+/// Remote/branch names and URLs never begin with `-` (so they cannot be parsed
+/// as git options) and never contain control characters (which would corrupt
+/// error output and terminal logs).
+fn has_unsafe_input(value: &str) -> bool {
+    value.starts_with('-') || value.chars().any(char::is_control)
+}
+
+/// Validate a remote name: a single ref component, no slash and no leading dash.
+///
+/// `git check-ref-format --allow-onelevel` handles the ref grammar (spaces,
+/// dots, `@{`, etc.); the explicit checks cover what that command accepts but
+/// a remote name must not (slashes and a leading dash).
+fn validate_remote_name(root: &Path, name: &str) -> Result<()> {
+    let invalid = || {
+        GitError::new(
+            GitErrorKind::Other,
+            format!(
+                "Invalid remote name '{name}'. Use a single name without spaces, slashes or a leading dash."
+            ),
+        )
+    };
+    if name.trim().is_empty() || name.trim() != name || name.contains('/') || has_unsafe_input(name) {
+        return Err(invalid());
+    }
+    let output = run_git_checked(root, ["check-ref-format", "--allow-onelevel", name])?;
+    if !output.status.success() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Validate a URL passed to `git remote`: non-empty, trimmed, no control chars,
+/// no leading dash, and not an arbitrary-command transport helper. The value is
+/// always passed after `--`, never through a shell.
+fn validate_url(url: &str, label: &str) -> Result<()> {
+    let invalid = || {
+        GitError::new(
+            GitErrorKind::Other,
+            format!("Invalid {label}. Enter a non-empty URL without leading dashes or control characters."),
+        )
+    };
+    if url.trim().is_empty() || url.trim() != url || has_unsafe_input(url) {
+        return Err(invalid());
+    }
+    // `ext::` and `fd::` tell git to execute a helper program, which would turn
+    // a stored URL into arbitrary code execution on a later fetch.
+    if url.starts_with("ext::") || url.starts_with("fd::") {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Validate a local branch name. Slashes are legal here (unlike remote names),
+/// so fall back to the full `refs/heads/...` ref form for hierarchical names.
+fn validate_branch(root: &Path, branch: &str) -> Result<()> {
+    let invalid = || {
+        GitError::new(
+            GitErrorKind::Other,
+            format!("Invalid branch name '{branch}'. Use a valid Git branch name without a leading dash."),
+        )
+    };
+    if branch.trim().is_empty() || branch.trim() != branch || has_unsafe_input(branch) {
+        return Err(invalid());
+    }
+    let onelevel = run_git_checked(root, ["check-ref-format", "--allow-onelevel", branch])?;
+    if onelevel.status.success() {
+        return Ok(());
+    }
+    let full = format!("refs/heads/{branch}");
+    let full_ref = run_git_checked(root, ["check-ref-format", full.as_str()])?;
+    if full_ref.status.success() {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+
+/// Validate an upstream of the form `<remote>/<branch>`.
+fn validate_upstream(root: &Path, upstream: &str) -> Result<()> {
+    let invalid = || {
+        GitError::new(
+            GitErrorKind::Other,
+            format!(
+                "Invalid upstream '{upstream}'. Use the form <remote>/<branch>, e.g. origin/main."
+            ),
+        )
+    };
+    if upstream.trim().is_empty() || upstream.trim() != upstream || has_unsafe_input(upstream) {
+        return Err(invalid());
+    }
+    let (remote, branch) = upstream.split_once('/').ok_or_else(invalid)?;
+    if remote.is_empty() || branch.is_empty() {
+        return Err(invalid());
+    }
+    validate_remote_name(root, remote)?;
+    validate_branch(root, branch)?;
+    Ok(())
+}
+
+/// List all configured remotes, deduplicating the fetch/push lines of
+/// `git remote -v` into one [`RemoteInfo`] per remote (in git's own order).
+pub fn list_remotes(repo_path: &Path) -> Result<Vec<RemoteInfo>> {
+    let raw = run_git_text(repo_path, ["remote", "-v"])?;
+    let mut order: Vec<String> = Vec::new();
+    let mut fetch_urls: BTreeMap<String, String> = BTreeMap::new();
+    let mut push_urls: BTreeMap<String, String> = BTreeMap::new();
+
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // `git remote -v` separates the name and URL with a tab, but tolerate
+        // whitespace too (older git versions / unusual configs).
+        let (name, rest) = line
+            .split_once('\t')
+            .or_else(|| line.split_once(char::is_whitespace))
+            .ok_or_else(|| GitError::new(GitErrorKind::Other, "Could not parse 'git remote -v' output."))?;
+        let name = name.trim();
+        let rest = rest.trim();
+        if !order.iter().any(|existing| existing == name) {
+            order.push(name.to_string());
+        }
+        if let Some(url) = rest.strip_suffix("(fetch)") {
+            fetch_urls.insert(name.to_string(), url.trim().to_string());
+        } else if let Some(url) = rest.strip_suffix("(push)") {
+            push_urls.insert(name.to_string(), url.trim().to_string());
+        }
+    }
+
+    Ok(order
+        .into_iter()
+        .map(|name| {
+            let fetch_url = fetch_urls.remove(&name).unwrap_or_default();
+            let push_url = push_urls.remove(&name).unwrap_or_default();
+            RemoteInfo {
+                name,
+                fetch_url,
+                push_url,
+            }
+        })
+        .collect())
+}
+
+/// Add a named remote. Runs `git remote add -- <name> <url>` (no shell).
+pub fn add_remote(repo_path: &Path, name: &str, url: &str) -> Result<()> {
+    validate_remote_name(repo_path, name)?;
+    validate_url(url, "URL")?;
+    run_git(repo_path, ["remote", "add", "--", name, url]).map_err(redact_error)?;
+    Ok(())
+}
+
+/// Change a remote's fetch URL and, when supplied, its separate push URL.
+pub fn set_remote_url(
+    repo_path: &Path,
+    name: &str,
+    url: &str,
+    push_url: Option<&str>,
+) -> Result<()> {
+    validate_remote_name(repo_path, name)?;
+    validate_url(url, "URL")?;
+    if let Some(push) = push_url {
+        validate_url(push, "push URL")?;
+    }
+    run_git(repo_path, ["remote", "set-url", "--", name, url]).map_err(redact_error)?;
+    if let Some(push) = push_url {
+        run_git(repo_path, ["remote", "set-url", "--push", "--", name, push])
+            .map_err(redact_error)?;
+    } else {
+        // `git remote set-url` updates remote.<name>.url but leaves an existing
+        // remote.<name>.pushurl behind. Clearing the Push URL field must remove
+        // that override so fetch and push share the same URL again. `git config
+        // --unset-all` exits 5 when the key is absent — treat that as success.
+        let key = format!("remote.{name}.pushurl");
+        let output = run_git_checked(repo_path, ["config", "--unset-all", key.as_str()])?;
+        if !output.status.success() && output.status.code() != Some(5) {
+            return Err(GitError::from_command(
+                &["config", "--unset-all", key.as_str()],
+                &output,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Remove a named remote.
+pub fn remove_remote(repo_path: &Path, name: &str) -> Result<()> {
+    validate_remote_name(repo_path, name)?;
+    run_git(repo_path, ["remote", "remove", "--", name]).map_err(redact_error)?;
+    Ok(())
+}
+
+/// Set or clear the upstream tracking branch of a local branch.
+///
+/// `Some(upstream)` uses `git branch --set-upstream-to=<remote>/<branch>`;
+/// `None` uses `git branch --unset-upstream`.
+pub fn set_branch_upstream(
+    repo_path: &Path,
+    branch: &str,
+    upstream: Option<&str>,
+) -> Result<()> {
+    validate_branch(repo_path, branch)?;
+    match upstream {
+        Some(up) => {
+            validate_upstream(repo_path, up)?;
+            let flag = format!("--set-upstream-to={up}");
+            run_git(repo_path, ["branch", flag.as_str(), "--", branch]).map_err(redact_error)?;
+        }
+        None => {
+            run_git(repo_path, ["branch", "--unset-upstream", "--", branch])
+                .map_err(redact_error)?;
+        }
+    }
+    Ok(())
+}
+
+/// Fetch from all remotes, optionally pruning stale remote-tracking branches.
+///
+/// `GIT_TERMINAL_PROMPT=0` is inherited from the shared git command builder, so
+/// a broken credential helper fails fast instead of hanging the desktop app.
+pub fn fetch_repo(repo_path: &Path, prune: Option<bool>) -> Result<()> {
+    if remote_names(repo_path).is_empty() {
+        return Err(GitError::new(
+            GitErrorKind::Network,
+            "No remote is configured. Add one with 'git remote add origin <url>', then fetch again.",
+        ));
+    }
+    if prune == Some(true) {
+        run_git(repo_path, ["fetch", "--all", "--prune"]).map_err(redact_error)?;
+    } else {
+        run_git(repo_path, ["fetch", "--all"]).map_err(redact_error)?;
+    }
+    Ok(())
 }
 
 /// Require a real branch: pull and push are meaningless on an unborn HEAD or
@@ -339,15 +663,10 @@ impl GitRepo {
     /// Git silently succeeds when no remote exists, so the guardrail is checked
     /// explicitly to give the user an actionable error instead.
     pub fn fetch(&self) -> Result<()> {
-        let root = self.root();
-        if remote_names(root).is_empty() {
-            return Err(GitError::new(
-                GitErrorKind::Network,
-                "No remote is configured. Add one with 'git remote add origin <url>', then fetch again.",
-            ));
-        }
-        run_git(root, ["fetch", "--all", "--prune"])?;
-        Ok(())
+        // Legacy method form keeps its historical `--prune` behaviour; the new
+        // command entry point is the free `fetch_repo` function above, whose
+        // prune is opt-in.
+        fetch_repo(self.root(), Some(true))
     }
 
     /// Integrate the current branch's upstream, honouring the user's Git
@@ -358,7 +677,7 @@ impl GitRepo {
     /// [`OperationOutcome::Conflicts`] outcome instead of an error so the UI can
     /// refresh the in-progress banner while still showing one clear toast.
     pub fn pull(&self) -> Result<()> {
-        run_pull(self, None)
+        run_pull(self, None).map_err(redact_error)
     }
 
     /// Publish the current branch using historical defaults (GIT-50).
@@ -384,7 +703,7 @@ impl GitRepo {
 
         if upstream_of(root, &branch).is_some() {
             let args = push_args(options, None, &branch);
-            run_git(root, &args)?;
+            run_git(root, &args).map_err(redact_error)?;
             return Ok(());
         }
 
@@ -408,7 +727,7 @@ impl GitRepo {
         };
 
         let args = push_args(options, Some(&remote), &branch);
-        run_git(root, &args)?;
+        run_git(root, &args).map_err(redact_error)?;
         Ok(())
     }
 
@@ -580,5 +899,255 @@ mod tests {
                 "must reject {bad}"
             );
         }
+    }
+
+    use std::fs;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempRepo {
+        work: std::path::PathBuf,
+        bare: std::path::PathBuf,
+    }
+
+    impl TempRepo {
+        fn new() -> Self {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let base = std::env::temp_dir().join(format!(
+                "git-core-remotes-{}-{id}",
+                std::process::id()
+            ));
+            if base.exists() {
+                fs::remove_dir_all(&base).ok();
+            }
+            let work = base.join("work");
+            let bare = base.join("remote.git");
+            fs::create_dir_all(&work).expect("create work dir");
+            fs::create_dir_all(&bare).expect("create bare dir");
+            Self { work, bare }
+        }
+
+        fn command(&self, in_bare: bool, args: &[&str]) -> Command {
+            let mut cmd = Command::new("git");
+            cmd.current_dir(if in_bare { &self.bare } else { &self.work })
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "Test User")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test User")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .env("GIT_TERMINAL_PROMPT", "0");
+            cmd
+        }
+
+        fn git(&self, in_bare: bool, args: &[&str]) -> String {
+            let output = self.command(in_bare, args).output().expect("run git");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+
+        fn succeeds(&self, in_bare: bool, args: &[&str]) -> bool {
+            self.command(in_bare, args)
+                .output()
+                .map(|out| out.status.success())
+                .unwrap_or(false)
+        }
+
+        fn init(&self) {
+            self.git(false, &["init", "-q", "--initial-branch=main"]);
+            self.git(true, &["init", "-q", "--bare", "--initial-branch=main"]);
+        }
+
+        fn commit(&self, file: &str, content: &str) {
+            fs::write(self.work.join(file), content).expect("write file");
+            self.git(false, &["add", "--", file]);
+            self.git(false, &["commit", "-qm", "test commit"]);
+        }
+    }
+
+    impl Drop for TempRepo {
+        fn drop(&mut self) {
+            if let Some(parent) = self.work.parent() {
+                fs::remove_dir_all(parent).ok();
+            }
+        }
+    }
+
+    #[test]
+    fn add_list_set_url_and_remove_remote_lifecycle() {
+        let repo = TempRepo::new();
+        repo.init();
+        let url = repo.bare.to_string_lossy().to_string();
+
+        add_remote(&repo.work, "origin", &url).expect("add remote");
+        // A second remote with a distinct push URL exercises both directions of
+        // `git remote -v` parsing.
+        add_remote(&repo.work, "fork", &url).expect("add fork");
+        set_remote_url(&repo.work, "fork", &url, Some("/tmp/push.git"))
+            .expect("set fetch and push URL");
+
+        let remotes = list_remotes(&repo.work).expect("list remotes");
+        assert_eq!(remotes.len(), 2, "two lines per remote must dedupe");
+        assert_eq!(remotes[0].name, "fork");
+        assert_eq!(remotes[0].fetch_url, url);
+        assert_eq!(remotes[0].push_url, "/tmp/push.git");
+        assert_eq!(remotes[1].name, "origin");
+        assert_eq!(remotes[1].fetch_url, url);
+        assert_eq!(remotes[1].push_url, url);
+
+        // JSON uses camelCase on the wire.
+        let json = serde_json::to_value(&remotes[0]).expect("serialize RemoteInfo");
+        assert_eq!(json["name"], "fork");
+        assert_eq!(json["fetchUrl"], serde_json::json!(url));
+        assert_eq!(json["pushUrl"], "/tmp/push.git");
+
+        let new_url = "/tmp/other.git";
+        set_remote_url(&repo.work, "origin", new_url, None).expect("set URL");
+        let remotes = list_remotes(&repo.work).expect("list remotes again");
+        let origin = remotes.iter().find(|r| r.name == "origin").expect("origin");
+        assert_eq!(origin.fetch_url, new_url);
+        assert_eq!(origin.push_url, new_url, "set-url also moves the push URL");
+
+        remove_remote(&repo.work, "fork").expect("remove fork");
+        let remotes = list_remotes(&repo.work).expect("list after remove");
+        assert_eq!(remotes.len(), 1);
+        assert_eq!(remotes[0].name, "origin");
+        remove_remote(&repo.work, "origin").expect("remove origin");
+        assert!(list_remotes(&repo.work).expect("list empty").is_empty());
+    }
+
+    #[test]
+    fn clearing_push_url_unsets_remote_pushurl() {
+        let repo = TempRepo::new();
+        repo.init();
+        let url = repo.bare.to_string_lossy().to_string();
+
+        add_remote(&repo.work, "origin", &url).expect("add remote");
+        set_remote_url(&repo.work, "origin", &url, Some("/tmp/push.git"))
+            .expect("set distinct push URL");
+        let remotes = list_remotes(&repo.work).expect("list with push URL");
+        assert_eq!(remotes[0].push_url, "/tmp/push.git");
+        assert_eq!(
+            repo.git(false, &["config", "remote.origin.pushurl"]),
+            "/tmp/push.git"
+        );
+
+        // A null push URL from the Edit form must remove the override entirely.
+        set_remote_url(&repo.work, "origin", &url, None).expect("clear push URL");
+        assert!(
+            !repo.succeeds(false, &["config", "remote.origin.pushurl"]),
+            "remote.origin.pushurl must be unset"
+        );
+        let remotes = list_remotes(&repo.work).expect("list after clearing");
+        assert_eq!(remotes[0].fetch_url, url);
+        assert_eq!(remotes[0].push_url, url, "push URL now follows fetch URL");
+
+        // A second clear is a no-op (git config exits 5 when the key is absent).
+        set_remote_url(&repo.work, "origin", &url, None).expect("clear again");
+    }
+
+    #[test]
+    fn fetch_repo_prune_deletes_stale_remote_tracking_branch() {
+        let repo = TempRepo::new();
+        repo.init();
+        let url = repo.bare.to_string_lossy().to_string();
+        add_remote(&repo.work, "origin", &url).expect("add remote");
+        repo.commit("a.txt", "one");
+        repo.git(false, &["push", "-q", "origin", "main"]);
+        repo.git(false, &["push", "-q", "origin", "main:stale"]);
+        fetch_repo(&repo.work, None).expect("fetch");
+        assert!(repo.succeeds(false, &["show-ref", "--verify", "--quiet", "refs/remotes/origin/stale"]));
+
+        // Delete the branch on the bare remote. Without --prune the local
+        // remote-tracking ref survives; with --prune it is removed.
+        repo.git(true, &["branch", "-D", "stale"]);
+        fetch_repo(&repo.work, Some(false)).expect("fetch without prune");
+        assert!(repo.succeeds(false, &["show-ref", "--verify", "--quiet", "refs/remotes/origin/stale"]));
+        fetch_repo(&repo.work, Some(true)).expect("fetch with prune");
+        assert!(!repo.succeeds(false, &["show-ref", "--verify", "--quiet", "refs/remotes/origin/stale"]));
+    }
+
+    #[test]
+    fn set_and_unset_branch_upstream() {
+        let repo = TempRepo::new();
+        repo.init();
+        let url = repo.bare.to_string_lossy().to_string();
+        add_remote(&repo.work, "origin", &url).expect("add remote");
+        repo.commit("a.txt", "one");
+        repo.git(false, &["push", "-q", "origin", "main"]);
+        fetch_repo(&repo.work, None).expect("fetch");
+
+        set_branch_upstream(&repo.work, "main", Some("origin/main")).expect("set upstream");
+        assert_eq!(
+            repo.git(false, &["config", "branch.main.remote"]),
+            "origin"
+        );
+        assert_eq!(
+            repo.git(false, &["config", "branch.main.merge"]),
+            "refs/heads/main"
+        );
+
+        set_branch_upstream(&repo.work, "main", None).expect("unset upstream");
+        assert!(!repo.succeeds(false, &["config", "branch.main.remote"]));
+    }
+
+    #[test]
+    fn invalid_remote_names_and_urls_are_rejected() {
+        let repo = TempRepo::new();
+        repo.init();
+        for name in ["-bad", "a/b", "has space", "", "..", " name"] {
+            assert!(
+                add_remote(&repo.work, name, "/tmp/url.git").is_err(),
+                "remote name {name:?} must be rejected"
+            );
+        }
+        for url in [
+            "",
+            "-danger",
+            "has\ncontrol",
+            " spaced",
+            "ext::sh -c 'touch /tmp/pwned'",
+            "fd::0",
+        ] {
+            assert!(
+                add_remote(&repo.work, "origin", url).is_err(),
+                "url {url:?} must be rejected"
+            );
+        }
+        assert!(list_remotes(&repo.work).expect("list").is_empty());
+        assert!(set_branch_upstream(&repo.work, "-bad", Some("origin/main")).is_err());
+        assert!(set_branch_upstream(&repo.work, "main", Some("-bad/main")).is_err());
+        assert!(set_branch_upstream(&repo.work, "main", Some("origin/-bad")).is_err());
+        assert!(set_branch_upstream(&repo.work, "main", Some("no-slash")).is_err());
+    }
+
+    #[test]
+    fn credentials_are_redacted_from_errors_and_urls() {
+        assert_eq!(
+            redact_credentials("fatal: auth failed for https://alice:secret@example.com/repo"),
+            "fatal: auth failed for https://***@example.com/repo"
+        );
+        // An '@' inside the password must not leak the trailing part of it.
+        assert_eq!(
+            redact_credentials("fatal: auth failed for https://alice:p@ss@example.com/repo"),
+            "fatal: auth failed for https://***@example.com/repo"
+        );
+        assert_eq!(redact_credentials("git@github.com:team/repo.git"), "git@github.com:team/repo.git");
+        assert_eq!(redact_credentials("alice@example.com"), "alice@example.com");
+        let error = GitError::with_details(
+            GitErrorKind::Network,
+            "failed for https://alice:secret@example.com/repo",
+            "git fetch https://alice:secret@example.com/repo",
+        );
+        let redacted = redact_error(error);
+        assert!(!redacted.message.contains("secret"));
+        assert!(!redacted.details.unwrap_or_default().contains("secret"));
     }
 }
