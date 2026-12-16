@@ -2765,6 +2765,11 @@ body.is-resizing * {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text, #e6edf3);
+  cursor: pointer;
+}
+.command-log-command:focus-visible {
+  outline: 1px solid var(--accent, #58a6ff);
+  outline-offset: 1px;
 }
 .command-log-mutation {
   flex: 0 0 auto;

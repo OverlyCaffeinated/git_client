@@ -63,6 +63,19 @@ void (async () => {
   // ---- 1. Pure formatting / filtering -------------------------------------
 
   assert.equal(formatCommand(commit), 'git commit -m GIT-94');
+  // "Copy Command" must be pasteable: quote whitespace/quotes/metacharacters.
+  assert.equal(
+    formatCommand({ ...commit, args: ['commit', '-m', 'fix bug'] }),
+    "git commit -m 'fix bug'",
+  );
+  assert.equal(
+    formatCommand({ ...commit, args: ['commit', '-m', "it's done"] }),
+    `git commit -m 'it'\\''s done'`,
+  );
+  assert.equal(
+    formatCommand({ ...commit, args: ['commit', '-m', 'a$b && rm x'] }),
+    `git commit -m 'a$b && rm x'`,
+  );
   assert.deepEqual(
     filterCommandLog(entries, {
       mutationsOnly: true,

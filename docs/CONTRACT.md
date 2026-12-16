@@ -1216,22 +1216,29 @@ from `git-core/src/lib.rs` via `pub mod commit` / `pub use model::*`.
 process-global, in-memory ring buffer of completed `git` subprocesses. This is
 **not** a repository mutation: no `GitRepo` is opened and **neither host touches
 `WatcherState`** (`blocking` in Tauri, plain dispatch in `git-rpc`). The two
-flat camelCase params are `repoPath` (optional exact repository filter,
-`null`/omitted means all tabs) and `limit` (optional, clamped to 200). Entries
-are returned most recent first; `clear_command_log` empties only the buffer and
-leaves ids monotonic.
+flat camelCase params are `repoPath` (optional repository filter,
+`null`/omitted means all tabs) and `limit` (optional, clamped to 200). The
+filter compares repository roots after stripping trailing separators and
+folding Windows drive-letter case, exactly like the UI's `rootKey`, so a
+trailing `/` never hides an entry. Entries are returned most recent first;
+`clear_command_log` empties only the buffer and leaves ids monotonic.
 
 `git-core/src/activity.rs` owns `Mutex<VecDeque<GitCommandLogEntry>>`, capped at
 200 entries (`id`, `timestampMs`, `repoPath`, `args`, `exitCode`, `durationMs`,
-`stdoutPreview`, `stderrPreview`, `isMutation`, all camelCase via serde). The
+`stdoutPreview`, `stderrPreview`, `isMutation`, plus an optional `ioError` when
+the child could not be started — `exitCode` is then `-1` — all camelCase via
+serde). The
 central runner in `git-core/src/util.rs` calls `activity::record` **after** the
 child has been waited on, so the lock is never held while spawning. Before an
 entry is buffered, `scheme://user:pass@host` becomes `scheme://***@host` in
 arguments, stdout and stderr, and each preview is truncated to 4 KiB on a
 UTF-8 character boundary. `isMutation` is a subcommand heuristic (commit, push,
 fetch, pull, reset, checkout, merge, rebase, tag, branch, stash, add, rm, ... vs
-status/log/diff/show/blame/rev-parse/...), so background polls can be filtered
-out in the UI.
+status/log/diff/show/blame/rev-parse/...); read-only forms of otherwise
+mutating commands (`stash list`/`show`, `worktree list`, `remote`/`remote -v`/
+`show`/`get-url`, `config --get*`/`--list`/one-key reads, list/query `branch`
+and `tag`, `hash-object` without `-w`) are classified as reads so background
+polls can be filtered out of the default "Mutations only" view.
 
 The shared UI fetches all entries and filters "mutations only" and "current
 repo only" client-side; `CommandLogDrawer` is closed by default and refreshes

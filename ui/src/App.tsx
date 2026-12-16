@@ -873,18 +873,23 @@ export default function App() {
   ]);
 
   /* ---------- Git command log console (GIT-94) ---------- */
+  // A sequence id keeps a slower, older fetch from overwriting the results of
+  // a newer one (the log auto-refreshes after every repo action).
+  const commandLogRequestRef = useRef(0);
   const refreshCommandLog = useCallback(async () => {
+    const requestId = ++commandLogRequestRef.current;
     setCommandLogLoading(true);
     try {
       const entries = await api.getCommandLog(
         commandLogCurrentRepoOnly ? repoPath : null,
         MAX_COMMAND_LOG_ENTRIES,
       );
+      if (requestId !== commandLogRequestRef.current) return;
       setCommandLogEntries(entries);
     } catch {
       // The console is diagnostic only: it must never break a repo action.
     } finally {
-      setCommandLogLoading(false);
+      if (requestId === commandLogRequestRef.current) setCommandLogLoading(false);
     }
   }, [repoPath, commandLogCurrentRepoOnly]);
 
@@ -952,8 +957,9 @@ export default function App() {
   );
 
   const handleRefresh = useCallback(() => {
-    void refresh();
-    refreshCommandLogIfOpen();
+    // Fetch the log after the snapshot refresh settles, so entries produced by
+    // that refresh are visible instead of being missed by a parallel fetch.
+    void refresh().finally(refreshCommandLogIfOpen);
   }, [refresh, refreshCommandLogIfOpen]);
 
   /** GIT-84: the Timeline menu passes an ancestor OID; the palette falls back
@@ -976,9 +982,12 @@ export default function App() {
         await refreshTab(originTabId);
         if (outcome.type === 'completed') pushToast('success', outcome.message);
         else pushToast('warning', outcome.message);
+        // GIT-94: the rebase ran in the backend before this callback, so
+        // refresh the open log once the scoped tab refresh has settled.
+        refreshCommandLogIfOpen();
       })();
     },
-    [activeTabId, refreshTab, pushToast],
+    [activeTabId, refreshTab, pushToast, refreshCommandLogIfOpen],
   );
 
   const handleLoadMore = useCallback(() => {
@@ -2409,11 +2418,13 @@ export default function App() {
       setRebaseDialog(null);
     } else if (abortDialog) {
       setAbortDialog(false);
+    } else if (shortcutsOpen) {
+      // ShortcutsOverlay sits above the log drawer (z-index 2000 vs 900), so
+      // its modal must be dismissed before the drawer behind it.
+      setShortcutsOpen(false);
     } else if (commandLogOpen) {
       // The drawer is not a modal: Escape closes it without blocking shortcuts.
       setCommandLogOpen(false);
-    } else {
-      setShortcutsOpen(false);
     }
   }, [
     blame,
@@ -2449,6 +2460,7 @@ export default function App() {
     stashDropReference,
     stashDialogOpen,
     commandLogOpen,
+    shortcutsOpen,
   ]);
 
   // Background shortcuts must not fire behind an open modal or shortcuts overlay.

@@ -236,6 +236,9 @@ export function TopBar({
   const chord = (key: string) => (mod === '⌘' ? `${mod}${key}` : `${mod}+${key}`);
   const leftToggleTitle = `${leftVisible ? 'Hide' : 'Show'} left sidebar (${chord('[')})`;
   const rightToggleTitle = `${rightVisible ? 'Hide' : 'Show'} right sidebar (${chord(']')})`;
+  // VS Code reserves Ctrl/Cmd+Shift+L (select all occurrences), so do not
+  // advertise a chord that is disabled there (GIT-94).
+  const commandLogHint = host.kind === 'vscode' ? '' : ' (Ctrl/Cmd+Shift+L)';
 
   // Any in-flight sync (or a reload) for this tab disables the whole group;
   // the active operation alone decides which button shows its busy label.
@@ -516,7 +519,7 @@ export function TopBar({
             type="button"
             onClick={onToggleCommandLog}
             aria-pressed={commandLogOpen}
-            title="Toggle Git command log (Ctrl/Cmd+Shift+L)"
+            title={`Toggle Git command log${commandLogHint}`}
           >
             Git Log
           </button>

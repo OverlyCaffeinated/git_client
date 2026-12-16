@@ -2,8 +2,9 @@
  * Collapsible Git command log console (GIT-94). Closed by default; App owns
  * the open/refresh lifecycle so the drawer never intercepts repo actions.
  */
-import { useState, type ReactElement } from 'react';
+import { useEffect, useState, type ReactElement } from 'react';
 import { copyTextToClipboard } from '../clipboard';
+import { host } from '../host';
 import type { GitCommandLogEntry } from '../types';
 import {
   filterCommandLog,
@@ -48,6 +49,13 @@ export function CommandLogDrawer({
   const [localCurrentRepoOnly, setLocalCurrentRepoOnly] = useState(true);
   const [localExpanded, setLocalExpanded] = useState<ReadonlySet<number>>(() => new Set());
   const [copiedId, setCopiedId] = useState<number | null>(null);
+
+  // "Copied!" is transient feedback, not a persistent state of a row.
+  useEffect(() => {
+    if (copiedId === null) return;
+    const timer = setTimeout(() => setCopiedId(null), 2000);
+    return () => clearTimeout(timer);
+  }, [copiedId]);
 
   const mutationsOnly = mutationsOnlyProp ?? localMutationsOnly;
   const currentRepoOnly = currentRepoOnlyProp ?? localCurrentRepoOnly;
@@ -146,7 +154,7 @@ export function CommandLogDrawer({
             className="btn btn--icon btn--small"
             onClick={onClose}
             aria-label="Close git command log"
-            title="Close (Ctrl/Cmd+Shift+L)"
+            title={`Close${host.kind === 'vscode' ? '' : ' (Ctrl/Cmd+Shift+L)'}`}
           >
             ×
           </button>
@@ -228,7 +236,19 @@ export function CommandLogEntryRow({
         >
           {formatCommandLogTime(entry.timestampMs)}
         </time>
-        <code className="command-log-command" title={command}>
+        <code
+          className="command-log-command"
+          title={command}
+          role="button"
+          tabIndex={0}
+          onClick={onToggle}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault();
+              onToggle?.();
+            }
+          }}
+        >
           {command}
         </code>
         {entry.isMutation && (
@@ -256,6 +276,7 @@ export function CommandLogEntryRow({
               exit code <strong>{entry.exitCode}</strong>
             </span>
             <span title={entry.repoPath}>{entry.repoPath}</span>
+            {entry.ioError && <span aria-label="io error">{entry.ioError}</span>}
           </div>
           <pre className="command-log-stdout" aria-label="stdout preview">
             {entry.stdoutPreview || '(no stdout)'}

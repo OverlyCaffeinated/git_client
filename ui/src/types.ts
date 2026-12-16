@@ -573,6 +573,8 @@ export interface GitCommandLogEntry {
   stderrPreview: string;
   /** True for commands that can change the worktree, index, refs or remotes. */
   isMutation: boolean;
+  /** Present only when the child could not be started (exitCode is -1). */
+  ioError?: string;
 }
 
 // --- GIT-89: safe force push and remote tag operations -----------------------

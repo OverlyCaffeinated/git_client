@@ -30,9 +30,20 @@ export function filterCommandLog(
   );
 }
 
+/**
+ * Quote one argv token so "Copy Command" yields a command the user can paste
+ * into a shell. Plain tokens (including URLs and `GIT-94`) stay untouched;
+ * whitespace, quotes and shell metacharacters force single quotes, with any
+ * embedded `'` written as the standard `'\\''` escape.
+ */
+function shellQuote(arg: string): string {
+  if (arg && !/[\s"'\\$`&|;<>(){}*?!#~=\[\]]/.test(arg)) return arg;
+  return `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
 /** Render the argv the way a user would type it: `git <args…>`. */
 export function formatCommand(entry: GitCommandLogEntry): string {
-  return ['git', ...entry.args].join(' ');
+  return ['git', ...entry.args.map(shellQuote)].join(' ');
 }
 
 /** UTC `HH:MM:SS.mmm`, so a timestamp reads the same in every host/timezone. */

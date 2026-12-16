@@ -18,7 +18,7 @@ use tempfile::TempDir;
 use crate::editor_helper::{HELPER_BIN_ENV, MODE_ENV, PAYLOAD_ENV};
 use crate::error::{GitError, GitErrorKind, Result};
 use crate::model::{OperationOutcome, RebaseAction, RebasePlanEntry, RebaseTodo, RebaseTodoItem};
-use crate::util::{git_command_with_env, run_git, run_git_checked, run_git_no_editor, run_git_text};
+use crate::util::{run_git, run_git_checked, run_git_no_editor, run_git_text, run_git_with_env};
 use crate::GitRepo;
 
 /// Upper bound on commits offered in one interactive rebase. Beyond this the
@@ -534,9 +534,9 @@ impl GitRepo {
         ];
         let args = ["rebase", "-i", onto.as_str()];
         let strings = ["rebase", "-i", onto.as_str()];
-        let output = git_command_with_env(root, args, &envs)
-            .output()
-            .map_err(GitError::io)?;
+        // GIT-94: go through the instrumented runner so an interactive rebase
+        // is recorded in the command log like every other git invocation.
+        let output = run_git_with_env(root, args, &envs)?;
         let details = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stderr),
