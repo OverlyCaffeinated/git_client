@@ -200,6 +200,20 @@ export function createVsCodeHost(options: VsCodeHostOptions = {}): HostBridge {
     vscode().postMessage(message);
   };
 
+  /** Shared implementation behind openDirectoryDialog and pickRepoDirectory. */
+  const openDirectory = (title = 'Open Git repository'): Promise<string | null> => {
+    const id = nextId++;
+    return new Promise<string | null>((resolve, reject) => {
+      pendingDialogs.set(id, { resolve, reject });
+      try {
+        post({ type: 'openDirectoryDialog', id, title });
+      } catch (error) {
+        pendingDialogs.delete(id);
+        reject(error);
+      }
+    });
+  };
+
   const port = (options.getMessagePort ?? (() => {
     const global = globalThis as { window?: MessagePortLike };
     if (!global.window) throw new Error('window is unavailable.');
@@ -233,17 +247,12 @@ export function createVsCodeHost(options: VsCodeHostOptions = {}): HostBridge {
       });
     },
 
-    async openDirectoryDialog(title = 'Open Git repository'): Promise<string | null> {
-      const id = nextId++;
-      return new Promise<string | null>((resolve, reject) => {
-        pendingDialogs.set(id, { resolve, reject });
-        try {
-          post({ type: 'openDirectoryDialog', id, title });
-        } catch (error) {
-          pendingDialogs.delete(id);
-          reject(error);
-        }
-      });
+    openDirectoryDialog(title?: string): Promise<string | null> {
+      return openDirectory(title);
+    },
+
+    pickRepoDirectory(title = 'Choose repository folder'): Promise<string | null> {
+      return openDirectory(title);
     },
 
     getStoredValue(key: string): string | null {
@@ -307,6 +316,9 @@ export const host: HostBridge = {
   },
   openDirectoryDialog(title?: string): Promise<string | null> {
     return instance().openDirectoryDialog(title);
+  },
+  pickRepoDirectory(title?: string): Promise<string | null> {
+    return instance().pickRepoDirectory(title);
   },
   getStoredValue(key: string): string | null {
     return instance().getStoredValue(key);

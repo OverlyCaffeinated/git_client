@@ -68,6 +68,8 @@ import { ConflictResolverModal } from './components/ConflictResolverModal';
 import { BlameModal } from './components/BlameModal';
 import { CommitComposer } from './components/CommitComposer';
 import { EmptyState } from './components/EmptyState';
+import { CloneRepoDialog } from './components/CloneRepoDialog';
+import { InitRepoDialog } from './components/InitRepoDialog';
 import { TabBar } from './components/TabBar';
 import { ErrorToasts } from './components/ErrorToasts';
 import { ShortcutsOverlay } from './components/ShortcutsOverlay';
@@ -354,6 +356,13 @@ export default function App() {
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  // GIT-96: clone/init dialogs create a repository not in any tab yet.
+  const [cloneDialogOpen, setCloneDialogOpen] = useState(false);
+  const [initDialogOpen, setInitDialogOpen] = useState(false);
+  // Mirrors each dialog's in-flight flag so Escape cannot dismiss it mid-flight
+  // (the same pattern used for the squash dialog below).
+  const [cloneBusy, setCloneBusy] = useState(false);
+  const [initBusy, setInitBusy] = useState(false);
   // GIT-94: the command log console is closed by default so it adds no visual
   // clutter. Filters and fetched entries survive opening/closing the drawer.
   // GIT-98: identity/template/gpgsign settings for the active repository.
@@ -1154,6 +1163,48 @@ export default function App() {
     },
     [openRepo],
   );
+
+  // GIT-96: a newly cloned/initialised repository opens in a new tab when a
+  // repository is already open, otherwise it fills the current empty tab.
+  const openCreatedRepo = useCallback(
+    (path: string) => {
+      if (repoPath) void openRepoInNewTab(path);
+      else void openRepo(path);
+    },
+    [repoPath, openRepo, openRepoInNewTab],
+  );
+
+  const handleOpenClone = useCallback(() => setCloneDialogOpen(true), []);
+  const handleOpenInit = useCallback(() => setInitDialogOpen(true), []);
+
+  const handleCloneDone = useCallback(
+    (path: string) => {
+      setCloneDialogOpen(false);
+      openCreatedRepo(path);
+      pushToast('success', `Cloned repository into ${path}.`);
+    },
+    [openCreatedRepo, pushToast],
+  );
+
+  const handleInitDone = useCallback(
+    (path: string) => {
+      setInitDialogOpen(false);
+      openCreatedRepo(path);
+      pushToast('success', `Initialized repository at ${path}.`);
+    },
+    [openCreatedRepo, pushToast],
+  );
+
+  /** Sensible clone parent / init location derived from the open repository. */
+  const repoParentDir = useMemo(() => {
+    if (!repoPath) return '';
+    // A Windows drive root (`C:\`) is already a usable parent directory;
+    // stripping its separator would leave the drive-relative `C:`.
+    if (/^[A-Za-z]:[\\/]$/.test(repoPath)) return repoPath;
+    const stripped = repoPath.replace(/[\\/]+$/, '');
+    const cut = Math.max(stripped.lastIndexOf('/'), stripped.lastIndexOf('\\'));
+    return cut > 0 ? stripped.slice(0, cut) : '';
+  }, [repoPath]);
 
   // Worktree rows need to know which linked directories already have a tab so
   // they can offer "Switch to tab" instead of duplicating it.
@@ -2476,6 +2527,12 @@ export default function App() {
         case 'openRepo':
           void handleOpen();
           break;
+        case 'cloneRepo':
+          handleOpenClone();
+          break;
+        case 'initRepo':
+          handleOpenInit();
+          break;
         case 'newTab':
           handleNewTab();
           break;
@@ -2527,6 +2584,8 @@ export default function App() {
       openWorkingDiff,
       openReflog,
       handleOpen,
+      handleOpenClone,
+      handleOpenInit,
       handleNewTab,
       handleCheckout,
       handleSelect,
@@ -2557,6 +2616,10 @@ export default function App() {
       setResolverPaths(null);
     } else if (paletteOpen) {
       setPaletteOpen(false);
+    } else if (cloneDialogOpen) {
+      if (!cloneBusy) setCloneDialogOpen(false);
+    } else if (initDialogOpen) {
+      if (!initBusy) setInitDialogOpen(false);
     } else if (upstreamDialog) {
       setUpstreamDialog(null);
     } else if (remoteManager) {
@@ -2623,6 +2686,10 @@ export default function App() {
     closeFileHistory,
     resolverPaths,
     paletteOpen,
+    cloneDialogOpen,
+    cloneBusy,
+    initDialogOpen,
+    initBusy,
     upstreamDialog,
     remoteManager,
     interactiveRebase,
@@ -2662,6 +2729,8 @@ export default function App() {
     fileHistory !== null ||
     resolverPaths !== null ||
     paletteOpen ||
+    cloneDialogOpen ||
+    initDialogOpen ||
     remoteManager !== null ||
     upstreamDialog !== null ||
     !!interactiveRebase ||
@@ -3104,6 +3173,8 @@ export default function App() {
         <main className="empty-host">
           <EmptyState
             onOpen={handleOpen}
+            onClone={handleOpenClone}
+            onInit={handleOpenInit}
             recentRepos={recentRepos}
             onOpenRecent={handleOpenRecent}
             onRemoveRecent={removeRecentRepo}
@@ -3386,6 +3457,26 @@ export default function App() {
           </p>
           <p>Uncommitted changes that conflict with this commit will block the checkout.</p>
         </ConfirmDialog>
+      )}
+
+      {cloneDialogOpen && (
+        <CloneRepoDialog
+          open
+          initialParentDir={repoParentDir}
+          onBusyChange={setCloneBusy}
+          onDone={handleCloneDone}
+          onCancel={() => setCloneDialogOpen(false)}
+        />
+      )}
+
+      {initDialogOpen && (
+        <InitRepoDialog
+          open
+          initialTargetDir={repoParentDir}
+          onBusyChange={setInitBusy}
+          onDone={handleInitDone}
+          onCancel={() => setInitDialogOpen(false)}
+        />
       )}
 
       {resetDialogHash && (

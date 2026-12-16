@@ -58,6 +58,12 @@ export interface HostBridge {
   /** Ask the host for a directory; `null` means the user cancelled. */
   openDirectoryDialog(title?: string): Promise<string | null>;
 
+  /**
+   * GIT-96: choose a repository parent/ destination folder. Delegates to the
+   * same native picker as `openDirectoryDialog` on both hosts.
+   */
+  pickRepoDirectory(title?: string): Promise<string | null>;
+
   /** Persistence that works in both a Tauri window and a VS Code webview. */
   getStoredValue(key: string): string | null;
   setStoredValue(key: string, value: string): void;

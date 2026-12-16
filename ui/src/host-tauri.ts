@@ -25,6 +25,10 @@ export const host: HostBridge = {
     return typeof selection === 'string' ? selection : null;
   },
 
+  pickRepoDirectory(title = 'Choose repository folder'): Promise<string | null> {
+    return host.openDirectoryDialog(title);
+  },
+
   getStoredValue(key: string): string | null {
     try {
       return window.localStorage.getItem(key);

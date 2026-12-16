@@ -1097,6 +1097,28 @@ pub async fn clear_command_log() -> Result<()> {
     blocking(|| git_core::clear_command_log()).await
 }
 
+/// GIT-96: clone a remote repository. It creates a brand-new repository that
+/// isn't in `WatcherState` yet, so no baseline refresh is needed here — opening
+/// the returned canonical path starts the watcher normally.
+#[tauri::command]
+pub async fn clone_repository(
+    url: String,
+    parent_dir: String,
+    folder_name: Option<String>,
+) -> Result<String> {
+    blocking(move || git_core::clone_repository(&url, Path::new(&parent_dir), folder_name)).await
+}
+
+/// GIT-96: initialise a new repository. Like cloning, no existing watcher is
+/// involved; the UI opens the returned path in a tab after success.
+#[tauri::command]
+pub async fn init_repository(
+    target_dir: String,
+    default_branch: Option<String>,
+) -> Result<String> {
+    blocking(move || git_core::init_repository(Path::new(&target_dir), default_branch)).await
+}
+
 // --- GIT-98: commit signing, identity and message guides --------------------
 
 /// GIT-98: effective identity / template / gpgsign settings. Read-only, so it

@@ -630,6 +630,35 @@ if (!/Git command log console \(GIT-94\)/.test(sources.doc)) {
   fail('docs/CONTRACT.md must document the GIT-94 command log console');
 }
 
+// GIT-96: clone/init create brand-new repositories. Their flat camelCase keys
+// must agree on all three surfaces, and — like the command log — neither host
+// may refresh WatcherState because no repository is being watched yet.
+for (const [method, key] of [
+  ['clone_repository', 'url'],
+  ['clone_repository', 'parentDir'],
+  ['clone_repository', 'folderName'],
+  ['init_repository', 'targetDir'],
+  ['init_repository', 'defaultBranch'],
+]) {
+  if (!ui.get(method)?.params.has(key)) fail(`${method}: UI does not send camelCase key '${key}' (GIT-96)`);
+  if (!tauri.get(method)?.has(key)) fail(`${method}: Tauri does not accept camelCase key '${key}' (GIT-96)`);
+  if (!rpc.get(method)?.has(key)) fail(`${method}: git-rpc does not read camelCase key '${key}' (GIT-96)`);
+}
+for (const [surface, source, methodName] of [
+  ['Tauri', sources.tauri, 'pub async fn clone_repository('],
+  ['Tauri', sources.tauri, 'pub async fn init_repository('],
+  ['git-rpc', sources.rpc, '"clone_repository" =>'],
+  ['git-rpc', sources.rpc, '"init_repository" =>'],
+]) {
+  const at = source.indexOf(methodName);
+  if (at === -1 || /blocking_with_clean/.test(source.slice(at, at + 700))) {
+    fail(`${methodName}: ${surface} must not refresh WatcherState (GIT-96)`);
+  }
+}
+if (!/Clone and initialize repositories \(GIT-96\)/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document the GIT-96 clone/init contract');
+}
+
 // GIT-84: applying an interactive rebase can stop at a conflict or `edit`, so
 // both hosts must refresh WatcherState with the conflict-safe helper.
 {

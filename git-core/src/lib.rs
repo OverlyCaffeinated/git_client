@@ -44,6 +44,9 @@ pub use model::*;
 // GIT-93: reflog reading is a free function (like file history/blame); the
 // camelCase `ReflogEntry` model is exported by `pub use model::*` above.
 pub use reflog::get_reflog;
+// GIT-96: clone/init create a repository from scratch and return its canonical
+// path; they are free functions (like `get_reflog`), not `GitRepo` methods.
+pub use repository::{clone_repository, init_repository};
 // GIT-95: submodule status/update are free functions (like reflog/remotes); the
 // camelCase `SubmoduleInfo` model travels on both hosts via the RPC commands.
 pub use submodules::{list_submodules, update_submodules, SubmoduleInfo};

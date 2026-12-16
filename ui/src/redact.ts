@@ -52,3 +52,29 @@ export function redactCredentials(input: string): string {
   }
   return out + input.slice(copied);
 }
+
+/**
+ * Build a user-facing string from a thrown host error (message/friendly plus
+ * raw details) and redact any embedded URL credentials before it is displayed.
+ */
+export function redactError(
+  error: unknown,
+  fallback = 'The operation could not be completed.',
+): string {
+  let text = fallback;
+  if (typeof error === 'string' && error.trim()) {
+    text = error;
+  } else if (error && typeof error === 'object') {
+    const err = error as { friendly?: unknown; message?: unknown; details?: unknown };
+    const primary =
+      typeof err.friendly === 'string' && err.friendly.trim()
+        ? err.friendly
+        : typeof err.message === 'string' && err.message.trim()
+          ? err.message
+          : '';
+    const details = typeof err.details === 'string' ? err.details.trim() : '';
+    const combined = details && !primary.includes(details) ? `${primary} ${details}`.trim() : primary;
+    if (combined) text = combined;
+  }
+  return redactCredentials(text);
+}

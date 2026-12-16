@@ -28,6 +28,7 @@ import type {
   OperationOutcome,
   PatchTarget,
   PullStrategy,
+  RepoPath,
   PushOptions,
   RebasePlanEntry,
   RebaseTodo,
@@ -50,6 +51,20 @@ export const openRepository = (
 
 export const validatePath = (path: string): Promise<RepoValidation> =>
   host.invoke<RepoValidation>('validate_path', { path });
+
+/** GIT-96: clone/init return the canonical path of the repository they create. */
+export const cloneRepository = (
+  url: string,
+  parentDir: string,
+  folderName?: string | null,
+): Promise<RepoPath> =>
+  host.invoke<RepoPath>('clone_repository', { url, parentDir, folderName });
+
+export const initRepository = (
+  targetDir: string,
+  defaultBranch?: string | null,
+): Promise<RepoPath> =>
+  host.invoke<RepoPath>('init_repository', { targetDir, defaultBranch });
 
 export const getSnapshot = (
   path: string,

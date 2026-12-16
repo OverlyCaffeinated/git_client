@@ -50,6 +50,9 @@ export type PaletteAction =
         | 'newBranch'
         | 'newTab'
         | 'openRepo'
+        /** GIT-96: clone/init a repository into a new tab (or the empty tab). */
+        | 'cloneRepo'
+        | 'initRepo'
         | 'shortcuts'
         | 'showChanges'
         | 'showInspector'
@@ -574,6 +577,26 @@ export function buildCommands(input: PaletteBuildInput): PaletteCommand[] {
     keywords: ['folder', 'project'],
     disabled: !!state.loading,
     action: { type: 'openRepo' },
+  });
+  // GIT-96: these stay available with an empty tab — in fact that is the main
+  // way to create the repository that fills it.
+  push({
+    id: 'action:cloneRepo',
+    category: 'action',
+    label: 'Clone Repository...',
+    detail: 'Clone a remote repository into a folder',
+    keywords: ['git', 'remote', 'download', 'project'],
+    disabled: !!state.loading,
+    action: { type: 'cloneRepo' },
+  });
+  push({
+    id: 'action:initRepo',
+    category: 'action',
+    label: 'Initialize New Repository...',
+    detail: 'Create an empty Git repository in a folder',
+    keywords: ['git', 'init', 'new', 'project', 'create'],
+    disabled: !!state.loading,
+    action: { type: 'initRepo' },
   });
   push({
     id: 'action:newTab',

@@ -885,6 +885,8 @@ for the decision and rationale.
 | --- | --- | --- | --- |
 | `open_repository` | `openRepository` | `path`, `opts` (optional) | `RepoSnapshot` |
 | `validate_path` | `validatePath` | `path` | `RepoValidation` |
+| `clone_repository` | `cloneRepository` | `url`, `parentDir`, `folderName` (optional) | `string` |
+| `init_repository` | `initRepository` | `targetDir`, `defaultBranch` (optional) | `string` |
 | `get_snapshot` | `getSnapshot` | `path`, `opts` (optional) | `RepoSnapshot` |
 | `get_status` | `getStatus` | `path` | `WorkingTreeStatus` |
 | `check_external_changes` | `checkExternalChanges` | `path` | `boolean` |
@@ -1251,6 +1253,40 @@ The shared UI fetches all entries and filters "mutations only" and "current
 repo only" client-side; `CommandLogDrawer` is closed by default and refreshes
 while open after repo actions. Both hosts register the two commands in the
 registry above.
+### Clone and initialize repositories (GIT-96)
+
+`clone_repository(url, parentDir, folderName?)` and
+`init_repository(targetDir, defaultBranch?)` create a brand-new repository and
+return its **canonical path** as a plain `string`. Both take flat camelCase
+params on all three surfaces (Tauri camel-cases `parent_dir` / `folder_name` /
+`target_dir` / `default_branch`), and neither opens a `GitRepo` nor refreshes
+`WatcherState`: the repository is not watched yet, so the UI simply opens the
+returned path in a tab (a new tab when one is already open, otherwise the
+current empty tab) and the normal open path starts the watcher.
+
+The implementation lives in `git-core/src/repository.rs` and is re-exported
+from `lib.rs`. `clone_repository` validates the URL (non-empty, trimmed, no
+leading `-`, no NUL/control characters, no case-insensitive `ext::`/`fd::`
+transport), derives the folder name from the URL's final path segment when
+omitted (trailing `/` and `.git` are stripped), and validates an explicit name
+as exactly one safe component (no `/`, `\`, `..`, leading `-` or control
+characters). It requires an existing parent directory and a target that is
+absent or an empty directory, then runs `git clone -- <url> <target>` with no
+shell and `GIT_TERMINAL_PROMPT=0`. `init_repository` requires an existing,
+non-repository directory, validates an optional branch with
+`git check-ref-format --branch`, and runs `git init -b <branch>`. Any URL echoed
+in an error (message or details) is passed through the shared
+`redact_credentials` helper so `user:pass@` never reaches a toast.
+
+The EmptyState offers **Clone Repository…** and **Initialize Repository…**
+beside Open Repository; the Command Palette offers **Clone Repository…** and
+**Initialize New Repository…**. The clone dialog auto-derives an editable
+folder name while the URL is typed, picks a parent directory through
+`HostBridge.pickRepoDirectory()` (a thin alias of the shared native directory
+picker on both hosts) with a manual path fallback, previews the full target path,
+disables its submit button and shows "Cloning repository..." while in flight,
+and redacts any credentials in displayed errors.
+
 ### Commit signing, identity and message guides (GIT-98)
 
 `get_repo_commit_config(path)` returns the effective `user.name` / `user.email`

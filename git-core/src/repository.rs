@@ -1,12 +1,14 @@
 //! Repository loading, validation and live state snapshots (GIT-8).
 
 use std::collections::HashSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::{GitError, GitErrorKind, Result};
 use crate::history::filter_decorations;
 use crate::model::{HeadInfo, RepoOperation, RepoSnapshot, RepoValidation, SnapshotOptions};
-use crate::util::{is_git_repo, repo_root, run_git_checked, run_git_text, short_hash};
+use crate::remotes::redact_credentials;
+use crate::util::{is_git_repo, repo_root, run_git, run_git_checked, run_git_text, short_hash};
 use crate::GitRepo;
 
 impl GitRepo {
@@ -231,6 +233,235 @@ impl GitRepo {
             Ok(Some((name, email)))
         }
     }
+}
+
+/// Clone a repository into `parent_dir/<folder_name>` and return the canonical
+/// path of the new work tree (GIT-96).
+///
+/// The URL is passed as a literal argv element after `--`, never through a
+/// shell, and commands that could execute a helper (`ext::`, `fd::`) or start
+/// with `-` are rejected before Git runs. The new repository is not watched
+/// yet; opening the returned path starts a watcher in the usual way.
+pub fn clone_repository(
+    url: &str,
+    parent_dir: &Path,
+    folder_name: Option<String>,
+) -> Result<String> {
+    let url = url.trim();
+    validate_clone_url(url)?;
+    let name = match folder_name {
+        Some(name) => name.trim().to_string(),
+        None => derive_folder_name(url)?,
+    };
+    validate_folder_name(&name)?;
+
+    if !parent_dir.exists() || !parent_dir.is_dir() {
+        return Err(GitError::with_details(
+            GitErrorKind::InvalidPath,
+            "The parent folder does not exist or is not a directory.",
+            parent_dir.display().to_string(),
+        ));
+    }
+    let target = parent_dir.join(&name);
+    if target.exists() {
+        // Git will happily clone into an existing *empty* directory, but must
+        // never be pointed at a directory that already holds someone's work.
+        let empty = target.is_dir()
+            && fs::read_dir(&target)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false);
+        if !empty {
+            return Err(GitError::with_details(
+                GitErrorKind::Other,
+                "The destination folder already exists and is not empty. Choose another folder name.",
+                target.display().to_string(),
+            ));
+        }
+    }
+
+    let target_arg = target.to_string_lossy().into_owned();
+    // `run_git` supplies null stdin, the C message locale and
+    // `GIT_TERMINAL_PROMPT=0`, so a private URL fails fast instead of hanging.
+    match run_git(parent_dir, ["clone", "--", url, target_arg.as_str()]) {
+        Ok(_) => canonical_path(&target),
+        Err(error) => Err(redact_git_error(error)),
+    }
+}
+
+/// Initialise a new repository in `target_dir` (optionally on a chosen branch)
+/// and return its canonical path (GIT-96).
+///
+/// Like `clone_repository`, this creates a repository that is not yet watched,
+/// so neither host refreshes `WatcherState` here.
+pub fn init_repository(target_dir: &Path, default_branch: Option<String>) -> Result<String> {
+    if !target_dir.exists() || !target_dir.is_dir() {
+        return Err(GitError::with_details(
+            GitErrorKind::InvalidPath,
+            "The destination folder does not exist or is not a directory.",
+            target_dir.display().to_string(),
+        ));
+    }
+    if is_git_repo(target_dir) {
+        return Err(GitError::new(
+            GitErrorKind::Other,
+            "This folder is already a Git repository. Open it instead, or choose an empty folder.",
+        ));
+    }
+
+    let branch = default_branch
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    if let Some(branch) = &branch {
+        validate_default_branch(target_dir, branch)?;
+    }
+
+    let mut args: Vec<&str> = vec!["init"];
+    if let Some(branch) = &branch {
+        args.extend(["-b", branch.as_str()]);
+    }
+    match run_git(target_dir, args) {
+        Ok(_) => canonical_path(target_dir),
+        Err(error) => Err(redact_git_error(error)),
+    }
+}
+
+/// Validate a URL that will be handed to `git clone`.
+fn validate_clone_url(url: &str) -> Result<()> {
+    let invalid = || {
+        GitError::new(
+            GitErrorKind::Other,
+            "Invalid repository URL. Enter a non-empty URL without a leading dash or control characters.",
+        )
+    };
+    if url.is_empty() || url.starts_with('-') || url.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    // `ext::`/`fd::` ask Git to execute a helper program. Reject them
+    // case-insensitively so a mixed-case URL cannot smuggle the transport in.
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("ext::") || lower.starts_with("fd::") {
+        return Err(GitError::new(
+            GitErrorKind::Other,
+            "This URL uses a Git transport that can execute a command. Use an https://, ssh:// or local path instead.",
+        ));
+    }
+    Ok(())
+}
+
+/// Derive a destination folder name from the final path segment of a URL.
+fn derive_folder_name(url: &str) -> Result<String> {
+    let no_name = || {
+        GitError::new(
+            GitErrorKind::Other,
+            "Could not derive a folder name from the URL. Enter a destination folder name.",
+        )
+    };
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    let mut candidate = without_query;
+    if let Some((scheme, authority_and_path)) = without_query.split_once("://") {
+        // A scheme URL needs a path: without one the "last segment" would be
+        // the host (or embedded credentials), never a safe folder name.
+        let file_scheme = scheme.eq_ignore_ascii_case("file");
+        let first_separator = if file_scheme {
+            authority_and_path.find(['/', '\\'])
+        } else {
+            authority_and_path.find('/')
+        };
+        let Some(at) = first_separator else {
+            return Err(no_name());
+        };
+        candidate = &authority_and_path[at + 1..];
+    }
+    // Windows paths may end in a backslash (`C:\repos\origin.git\`).
+    let trimmed = candidate.trim_end_matches(['/', '\\']);
+    let segment = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        // scp-style `git@host:repo.git` has no path separator.
+        .rsplit(':')
+        .next()
+        .unwrap_or("");
+    let name = if segment.to_ascii_lowercase().ends_with(".git") {
+        &segment[..segment.len() - 4]
+    } else {
+        segment
+    };
+    if name.is_empty() {
+        return Err(no_name());
+    }
+    Ok(name.to_string())
+}
+
+/// A destination must be exactly one safe path component: no separators, dot
+/// components, leading dash (an option to Git), colon (Windows drive-relative
+/// paths) or control characters.
+fn validate_folder_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.contains("..")
+        || name.starts_with('-')
+        || name.chars().any(char::is_control)
+    {
+        return Err(GitError::new(
+            GitErrorKind::Other,
+            format!(
+                "Invalid destination folder name '{name}'. Use a single folder name without slashes, colons, '..', a leading dash or control characters."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a proposed initial branch name with Git itself, after ruling out
+/// anything that could be parsed as an option.
+fn validate_default_branch(dir: &Path, branch: &str) -> Result<()> {
+    let invalid = || {
+        GitError::new(
+            GitErrorKind::Other,
+            format!(
+                "Invalid default branch name '{branch}'. Use a valid Git branch name such as 'main'."
+            ),
+        )
+    };
+    if branch.is_empty()
+        || branch.trim() != branch
+        || branch.starts_with('-')
+        || branch.chars().any(char::is_control)
+    {
+        return Err(invalid());
+    }
+    let output = run_git_checked(dir, ["check-ref-format", "--branch", branch])?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+
+/// Resolve the path Git actually created (symlinks such as macOS `/var` are
+/// folded to their real location) so the UI opens exactly that repository.
+fn canonical_path(path: &Path) -> Result<String> {
+    fs::canonicalize(path)
+        .map(|canonical| canonical.to_string_lossy().into_owned())
+        .map_err(|error| {
+            GitError::with_details(
+                GitErrorKind::Io,
+                "Could not resolve the new repository path.",
+                error.to_string(),
+            )
+        })
+}
+
+/// Git echoes the URL in its stderr on failure; never leak embedded credentials.
+fn redact_git_error(mut error: GitError) -> GitError {
+    error.message = redact_credentials(&error.message);
+    error.details = error.details.map(|details| redact_credentials(&details));
+    error
 }
 
 /// Map standard git state files to an in-progress operation. Ordered so that
@@ -595,5 +826,166 @@ mod tests {
             .expect("abort linked merge");
         assert_eq!(linked_repo.current_operation().expect("operation"), None);
         assert_eq!(t.repo.current_operation().expect("operation"), None);
+    }
+
+    fn unique_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gitcore-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn init_repository_creates_a_repo_on_the_requested_branch_and_returns_its_path() {
+        let parent = unique_dir("init");
+        let target = parent.join("fresh");
+        fs::create_dir_all(&target).expect("create target");
+
+        let returned = init_repository(&target, Some("main".into())).expect("init repository");
+        assert_eq!(
+            returned,
+            fs::canonicalize(&target)
+                .expect("canonicalize target")
+                .to_string_lossy()
+                .into_owned()
+        );
+        assert!(target.join(".git").is_dir(), "a real .git dir was created");
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&target)
+            .args(["symbolic-ref", "--short", "HEAD"])
+            .output()
+            .expect("read symbolic HEAD");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "main");
+
+        // Initialising twice must fail with a clear message, not silently wipe
+        // the repository the user just created.
+        let error = init_repository(&target, None).expect_err("second init must fail");
+        assert!(
+            error.message.to_lowercase().contains("already a git repository"),
+            "unexpected message: {}",
+            error.message
+        );
+
+        let other = parent.join("bad-branch");
+        fs::create_dir_all(&other).expect("create other target");
+        assert!(
+            init_repository(&other, Some("not..a..branch".into())).is_err(),
+            "invalid ref names must be rejected"
+        );
+        fs::remove_dir_all(&parent).ok();
+    }
+
+    #[test]
+    fn clone_repository_clones_a_local_bare_repo_into_the_derived_folder() {
+        let source = TestRepo::new();
+        source.write("README.md", b"hello from GIT-96\n");
+        source.git(&["add", "-A"]);
+        source.git(&["commit", "-q", "-m", "initial"]);
+
+        let parent = unique_dir("clone");
+        let bare = parent.join("origin.git");
+        let output = Command::new("git")
+            .arg("clone")
+            .arg("--bare")
+            .arg(&source.dir)
+            .arg(&bare)
+            .env("GIT_CONFIG_GLOBAL", &source.config_file)
+            .env("GIT_CONFIG_SYSTEM", &source.config_file)
+            .output()
+            .expect("create bare source repo");
+        assert!(
+            output.status.success(),
+            "bare clone failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let url = bare.to_string_lossy().into_owned();
+        let returned = clone_repository(&url, &parent, None).expect("clone repository");
+        let target = parent.join("origin");
+        assert_eq!(
+            returned,
+            fs::canonicalize(&target)
+                .expect("canonicalize target")
+                .to_string_lossy()
+                .into_owned()
+        );
+        assert!(target.join(".git").is_dir(), "a real clone was created");
+        assert_eq!(
+            fs::read_to_string(target.join("README.md")).expect("cloned file"),
+            "hello from GIT-96\n"
+        );
+
+        // An explicit folder name overrides the URL-derived one.
+        let named = clone_repository(&url, &parent, Some("explicit".into()))
+            .expect("clone into explicit folder");
+        assert_eq!(
+            named,
+            fs::canonicalize(parent.join("explicit"))
+                .expect("canonicalize explicit")
+                .to_string_lossy()
+                .into_owned()
+        );
+
+        fs::remove_dir_all(&parent).ok();
+    }
+
+    #[test]
+    fn clone_repository_rejects_dangerous_urls_and_unsafe_folder_names() {
+        let parent = unique_dir("clone-unsafe");
+        let url = "https://example.invalid/org/repo.git";
+
+        for bad_url in [
+            "ext::sh -c 'touch /tmp/git96-pwned'",
+            "EXT::sh -c 'touch /tmp/git96-pwned'",
+            "-bad-flag",
+            "",
+        ] {
+            assert!(
+                clone_repository(bad_url, &parent, None).is_err(),
+                "URL must be rejected: {bad_url}"
+            );
+        }
+        for bad_name in [
+            "-bad", "../escape", "a/b", "a\\b", "C:drive", "..", ".", "", "bad\0name",
+        ] {
+            assert!(
+                clone_repository(url, &parent, Some(bad_name.into())).is_err(),
+                "folder name must be rejected: {bad_name}"
+            );
+        }
+        // Assert the derivation failure directly: calling clone_repository here
+        // would spawn `git clone` and only fail after a slow DNS lookup.
+        for no_path in [
+            "https://example.invalid/",
+            "https://example.invalid",
+            "https://alice:secret@github.com/",
+        ] {
+            assert!(
+                derive_folder_name(no_path).is_err(),
+                "a scheme URL with no path segment cannot derive a folder name: {no_path}"
+            );
+        }
+        assert_eq!(
+            derive_folder_name("https://example.invalid/org/repo.git").expect("derive repo"),
+            "repo"
+        );
+        assert_eq!(
+            derive_folder_name("C:\\repos\\origin.git\\").expect("derive windows path"),
+            "origin"
+        );
+        assert!(!parent.join("escape").exists(), "no path escaped the parent");
+        assert_eq!(
+            fs::read_dir(&parent)
+                .expect("read parent")
+                .count(),
+            0,
+            "rejected clones created no directories"
+        );
+        fs::remove_dir_all(&parent).ok();
     }
 }

@@ -53,6 +53,23 @@ export interface RepoValidation {
   isEmpty: boolean;
 }
 
+/**
+ * GIT-96: `clone_repository` and `init_repository` create a new repository and
+ * return its canonical path (a plain string on all three host surfaces).
+ */
+export type RepoPath = string;
+
+/** Injectable seams used by the clone/init dialogs and their tests. */
+export type CloneRepositoryFn = (
+  url: string,
+  parentDir: string,
+  folderName?: string | null,
+) => Promise<RepoPath>;
+export type InitRepositoryFn = (
+  targetDir: string,
+  defaultBranch?: string | null,
+) => Promise<RepoPath>;
+
 export interface HeadInfo {
   /** Branch short name, or null when HEAD is detached. */
   branch: string | null;
