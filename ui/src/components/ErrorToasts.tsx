@@ -83,6 +83,16 @@ const styles: Record<string, CSSProperties> = {
     padding: 0,
     cursor: 'pointer',
   },
+  action: {
+    marginTop: 8,
+    border: '1px solid var(--border, #e5e7eb)',
+    borderRadius: 6,
+    background: 'var(--button-bg, transparent)',
+    color: 'var(--accent, #2563eb)',
+    fontSize: 12,
+    padding: '5px 9px',
+    cursor: 'pointer',
+  },
   details: {
     margin: '8px 0 0',
     padding: 8,
@@ -216,6 +226,18 @@ export function ErrorToasts({ toasts, onDismiss }: ErrorToastsProps) {
                 ×
               </button>
             </div>
+            {toast.action && (
+              <button
+                type="button"
+                style={styles.action}
+                onClick={() => {
+                  onDismiss(toast.id);
+                  toast.action?.onClick();
+                }}
+              >
+                {toast.action.label}
+              </button>
+            )}
             {toast.details && (
               <>
                 <button type="button" style={styles.detailToggle} onClick={() => toggleDetails(toast.id)} aria-expanded={showDetails}>

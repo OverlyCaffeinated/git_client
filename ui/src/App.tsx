@@ -20,9 +20,11 @@ import type {
   GraphLayout,
   GraphRow,
   OperationOutcome,
+  PullStrategy,
   RemoteInfo,
   RepoSnapshot,
   ResetMode,
+  ToastAction,
   WorkingTreeStatus,
 } from './types';
 import { redactCredentials } from './redact';
@@ -46,6 +48,13 @@ import {
 } from './paneLayout';
 
 import { TopBar, type SyncOperation } from './components/TopBar';
+import {
+  DEFAULT_REMOTE,
+  forcePushWarning,
+  isNonFastForward,
+  pushOptionsFor,
+  remoteChoices,
+} from './components/pushMenu';
 import { Sidebar } from './components/Sidebar';
 import { Timeline } from './components/Timeline';
 import { Inspector } from './components/Inspector';
@@ -64,6 +73,7 @@ import { WorktreeCreateDialog } from './components/WorktreeCreateDialog';
 import { StashDialog } from './components/StashDialog';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { TagDialog } from './components/TagDialog';
+import { DeleteTagDialog, performTagDelete } from './components/tagDelete';
 import { ResetDialog } from './components/ResetDialog';
 import { SquashCommitsDialog } from './components/SquashCommitsDialog';
 import { squashRange } from './components/commitMenu';
@@ -122,6 +132,21 @@ function errorDetails(error: unknown): string | undefined {
 function isConflictError(error: unknown): boolean {
   const kind = asError(error).kind;
   return typeof kind === 'string' && kind.toLowerCase() === 'conflict';
+}
+
+/** GIT-91: a pull reports conflicts as a normal, tagged OperationOutcome. */
+function asOperationOutcome(value: unknown): OperationOutcome | null {
+  if (!value || typeof value !== 'object') return null;
+  const outcome = value as Partial<OperationOutcome>;
+  if (
+    (outcome.type === 'completed' ||
+      outcome.type === 'stoppedForEdit' ||
+      outcome.type === 'conflicts') &&
+    typeof outcome.message === 'string'
+  ) {
+    return outcome as OperationOutcome;
+  }
+  return null;
 }
 
 /** Staging commands return only WorkingTreeStatus (GIT-63). */
@@ -276,6 +301,7 @@ export default function App() {
     hasMoreCommits,
     loadingMore,
     loadMore,
+    config,
     searchFilter,
     setSearchFilter,
     clearSearchFilter,
@@ -335,6 +361,16 @@ export default function App() {
   const [stashBusy, setStashBusy] = useState(false);
   const stashBusyRef = useRef(false);
   const [deleteDialog, setDeleteDialog] = useState<DeleteDialogState | null>(null);
+  // GIT-89: every remote push that can rewrite history or affect tags is
+  // confirmed here. The tag dialog carries a remote picker defaulting to
+  // origin; only the tag name comes from the Sidebar action.
+  const [forcePushOpen, setForcePushOpen] = useState(false);
+  const [pushTagsOpen, setPushTagsOpen] = useState(false);
+  const [tagRemoteDialog, setTagRemoteDialog] = useState<{
+    tagName: string;
+    action: 'push' | 'delete';
+    remote: string;
+  } | null>(null);
   // Worktree lifecycle dialogs (GIT-77). A removal is always confirmed and
   // records whether force is needed; locking takes an optional reason.
   const [worktreeDialogOpen, setWorktreeDialogOpen] = useState(false);
@@ -347,6 +383,11 @@ export default function App() {
   // GIT-74: commit-menu dialogs carry only the target hash; mutations capture
   // the originating tab/path before the async call.
   const [tagDialogHash, setTagDialogHash] = useState<string | null>(null);
+  // GIT-92: the tag inspected in the Inspector and the tag awaiting a delete
+  // confirmation are separate: inspecting a tag never opens a dialog.
+  const [selectedTagName, setSelectedTagName] = useState<string | null>(null);
+  const [tagNavKey, setTagNavKey] = useState(0);
+  const [tagDeleteName, setTagDeleteName] = useState<string | null>(null);
   const [checkoutCommitHash, setCheckoutCommitHash] = useState<string | null>(null);
   const [resetDialogHash, setResetDialogHash] = useState<string | null>(null);
   // GIT-84: capture both path and base so a tab switch cannot retarget the
@@ -448,6 +489,9 @@ export default function App() {
   const [syncingTabs, setSyncingTabs] = useState<Record<string, SyncOperation | null>>({});
   const syncInFlight = useRef<Record<string, boolean>>({});
   const syncing = syncingTabs[activeTabId] ?? null;
+  // GIT-89: tag buttons are busy only for this tab's in-flight remote op, so a
+  // slow push in another tab cannot lock them here.
+  const tagBusy = syncing !== null;
 
   // GIT-90: the remote manager and upstream picker are scoped to the tab/repo
   // they were opened from, so a tab switch cannot retarget a remote mutation.
@@ -666,6 +710,11 @@ export default function App() {
     setStashDialogOpen(false);
     setStashDropReference(null);
     setDeleteDialog(null);
+    // GIT-89: force-push/tag confirmations are scoped to the tab/repo they
+    // were opened from; a stale dialog must never mutate repository B.
+    setForcePushOpen(false);
+    setPushTagsOpen(false);
+    setTagRemoteDialog(null);
     // Worktree dialogs belong to the tab they were opened from; never let a
     // confirmation for repository A pop over repository B after a tab switch.
     setWorktreeDialogOpen(false);
@@ -673,6 +722,8 @@ export default function App() {
     setRemoveDialog(null);
     removeRequestRef.current += 1;
     setTagDialogHash(null);
+    setSelectedTagName(null);
+    setTagDeleteName(null);
     setCheckoutCommitHash(null);
     setResetDialogHash(null);
     setSquashOldestOid(null);
@@ -1058,6 +1109,21 @@ export default function App() {
     (hash: string) => {
       selectCommit(hash);
       setRightTab('inspector');
+      // A plain commit selection must not keep a tag card from a previous
+      // selection pinned in the Inspector (GIT-92 review).
+      setSelectedTagName(null);
+    },
+    [selectCommit],
+  );
+
+  /** GIT-92: a Sidebar tag click jumps to its commit (Timeline scrolls to the
+   * selection) and tells the Inspector which tag's details to expand. */
+  const handleSelectTag = useCallback(
+    (name: string, hash: string) => {
+      selectCommit(hash);
+      setRightTab('inspector');
+      setSelectedTagName(name);
+      setTagNavKey((key) => key + 1);
     },
     [selectCommit],
   );
@@ -1314,6 +1380,7 @@ export default function App() {
       operation: SyncOperation,
       call: (path: string) => Promise<unknown>,
       success: string,
+      errorAction?: (message: string, details?: string) => ToastAction | undefined,
     ): Promise<void> => {
       const originTabId = activeTabId;
       const originPath = repoPath;
@@ -1322,12 +1389,25 @@ export default function App() {
       setSyncingTabs((prev) => ({ ...prev, [originTabId]: operation }));
       try {
         const result = await call(originPath);
+        const outcome = asOperationOutcome(result);
         const snap = snapshotFrom(result);
         if (snap) applySnapshot(originTabId, snap, originPath);
-        else await refreshTab(originTabId); // one scoped refresh only
-        pushToast('success', success);
+        // GIT-91: a conflicted pull returns an OperationOutcome, so this one
+        // scoped refresh also loads RepoSnapshot.operation and shows the
+        // Continue/Abort banner with the conflicted files immediately.
+        else await refreshTab(originTabId);
+        if (outcome && outcome.type !== 'completed') {
+          pushToast('warning', outcome.message);
+        } else {
+          // Completed pulls carry the strategy confirmation from the backend.
+          pushToast('success', outcome?.message ?? success);
+        }
       } catch (error) {
-        pushToast('error', errorMessage(error), errorDetails(error));
+        // A host that still rejects with a conflict error must refresh too.
+        if (isConflictError(error)) await refreshTab(originTabId);
+        const message = errorMessage(error);
+        const details = errorDetails(error);
+        pushToast('error', message, details, errorAction?.(message, details));
       } finally {
         syncInFlight.current[originTabId] = false;
         setSyncingTabs((prev) => ({ ...prev, [originTabId]: null }));
@@ -1349,12 +1429,48 @@ export default function App() {
     );
   }, [runSync]);
 
-  const handlePull = useCallback(() => {
-    void runSync('pull', api.pullRemote, 'Pulled latest changes.');
-  }, [runSync]);
+  /** The primary button and palette use the persisted default; menu items override. */
+  const handlePull = useCallback(
+    (strategy?: PullStrategy) => {
+      void runSync(
+        'pull',
+        (path) => api.pullRemote(path, strategy ?? config.defaultPullStrategy),
+        'Pulled latest changes.',
+      );
+    },
+    [runSync, config.defaultPullStrategy],
+  );
 
   const handlePush = useCallback(() => {
-    void runSync('push', api.pushRemote, 'Pushed changes to remote.');
+    // A rewritten remote branch is the one case where offering a safer retry
+    // is helpful; the retry still has to pass the confirmation dialog. Git
+    // translates the rejection into a friendly message that omits the
+    // "non-fast-forward" phrase, so the raw details must be checked too.
+    const originTabId = activeTabId;
+    void runSync('push', api.pushRepo, 'Pushed changes to remote.', (message, details) =>
+      isNonFastForward(details ?? '') || isNonFastForward(message)
+        ? {
+            label: 'Force Push (with lease)…',
+            // A toast can outlive its tab: never open the confirmation against
+            // a different repository after a tab switch.
+            onClick: () => {
+              if (activeTabIdRef.current !== originTabId) return;
+              setForcePushOpen(true);
+            },
+          }
+        : undefined,
+    );
+  }, [runSync, activeTabId]);
+
+  const handleForcePush = useCallback(() => setForcePushOpen(true), []);
+
+  const handleConfirmForcePush = useCallback(() => {
+    setForcePushOpen(false); // close first: a slow call must not leave a dialog up
+    void runSync(
+      'push',
+      (path) => api.pushRepo(path, pushOptionsFor('force')),
+      'Force-pushed with lease.',
+    );
   }, [runSync]);
 
   /* GIT-90: remote management. Listing is read-only; each mutation uses the
@@ -1466,6 +1582,78 @@ export default function App() {
     [upstreamDialog, handleSetUpstream],
   );
 
+  const handlePushTags = useCallback(() => setPushTagsOpen(true), []);
+
+  const handleConfirmPushTags = useCallback(() => {
+    setPushTagsOpen(false);
+    void runSync(
+      'push',
+      (path) => api.pushRepo(path, pushOptionsFor('tags')),
+      'Pushed all tags.',
+    );
+  }, [runSync]);
+
+  const openTagRemoteDialog = useCallback(
+    (tagName: string, action: 'push' | 'delete') => {
+      const defaultRemote = remoteChoices(snapshot)[0] ?? DEFAULT_REMOTE;
+      setTagRemoteDialog({ tagName, action, remote: defaultRemote });
+    },
+    [snapshot],
+  );
+
+  const handlePushTag = useCallback(
+    (tagName: string) => openTagRemoteDialog(tagName, 'push'),
+    [openTagRemoteDialog],
+  );
+
+  const handleDeleteRemoteTag = useCallback(
+    (tagName: string) => openTagRemoteDialog(tagName, 'delete'),
+    [openTagRemoteDialog],
+  );
+
+  const runRemoteTagMutation = useCallback(
+    (action: 'push' | 'delete', tagName: string, remote: string) => {
+      const originTabId = activeTabId;
+      const originPath = repoPath;
+      if (!originPath || syncInFlight.current[originTabId]) return;
+      syncInFlight.current[originTabId] = true;
+      setSyncingTabs((prev) => ({ ...prev, [originTabId]: 'push' }));
+      void (async () => {
+        try {
+          const output =
+            action === 'push'
+              ? await api.pushTag(originPath, remote, tagName)
+              : await api.deleteRemoteTag(originPath, remote, tagName);
+          await refreshTab(originTabId);
+          pushToast(
+            'success',
+            action === 'push'
+              ? `Pushed tag ${tagName} to ${remote}.${output ? ` ${output.trim()}` : ''}`
+              : `Deleted tag ${tagName} from ${remote}.`,
+          );
+        } catch (error) {
+          pushToast('error', errorMessage(error), errorDetails(error));
+        } finally {
+          syncInFlight.current[originTabId] = false;
+          setSyncingTabs((prev) => ({ ...prev, [originTabId]: null }));
+        }
+      })();
+    },
+    [activeTabId, repoPath, refreshTab, pushToast],
+  );
+
+  const handleConfirmTagRemote = useCallback(() => {
+    const target = tagRemoteDialog;
+    setTagRemoteDialog(null);
+    if (!target || !target.remote.trim()) return;
+    const remote = target.remote.trim();
+    if (remote.startsWith('-')) {
+      pushToast('error', 'Remote names cannot start with "-".');
+      return;
+    }
+    runRemoteTagMutation(target.action, target.tagName, remote);
+  }, [tagRemoteDialog, pushToast, runRemoteTagMutation]);
+
   const handleCheckout = useCallback(
     (name: string) => {
       void runMutation((path) => api.checkoutBranch(path, name), `Switched to ${name}.`);
@@ -1522,6 +1710,22 @@ export default function App() {
     },
     [tagDialogHash, repoPath, runMutation],
   );
+
+  /** GIT-92: only a confirmed dialog reaches the local delete command. One
+   * scoped refresh follows through runMutation; remotes are never touched. */
+  const handleDeleteTagConfirm = useCallback(() => {
+    const name = tagDeleteName;
+    setTagDeleteName(null);
+    if (!name || !repoPath) return;
+    if (selectedTagName === name) {
+      setSelectedTagName(null);
+      setTagNavKey((key) => key + 1); // clear any open card for the deleted tag
+    }
+    void runMutation(
+      (path) => performTagDelete(path, name, api.deleteTag),
+      `Deleted tag ${name}.`,
+    );
+  }, [tagDeleteName, repoPath, selectedTagName, runMutation]);
 
   const handleCheckoutCommitConfirm = useCallback(() => {
     const hash = checkoutCommitHash;
@@ -1974,6 +2178,9 @@ export default function App() {
         case 'pull':
           handlePull();
           break;
+        case 'pullWithStrategy':
+          handlePull(action.strategy);
+          break;
         case 'push':
           handlePush();
           break;
@@ -2113,8 +2320,16 @@ export default function App() {
       setCheckoutCommitHash(null);
     } else if (discardDialog) {
       setDiscardDialog(null);
+    } else if (tagDeleteName) {
+      setTagDeleteName(null);
     } else if (deleteDialog) {
       setDeleteDialog(null);
+    } else if (forcePushOpen) {
+      setForcePushOpen(false);
+    } else if (pushTagsOpen) {
+      setPushTagsOpen(false);
+    } else if (tagRemoteDialog) {
+      setTagRemoteDialog(null);
     } else if (worktreeDialogOpen) {
       setWorktreeDialogOpen(false);
     } else if (lockDialog) {
@@ -2151,7 +2366,11 @@ export default function App() {
     fullDiff,
     closeFullDiff,
     discardDialog,
+    tagDeleteName,
     deleteDialog,
+    forcePushOpen,
+    pushTagsOpen,
+    tagRemoteDialog,
     worktreeDialogOpen,
     lockDialog,
     removeDialog,
@@ -2185,6 +2404,10 @@ export default function App() {
     lockDialog !== null ||
     removeDialog !== null ||
     deleteDialog !== null ||
+    forcePushOpen ||
+    pushTagsOpen ||
+    tagRemoteDialog !== null ||
+    tagDeleteName !== null ||
     discardDialog !== null ||
     renameDialog !== null ||
     mergeDialog !== null ||
@@ -2198,6 +2421,13 @@ export default function App() {
     checkoutCommitHash !== null ||
     resetDialogHash !== null ||
     squashOldestOid !== null;
+
+  // GIT-89: the warning names the exact branch and upstream that will move.
+  const forcePushInfo = forcePushWarning(
+    snapshot?.head.branch ?? 'current branch',
+    snapshot?.branches.find((branch) => branch.name === snapshot?.head.branch)?.upstream ?? null,
+  );
+  const tagRemoteOptions = remoteChoices(snapshot);
 
   const expandedStash =
     fullDiff?.kind === 'commit'
@@ -2299,6 +2529,8 @@ export default function App() {
         onManageRemotes={openRemoteManager}
         onPull={handlePull}
         onPush={handlePush}
+        onForcePush={handleForcePush}
+        onPushTags={handlePushTags}
         syncing={syncing}
         leftVisible={leftVisible}
         rightVisible={rightVisible}
@@ -2382,6 +2614,8 @@ export default function App() {
               snapshot={snapshot}
               selectedHash={selectedHash}
               onSelect={handleSelect}
+              onSelectTag={handleSelectTag}
+              onDeleteTag={setTagDeleteName}
               onCheckout={handleCheckout}
               onNewBranch={handleNewBranch}
               onDelete={handleDelete}
@@ -2404,6 +2638,9 @@ export default function App() {
               onStashDrop={handleStashDrop}
               stashBusy={stashBusy}
               onToast={pushToast}
+              onPushTag={handlePushTag}
+              onDeleteRemoteTag={handleDeleteRemoteTag}
+              tagBusy={tagBusy}
             />
           </aside>
 
@@ -2503,6 +2740,9 @@ export default function App() {
                   snapshot={snapshot}
                   hash={selectedHash}
                   onSelect={handleSelect}
+                  selectedTagName={selectedTagName}
+                  tagNavKey={tagNavKey}
+                  onDeleteTag={setTagDeleteName}
                   onExpandDiff={openCommitDiff}
                   onFileHistory={openFileHistory}
                   onBlame={openBlame}
@@ -2738,6 +2978,77 @@ export default function App() {
           <p>This cannot be undone.</p>
         </ConfirmDialog>
       )}
+      {forcePushOpen && (
+        <ConfirmDialog
+          open
+          danger
+          title={forcePushInfo.title}
+          confirmLabel="Force Push (with lease)"
+          onConfirm={handleConfirmForcePush}
+          onCancel={() => setForcePushOpen(false)}
+        >
+          <p>{forcePushInfo.message}</p>
+          <p>This rewrites remote history. Continue only if you intend to replace it.</p>
+        </ConfirmDialog>
+      )}
+
+      {pushTagsOpen && (
+        <ConfirmDialog
+          open
+          title="Push all tags?"
+          confirmLabel="Push All Tags"
+          onConfirm={handleConfirmPushTags}
+          onCancel={() => setPushTagsOpen(false)}
+        >
+          <p>
+            Push all local tags to the current branch&apos;s remote without force:
+            a remote tag that already points somewhere else is left untouched
+            rather than overwritten. No tags are deleted by this action.
+          </p>
+        </ConfirmDialog>
+      )}
+
+      {tagRemoteDialog && (
+        <ConfirmDialog
+          open
+          danger={tagRemoteDialog.action === 'delete'}
+          title={
+            tagRemoteDialog.action === 'push' ? 'Push tag to remote?' : 'Delete remote tag?'
+          }
+          confirmLabel={
+            tagRemoteDialog.action === 'push' ? 'Push Tag' : 'Delete Remote Tag'
+          }
+          onConfirm={handleConfirmTagRemote}
+          onCancel={() => setTagRemoteDialog(null)}
+        >
+          <p>
+            {tagRemoteDialog.action === 'push'
+              ? `Publish tag "${tagRemoteDialog.tagName}" to the selected remote.`
+              : `Delete tag "${tagRemoteDialog.tagName}" from the selected remote. The local tag and local branches are untouched.`}
+          </p>
+          <div className="modal-field">
+            <label htmlFor="tag-remote-picker">Remote</label>
+            <select
+              id="tag-remote-picker"
+              value={tagRemoteDialog.remote}
+              onChange={(event) =>
+                setTagRemoteDialog({ ...tagRemoteDialog, remote: event.target.value })
+              }
+            >
+              {tagRemoteOptions.map((remote) => (
+                <option key={remote} value={remote}>
+                  {remote}
+                </option>
+              ))}
+              {!tagRemoteOptions.includes(tagRemoteDialog.remote) && (
+                <option value={tagRemoteDialog.remote}>{tagRemoteDialog.remote}</option>
+              )}
+            </select>
+          </div>
+          {tagRemoteDialog.action === 'delete' && <p>This cannot be undone.</p>}
+        </ConfirmDialog>
+      )}
+
       {tagDialogHash && (
         <TagDialog
           key={tagDialogHash}
@@ -2745,6 +3056,15 @@ export default function App() {
           targetHash={tagDialogHash}
           onConfirm={handleCreateTag}
           onCancel={() => setTagDialogHash(null)}
+        />
+      )}
+
+      {tagDeleteName && (
+        <DeleteTagDialog
+          open
+          name={tagDeleteName}
+          onConfirm={handleDeleteTagConfirm}
+          onCancel={() => setTagDeleteName(null)}
         />
       )}
 

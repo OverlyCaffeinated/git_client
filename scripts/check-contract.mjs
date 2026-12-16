@@ -26,10 +26,12 @@ const read = (relative) => readFileSync(join(root, relative), 'utf8');
 const sources = {
   ui: read('ui/src/api.ts'),
   blame: read('git-core/src/blame.rs'),
+  remotes: read('git-core/src/remotes.rs'),
   tauri: read('src-tauri/src/commands.rs'),
   lib: read('src-tauri/src/lib.rs'),
   rpc: read('git-rpc/src/main.rs'),
   types: read('ui/src/types.ts'),
+  remotes: read('git-core/src/remotes.rs'),
   model: read('git-core/src/model.rs'),
   remotes: read('git-core/src/remotes.rs'),
   diff: read('git-core/src/diff.rs'),
@@ -265,6 +267,13 @@ for (const [method, key] of [
   ['lock_worktree', 'reason'],
   ['unlock_worktree', 'worktreePath'],
   ['prune_worktrees', 'path'],
+  // GIT-89: push options and remote-tag refspec inputs use flat camelCase keys
+  // on all three surfaces; forceWithLease is the only exposed force mode.
+  ['push_remote', 'options'],
+  ['push_tag', 'remote'],
+  ['push_tag', 'tagName'],
+  ['delete_remote_tag', 'remote'],
+  ['delete_remote_tag', 'tagName'],
   // GIT-76: merge/rename use multi-word camelCase keys on all three surfaces.
   ['merge_branch', 'noFastForward'],
   ['rebase_branch', 'onto'],
@@ -285,6 +294,9 @@ for (const [method, key] of [
   ['create_tag', 'name'],
   ['create_tag', 'target'],
   ['create_tag', 'message'],
+  // GIT-92: local tag management/inspection take a flat camelCase name.
+  ['delete_tag', 'name'],
+  ['get_tag_details', 'name'],
   ['cherry_pick', 'hash'],
   ['revert_commit', 'hash'],
   ['reset_branch', 'hash'],
@@ -403,6 +415,101 @@ for (const method of [
   ) {
     fail(`${method}: git-rpc arm must use blocking_with_clean (GIT-77)`);
   }
+}
+
+// GIT-91: pull strategy is a flat, strictly deserialized enum parameter on all
+// three surfaces. A conflicting pull must refresh WatcherState with the
+// conflict-safe helper in BOTH hosts so the operation banner appears at once.
+{
+  const method = 'pull_remote';
+  const key = 'strategy';
+  if (!ui.get(method)?.params.has(key)) fail(`${method}: UI does not send camelCase key '${key}' (GIT-91)`);
+  if (!tauri.get(method)?.has(key)) fail(`${method}: Tauri does not accept camelCase key '${key}' (GIT-91)`);
+  if (!rpc.get(method)?.has(key)) fail(`${method}: git-rpc does not read camelCase key '${key}' (GIT-91)`);
+
+  const tauriPos = sources.tauri.indexOf('pub async fn pull_remote(');
+  if (
+    tauriPos === -1 ||
+    !/blocking_with_clean_result\(/.test(sources.tauri.slice(tauriPos, tauriPos + 900)) ||
+    !/Option<PullStrategy>/.test(sources.tauri.slice(tauriPos, tauriPos + 300))
+  ) {
+    fail('pull_remote: Tauri command must take Option<PullStrategy> and use blocking_with_clean_result (GIT-91)');
+  }
+  const rpcPos = sources.rpc.indexOf('"pull_remote" =>');
+  if (
+    rpcPos === -1 ||
+    !/blocking_with_clean_result\(/.test(sources.rpc.slice(rpcPos, rpcPos + 900)) ||
+    !/param_opt_value::<PullStrategy>\(\s*params\s*,\s*"strategy"/.test(
+      sources.rpc.slice(rpcPos, rpcPos + 900),
+    )
+  ) {
+    fail('pull_remote: git-rpc arm must strictly read strategy and use blocking_with_clean_result (GIT-91)');
+  }
+
+  const pullStrategyTs = sources.types.match(/export type PullStrategy = [^;]+;/)?.[0] ?? '';
+  for (const variant of ['default', 'merge', 'rebase', 'ff-only']) {
+    if (!pullStrategyTs.includes(`'${variant}'`)) {
+      fail(`PullStrategy (ui/src/types.ts) is missing wire value '${variant}' (GIT-91)`);
+    }
+  }
+  const pullStrategyRs = block(sources.remotes, 'pub enum PullStrategy {');
+  for (const variant of ['Default', 'Merge', 'Rebase', 'FfOnly']) {
+    if (!new RegExp(`^\\s*${variant}\\b`, 'm').test(pullStrategyRs)) {
+      fail(`PullStrategy (git-core/src/remotes.rs) is missing variant '${variant}' (GIT-91)`);
+    }
+  }
+  if (!/#\[serde\(rename_all = "kebab-case"\)\]\s*\n\s*pub enum PullStrategy \{/.test(sources.remotes)) {
+    fail('PullStrategy (git-core/src/remotes.rs) must use #[serde(rename_all = "kebab-case")] (GIT-91)');
+  }
+  if (!/GIT-91/.test(sources.doc) || !/gitClient\.defaultPullStrategy/.test(sources.doc)) {
+    fail('docs/CONTRACT.md must document the GIT-91 pull strategy selector and VS Code setting');
+  }
+}
+
+// GIT-92: deleting a local tag mutates refs, so BOTH hosts must refresh the
+// watcher through blocking_with_clean. Reading details stays read-only.
+{
+  const tauriPos = sources.tauri.indexOf('pub async fn delete_tag(');
+  if (
+    tauriPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.tauri.slice(tauriPos, tauriPos + 900))
+  ) {
+    fail('delete_tag: Tauri command must use blocking_with_clean (GIT-92)');
+  }
+  const rpcPos = sources.rpc.indexOf('"delete_tag" =>');
+  if (
+    rpcPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.rpc.slice(rpcPos, rpcPos + 900))
+  ) {
+    fail('delete_tag: git-rpc arm must use blocking_with_clean (GIT-92)');
+  }
+}
+
+requireFields(
+  sources.types,
+  'export interface TagDetails {',
+  ['name', 'targetOid', 'isAnnotated', 'taggerName', 'taggerEmail', 'taggerDate', 'message'],
+  'TagDetails (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct TagDetails {',
+  [
+    'pub name',
+    'pub target_oid',
+    'pub is_annotated',
+    'pub tagger_name',
+    'pub tagger_email',
+    'pub tagger_date',
+    'pub message',
+  ],
+  'TagDetails (git-core/src/model.rs)',
+);
+if (!hasCamelCaseSerde(sources.model, 'TagDetails')) {
+  fail('TagDetails (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]');
+}
+if (!/Tag management & annotated tag details \(GIT-92\)/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document the GIT-92 tag details contract');
 }
 
 // GIT-84: applying an interactive rebase can stop at a conflict or `edit`, so
@@ -1043,6 +1150,55 @@ if (!/Per-file history \(GIT-86\)/.test(sources.doc) || !/FileHistoryPage/.test(
   fail('docs/CONTRACT.md must document the GIT-86 per-file history contract');
 }
 
+// GIT-89: safe force push and remote tag operations cross all three hosts.
+requireFields(
+  sources.types,
+  'export interface PushOptions {',
+  ['forceWithLease', 'setUpstream', 'pushTags'],
+  'PushOptions (ui/src/types.ts)',
+);
+requireFields(
+  sources.remotes,
+  'pub struct PushOptions {',
+  ['pub force_with_lease', 'pub set_upstream', 'pub push_tags'],
+  'PushOptions (git-core/src/remotes.rs)',
+);
+if (!hasCamelCaseSerde(sources.remotes, 'PushOptions')) {
+  fail('PushOptions (git-core/src/remotes.rs) must use #[serde(rename_all = "camelCase")]');
+}
+// Look for a quoted argv literal, so prose in doc comments that contrasts the
+// two flags does not trip the guard.
+const remotesCode = sources.remotes.slice(0, sources.remotes.indexOf('#[cfg(test)]'));
+if (/"\s*--force\s*"/.test(remotesCode)) {
+  fail('git-core/src/remotes.rs must never invoke raw --force (use --force-with-lease)');
+}
+if (!/refs\/tags\//.test(sources.remotes) || !/:\{tag_ref\}/.test(sources.remotes)) {
+  fail('git-core/src/remotes.rs must use explicit refs/tags/ and :refs/tags/ refspecs');
+}
+if (!/Force push and remote tag operations \(GIT-89\)/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document the GIT-89 force-push/tag contract');
+}
+// Every mutating push/tag command must refresh WatcherState in BOTH hosts.
+for (const method of ['push_remote', 'push_tag', 'delete_remote_tag']) {
+  const tauriPos = sources.tauri.indexOf(`pub async fn ${method}(`);
+  if (
+    tauriPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.tauri.slice(tauriPos, tauriPos + 900))
+  ) {
+    fail(`${method}: Tauri command must use blocking_with_clean (GIT-89)`);
+  }
+  // push_tag shares a dispatch arm with delete_remote_tag, so accept either
+  // the trailing `"method" =>` form or the leading `"method" |` form.
+  let rpcPos = sources.rpc.indexOf(`"${method}" =>`);
+  if (rpcPos === -1) rpcPos = sources.rpc.indexOf(`"${method}" |`);
+  if (
+    rpcPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.rpc.slice(rpcPos, rpcPos + 900))
+  ) {
+    fail(`${method}: git-rpc arm must use blocking_with_clean (GIT-89)`);
+  }
+}
+
 // GIT-90: every remote mutation must refresh WatcherState in BOTH hosts, so
 // neither reports its own change as an external one on the next poll.
 for (const method of [
@@ -1079,7 +1235,6 @@ if (!/Remote management & fetch --prune \(GIT-90\)/.test(sources.doc) ||
     !/RemoteInfo/.test(sources.doc)) {
   fail('docs/CONTRACT.md must document remote management and RemoteInfo (GIT-90)');
 }
-
 if (problems.length > 0) {
   console.error('Contract parity FAILED:');
   for (const problem of problems) console.error(`  - ${problem}`);

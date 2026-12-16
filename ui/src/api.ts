@@ -24,6 +24,8 @@ import type {
   HistoryPage,
   OperationOutcome,
   PatchTarget,
+  PullStrategy,
+  PushOptions,
   RebasePlanEntry,
   RebaseTodo,
   RemoteInfo,
@@ -31,6 +33,7 @@ import type {
   RepoValidation,
   ResetMode,
   SnapshotOptions,
+  TagDetails,
   WorkingTreeStatus,
 } from './types';
 
@@ -200,6 +203,14 @@ export const createTag = (
   message: string | null,
 ): Promise<void> => host.invoke<void>('create_tag', { path, name, target, message });
 
+/* GIT-92: tag management/inspection. Both commands take a flat camelCase
+ * `name`; delete refreshes the host watcher and never touches remotes. */
+export const deleteTag = (path: string, name: string): Promise<void> =>
+  host.invoke<void>('delete_tag', { path, name });
+
+export const getTagDetails = (path: string, name: string): Promise<TagDetails> =>
+  host.invoke<TagDetails>('get_tag_details', { path, name });
+
 export const cherryPick = (path: string, hash: string): Promise<void> =>
   host.invoke<void>('cherry_pick', { path, hash });
 
@@ -279,11 +290,35 @@ export const resolveConflictFile = (
 export const fetchRepo = (path: string, prune?: boolean): Promise<void> =>
   host.invoke<void>('fetch_repo', { path, prune: prune ?? false });
 
-export const pullRemote = (path: string): Promise<void> =>
-  host.invoke<void>('pull_remote', { path });
+/**
+ * GIT-91: `strategy` is a flat, validated `PullStrategy` wire value. A missing
+ * or null strategy means "Git config default". Conflicts come back as a normal
+ * `OperationOutcome` so the UI can refresh the operation banner immediately.
+ */
+export const pullRemote = (
+  path: string,
+  strategy?: PullStrategy | null,
+): Promise<OperationOutcome> =>
+  host.invoke<OperationOutcome>('pull_remote', { path, strategy: strategy ?? null });
 
-export const pushRemote = (path: string): Promise<void> =>
-  host.invoke<void>('push_remote', { path });
+/** GIT-89: omitting options keeps the ordinary fast-forward push. Force always
+ * means `--force-with-lease`; raw `--force` is never exposed to the UI. */
+export const pushRepo = (path: string, options: PushOptions = {}): Promise<void> =>
+  host.invoke<void>('push_remote', { path, options });
+
+/** Backward-compatible alias for callers that used the old export name. */
+export const pushRemote = pushRepo;
+
+/** Publish one local tag with an explicit `refs/tags/<name>` refspec. */
+export const pushTag = (path: string, remote: string, tagName: string): Promise<string> =>
+  host.invoke<string>('push_tag', { path, remote, tagName });
+
+/** Delete one remote tag with an explicit `:refs/tags/<name>` refspec. */
+export const deleteRemoteTag = (
+  path: string,
+  remote: string,
+  tagName: string,
+): Promise<string> => host.invoke<string>('delete_remote_tag', { path, remote, tagName });
 
 /* GIT-90: remote management. Listing is read-only; every mutation is followed
  * by one scoped refresh (the watcher baseline is already updated in both hosts). */

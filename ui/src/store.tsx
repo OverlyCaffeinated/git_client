@@ -19,15 +19,18 @@ import {
 } from './components/recentRepos';
 import { host } from './host';
 import { rootKey } from './path';
+import { isPullStrategy, parsePullStrategy } from './components/pullStrategy';
 import type {
   Decoration,
   HistoryScope,
+  PullStrategy,
   RepoSnapshot,
   Toast,
+  ToastAction,
   WorkingTreeStatus,
 } from './types';
 
-export type { Toast } from './types';
+export type { Toast, ToastAction } from './types';
 
 export type DetailTab = 'inspector' | 'changes';
 
@@ -47,6 +50,8 @@ export interface AppConfig {
   pageSize: number;
   pollIntervalSeconds: number;
   defaultScope: HistoryScope;
+  /** GIT-91: strategy used by the TopBar's primary Pull button. */
+  defaultPullStrategy: PullStrategy;
   autoRefresh: boolean;
   /** Tauri-only: restore the previous tab session on launch (default true). */
   restoreTabs: boolean;
@@ -56,6 +61,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   pageSize: DEFAULT_HISTORY_LIMIT,
   pollIntervalSeconds: DEFAULT_POLL_INTERVAL_SECONDS,
   defaultScope: 'currentBranch',
+  defaultPullStrategy: 'default',
   autoRefresh: true,
   restoreTabs: true,
 };
@@ -74,7 +80,7 @@ function clampNumber(value: unknown, fallback: number, min: number, max: number)
 }
 
 /** Coerce a partial (host event or stored JSON) into a valid AppConfig. */
-function parseConfig(value: unknown, base: AppConfig): AppConfig {
+export function parseConfig(value: unknown, base: AppConfig = DEFAULT_CONFIG): AppConfig {
   if (!value || typeof value !== 'object') return base;
   const raw = value as Record<string, unknown>;
   const pageSize = clampNumber(
@@ -91,11 +97,24 @@ function parseConfig(value: unknown, base: AppConfig): AppConfig {
   );
   const defaultScope =
     scopeFromHost(raw.defaultHistoryScope ?? raw.defaultScope) ?? base.defaultScope;
+  // GIT-91: only the four documented values may become a pull strategy,
+  // whether they came from localStorage or a host config event.
+  const defaultPullStrategy = parsePullStrategy(
+    raw.defaultPullStrategy,
+    base.defaultPullStrategy,
+  );
   const autoRefresh =
     typeof raw.autoRefresh === 'boolean' ? raw.autoRefresh : base.autoRefresh;
   const restoreTabs =
     typeof raw.restoreTabs === 'boolean' ? raw.restoreTabs : base.restoreTabs;
-  return { pageSize, pollIntervalSeconds, defaultScope, autoRefresh, restoreTabs };
+  return {
+    pageSize,
+    pollIntervalSeconds,
+    defaultScope,
+    defaultPullStrategy,
+    autoRefresh,
+    restoreTabs,
+  };
 }
 
 function loadStoredConfig(): AppConfig {
@@ -221,7 +240,7 @@ export interface AppState {
   closeTab(id: string): void;
   selectTab(id: string): void;
   setDetailTab(tab: DetailTab): void;
-  pushToast(kind: string, message: string, details?: string): void;
+  pushToast(kind: string, message: string, details?: string, action?: ToastAction): void;
   dismissToast(id: string): void;
   selectCommit(hash: string | null): void;
 }
@@ -236,13 +255,19 @@ interface ErrorLike {
 let toastSequence = 0;
 let tabSequence = 0;
 
-function makeToast(kind: string, message: string, details?: string): Toast {
+function makeToast(
+  kind: string,
+  message: string,
+  details?: string,
+  action?: ToastAction,
+): Toast {
   toastSequence += 1;
   return {
     id: `toast-${Date.now()}-${toastSequence}`,
     kind,
     message,
     details,
+    action,
   };
 }
 
@@ -523,9 +548,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const openHostSettings =
     typeof host.openSettings === 'function' ? hostOpenSettings : undefined;
 
-  const pushToast = useCallback((kind: string, message: string, details?: string) => {
-    setToasts((prev) => [...prev, makeToast(kind, message, details)].slice(-8));
-  }, []);
+  const pushToast = useCallback(
+    (kind: string, message: string, details?: string, action?: ToastAction) => {
+      setToasts((prev) => [...prev, makeToast(kind, message, details, action)].slice(-8));
+    },
+    [],
+  );
 
   const reportError = useCallback((error: unknown) => {
     setToasts((prev) => [...prev, toastFromError(error)].slice(-8));
@@ -1266,6 +1294,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
         const scope = scopeFromHost(event.config.defaultHistoryScope);
         if (scope) incoming.defaultScope = scope;
+        if (isPullStrategy(event.config.defaultPullStrategy)) {
+          incoming.defaultPullStrategy = event.config.defaultPullStrategy;
+        }
         // VS Code settings are authoritative; don't write them back to state.
         applyConfig(incoming, false);
         return;

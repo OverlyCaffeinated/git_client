@@ -539,11 +539,11 @@ Also export `openRepository`, `validatePath`, `getCommitDiff`,
 `squashCommits`, `createFixupCommit`, `headLabel`.
 `checkoutBranch`, `createBranch`, `deleteBranch`, `mergeBranch`, `rebaseBranch`,
 `renameBranch`, `continueOperation`, `abortOperation`, `checkoutCommit`,
-`createTag`, `cherryPick`, `revertCommit`, `resetBranch`, `squashCommits`,
+`createTag`, `deleteTag`, `getTagDetails`, `cherryPick`, `revertCommit`, `resetBranch`, `squashCommits`,
 `createFixupCommit`, `stageFiles`, `unstageFiles`, `discardFiles`, `stageAll`,
 `unstageAll`, `commitChanges`, `stashPush`, `stashApply`, `stashPop`,
 `stashDrop`, `headLabel`.
-`checkoutBranch`, `createBranch`, `checkoutCommit`, `createTag`, `cherryPick`,
+`checkoutBranch`, `createBranch`, `checkoutCommit`, `createTag`, `deleteTag`, `getTagDetails`, `cherryPick`,
 `revertCommit`, `resetBranch`, `squashCommits`, `createFixupCommit`,
 `deleteBranch`, `stageFiles`, `unstageFiles`, `discardFiles`, `stageAll`,
 `unstageAll`, `commitChanges`, `headLabel`.
@@ -591,6 +591,12 @@ Components (props fixed so owners stay independent):
   GIT-27 against real temporary repositories.
 - Worker G also writes `docs/adr/0001-tech-stack.md` (GIT-6) and `README.md`.
 
+## Force push and remote tag operations (GIT-89)
+
+GIT-89 extends the remote sync contract above with safe history rewriting and
+single-tag publish/delete. See the updated `git-core`, command and frontend
+blocks in this section for the exact signatures and camelCase keys.
+
 ## Remote sync additions (GIT-50)
 
 Backend support for Fetch / Pull / Push and their IPC surface. These extend the
@@ -608,9 +614,42 @@ impl GitRepo {
     pub fn pull(&self) -> Result<()>;
     /// `git push` when an upstream exists, otherwise `git push -u <remote> <branch>`
     /// against `origin` or the sole remote. Detached/unborn HEAD is rejected.
+    /// Delegates to `push_repo(&PushOptions::default())`.
     pub fn push(&self) -> Result<()>;
+    /// Same rules as `push`, with explicit options: `force_with_lease` adds
+    /// `--force-with-lease` (never raw `--force`), `push_tags` adds `--tags`.
+    pub fn push_repo(&self, options: &PushOptions) -> Result<()>;
+    /// Publish one tag: `git push -- <remote> refs/tags/<name>`, returning
+    /// git's combined output.
+    pub fn push_tag(&self, remote: &str, tag_name: &str) -> Result<String>;
+    /// Delete one remote tag: `git push -- <remote> :refs/tags/<name>`.
+    pub fn delete_remote_tag(&self, remote: &str, tag_name: &str) -> Result<String>;
 }
+
+/// GIT-89: camelCase on the wire; absent fields keep historical defaults
+/// (setUpstream defaults to true, the other two to false).
+pub struct PushOptions {
+    pub force_with_lease: bool, // forceWithLease
+    pub set_upstream: bool,     // setUpstream
+    pub push_tags: bool,        // pushTags
+}
+
+// GIT-91: explicit pull strategy. `None` == Default (plain `git pull`).
+pub fn pull_repo(repo_path: &Path, strategy: Option<PullStrategy>) -> Result<OperationOutcome>;
+
+#[serde(rename_all = "kebab-case")]
+pub enum PullStrategy { Default, Merge, Rebase, FfOnly }
 ```
+
+`PullStrategy` is deserialized strictly from its four kebab-case wire values
+(`default` | `merge` | `rebase` | `ff-only`); user strings never become git
+flags. It maps to no flag / `--no-rebase` / `--rebase` / `--ff-only`
+respectively. Every pull runs with `GIT_TERMINAL_PROMPT=0` **and**
+`GIT_EDITOR=true`, so a `--no-rebase` merge commit can never block on an
+editor. A merge/rebase conflict is returned as
+`OperationOutcome::Conflicts` (`{ type: 'conflicts', message }`) with the
+operation state left in place for the existing Continue/Abort banner; other
+failures remain `GitError`s.
 
 ## Remote management & fetch --prune (GIT-90)
 
@@ -659,8 +698,28 @@ actionable messages; pull merge/rebase conflicts map to
 
 ```rust
 async fn fetch_repo(path: String, prune: Option<bool>, state: State<_, WatcherState>) -> Result<()>;
-async fn pull_remote(path: String, state: State<_, WatcherState>) -> Result<()>;
-async fn push_remote(path: String, state: State<_, WatcherState>) -> Result<()>;
+async fn pull_remote(
+    path: String,
+    strategy: Option<PullStrategy>,
+    state: State<_, WatcherState>,
+) -> Result<OperationOutcome>;
+async fn push_remote(
+    path: String,
+    options: Option<PushOptions>,
+    state: State<_, WatcherState>,
+) -> Result<()>;
+async fn push_tag(
+    path: String,
+    remote: String,
+    tag_name: String,
+    state: State<_, WatcherState>,
+) -> Result<String>;
+async fn delete_remote_tag(
+    path: String,
+    remote: String,
+    tag_name: String,
+    state: State<_, WatcherState>,
+) -> Result<String>;
 // GIT-90
 async fn list_remotes(path: String) -> Result<Vec<RemoteInfo>>;
 async fn add_remote(path: String, name: String, url: String, state: State<_, WatcherState>) -> Result<()>;
@@ -669,17 +728,30 @@ async fn remove_remote(path: String, name: String, state: State<_, WatcherState>
 async fn set_branch_upstream(path: String, branch: String, upstream: Option<String>, state: State<_, WatcherState>) -> Result<()>;
 ```
 
-Each uses `blocking_with_clean`: the network I/O runs on the blocking pool and
-`WatcherState` is refreshed so the next external-change poll is not confused by
-our own sync. Each returns `void`; the UI then issues one scoped snapshot
-refresh (GIT-63).
+Fetch, push and tag commands use `blocking_with_clean`: the network I/O runs on the blocking
+pool and `WatcherState` is refreshed so the next external-change poll is not
+confused by our own sync. `push_remote` returns `void` and the UI issues one scoped
+snapshot refresh (GIT-63); the tag commands return git's output as a `string`. Pull uses
+`blocking_with_clean_result` (GIT-91) so a merge/rebase conflict still refreshes the
+baseline and returns an `OperationOutcome`; the UI refreshes the originating tab and
+shows the operation banner immediately.
+
+GIT-89 security rules: every mutating push command above (both hosts) validates
+the remote (non-empty, no leading `-`, present in `git remote`) and every tag
+name (`git check-ref-format refs/tags/<name>`, no leading `-`) before spawning
+`git`. Explicit refspecs (`refs/tags/<name>` / `:refs/tags/<name>`) mean a tag
+name shared with a branch can never delete a remote branch. All commands
+inherit `GIT_TERMINAL_PROMPT=0`; raw `--force` is never emitted.
 
 ### Frontend (`ui/src/api.ts`)
 
 ```ts
 fetchRepo(path: string, prune?: boolean): Promise<void> // invoke('fetch_repo', { path, prune })
-pullRemote(path: string): Promise<void>   // invoke('pull_remote', { path })
-pushRemote(path: string): Promise<void>   // invoke('push_remote', { path })
+pullRemote(path: string, strategy?: PullStrategy | null): Promise<OperationOutcome>
+    // invoke('pull_remote', { path, strategy })
+pushRepo(path: string, options?: PushOptions): Promise<void> // invoke('push_remote', { path, options }); pushRemote is a legacy alias
+pushTag(path: string, remote: string, tagName: string): Promise<string>
+deleteRemoteTag(path: string, remote: string, tagName: string): Promise<string>
 // GIT-90
 listRemotes(path: string): Promise<RemoteInfo[]>        // invoke('list_remotes', { path })
 addRemote(path: string, name: string, url: string): Promise<void>
@@ -687,6 +759,33 @@ setRemoteUrl(path: string, name: string, url: string, pushUrl: string | null): P
 removeRemote(path: string, name: string): Promise<void>
 setBranchUpstream(path: string, branch: string, upstream: string | null): Promise<void>
 ```
+
+`PullStrategy` is a flat string parameter on all three surfaces (ui, Tauri and
+git-rpc), never nested inside an `opts` object. `strategy: null` or an omitted
+field means "Git config default".
+
+### Pull strategy selector (GIT-91)
+
+The TopBar Pull control is a split button. Its primary click invokes
+`pullRemote(path, config.defaultPullStrategy)` with a tooltip naming the active
+strategy (`Pull (Rebase)`); the caret menu offers `Pull (Merge)`,
+`Pull (Rebase)`, `Pull (Fast-Forward Only)`, `Pull (Git Config Default)` and a
+"Set as Default Strategy" item that persists the highlighted choice. Palette
+commands `Pull (Merge)`, `Pull (Rebase)` and `Pull (Fast-Forward Only)` call the
+same handler with an explicit strategy.
+
+`AppConfig.defaultPullStrategy` is persisted with the other preferences through
+`HostBridge.getStoredValue` / `setStoredValue` (`git.settings.config`) and is
+validated against the four allowed values on every load, host event and write.
+The VS Code extension contributes `gitClient.defaultPullStrategy`
+(`default | merge | rebase | ff-only`, default `default`) and pushes it into the
+webview's config event (`HostConfig.defaultPullStrategy`) on `ready` and on
+setting changes; the webview keeps it in `setState` storage when the user
+overrides the default in-app.
+
+A pull returning `{ type: 'conflicts' }` triggers exactly one scoped refresh of
+the originating tab, so `RepoSnapshot.operation` shows the in-progress
+Continue/Abort banner and the conflicted files appear without another click.
 
 ## Dual-host architecture and JSON-RPC wire contract (GIT-53 / GIT-52)
 
@@ -808,6 +907,8 @@ for the decision and rationale.
 | `create_branch` | `createBranch` | `path`, `opts` | `void` |
 | `checkout_commit` | `checkoutCommit` | `path`, `hash` | `void` |
 | `create_tag` | `createTag` | `path`, `name`, `target`, `message` | `void` |
+| `delete_tag` | `deleteTag` | `path`, `name` | `void` |
+| `get_tag_details` | `getTagDetails` | `path`, `name` | `TagDetails` |
 | `cherry_pick` | `cherryPick` | `path`, `hash` | `void` |
 | `revert_commit` | `revertCommit` | `path`, `hash` | `void` |
 | `reset_branch` | `resetBranch` | `path`, `hash`, `mode` | `void` |
@@ -824,8 +925,10 @@ for the decision and rationale.
 | `get_conflict_file` | `getConflictFile` | `path`, `filePath` | `ConflictFileContent` |
 | `resolve_conflict_file` | `resolveConflictFile` | `path`, `filePath`, `resolution` | `void` |
 | `fetch_repo` | `fetchRepo` | `path`, `prune` (optional) | `void` |
-| `pull_remote` | `pullRemote` | `path` | `void` |
-| `push_remote` | `pushRemote` | `path` | `void` |
+| `pull_remote` | `pullRemote` | `path`, `strategy` | `OperationOutcome` |
+| `push_remote` | `pushRepo` | `path`, `options` (optional) | `void` |
+| `push_tag` | `pushTag` | `path`, `remote`, `tagName` | `string` |
+| `delete_remote_tag` | `deleteRemoteTag` | `path`, `remote`, `tagName` | `string` |
 | `list_remotes` | `listRemotes` | `path` | `RemoteInfo[]` |
 | `add_remote` | `addRemote` | `path`, `name`, `url` | `void` |
 | `set_remote_url` | `setRemoteUrl` | `path`, `name`, `url`, `pushUrl` (optional) | `void` |
@@ -1069,6 +1172,41 @@ opts object. Those five commands run via `blocking_with_clean` on both hosts,
 return `void`, and are followed by exactly one scoped UI `refreshTab`; the
 destructive `checkout --detach` and `reset --hard` paths are confirmed in the
 UI before the command is invoked.
+
+### Tag management & annotated tag details (GIT-92)
+
+`delete_tag(path, name)` and `get_tag_details(path, name)` extend the GIT-74 tag
+support with a flat camelCase `name` on all three surfaces. Both validate the
+name with `git check-ref-format refs/tags/<name>` and reject a leading dash, so
+no user text can become a git option; `delete_tag` then runs `git tag -d -- <name>`
+and returns `void`, while `get_tag_details` returns:
+
+```ts
+interface TagDetails {
+  name: string;
+  targetOid: string;       // peeled commit OID, or the object OID for lightweight tags
+  isAnnotated: boolean;
+  taggerName: string | null;
+  taggerEmail: string | null;
+  taggerDate: string | null;  // ISO 8601
+  message: string | null;     // full multi-line body of an annotated tag
+}
+```
+
+The Rust model lives in `git-core/src/model.rs` with
+`#[serde(rename_all = "camelCase")]` and is mirrored verbatim in
+`ui/src/types.ts`. `get_tag_details` uses one
+`git for-each-ref --format=... refs/tags/<name>` call (unit/record separators
+keep multi-line bodies parseable), distinguishes lightweight (`objecttype !=
+"tag"`, all detail fields `null`) from annotated (`objecttype == "tag"`), and
+reports tags whose target is not a commit without trying to peel them into one.
+
+`delete_tag` is a ref mutation and runs through `WatcherState::blocking_with_clean`
+in **both** hosts (`src-tauri/src/commands.rs`, `git-rpc/src/main.rs`); the UI
+performs one scoped refresh after success. `get_tag_details` is read-only and
+uses the plain blocking pool. Deletion is confirmed in the UI with the explicit
+warning that the tag is **not** removed from remotes. Both methods are exported
+from `git-core/src/lib.rs` via `pub mod commit` / `pub use model::*`.
 
 GIT-85 adds `squash_commits` (`path`, `oldestOid`, `message`) and
 `create_fixup_commit` (`path`, `targetOid`). Their params are flat camelCase on

@@ -25,8 +25,8 @@ use serde_json::Value;
 use git_core::{
     add_remote, fetch_repo, list_remotes, remove_remote, root_and_fingerprint, set_branch_upstream,
     set_remote_url, BranchOptions, CommitOptions, ConflictResolution, CreateWorktreeOptions,
-    DiffOptions, GitError, GitErrorKind, GitRepo, HistoryOptions, PatchTarget, RebasePlanEntry,
-    RepoWatcher, ResetMode, Result, SnapshotOptions, WatcherState,
+    DiffOptions, GitError, GitErrorKind, GitRepo, HistoryOptions, PatchTarget, PullStrategy,
+    PushOptions, RebasePlanEntry, RepoWatcher, ResetMode, Result, SnapshotOptions, WatcherState,
 };
 
 /// Removes an id from the in-flight set when a worker finishes (or panics), so
@@ -746,6 +746,23 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             })?;
             to_value(())
         }
+        /* GIT-92: deleting a local tag refreshes WatcherState just like the
+         * other ref mutations; reading its details is a plain lookup. */
+        "delete_tag" => {
+            let path = param_string(params, "path")?;
+            let name = param_string(params, "name")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.delete_tag(&name)?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        "get_tag_details" => {
+            let path = param_string(params, "path")?;
+            let name = param_string(params, "name")?;
+            to_value(GitRepo::open(&path)?.get_tag_details(&name)?)
+        }
         "cherry_pick" => {
             let path = param_string(params, "path")?;
             let hash = param_string(params, "hash")?;
@@ -812,18 +829,49 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             })?;
             to_value(())
         }
-        "pull_remote" | "push_remote" => {
+        // GIT-91: `strategy` is a strict four-value enum (absent/null = default),
+        // never a free-form git flag. A conflict is a normal OperationOutcome,
+        // but the watcher baseline still has to be refreshed while git is in a
+        // merge/rebase state so the next poll does not report a false change.
+        "pull_remote" => {
             let path = param_string(params, "path")?;
+            let strategy = param_opt_value::<PullStrategy>(params, "strategy")?;
+            let outcome = blocking_with_clean_result(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let root = repo.root().to_path_buf();
+                Ok((root, repo.pull_with_strategy(strategy)))
+            })?;
+            to_value(outcome)
+        }
+        // GIT-89: options are optional so a caller that only sends `path` keeps
+        // the historical fast-forward push behaviour. Force always means lease.
+        "push_remote" => {
+            let path = param_string(params, "path")?;
+            let options = param_opt_value::<PushOptions>(params, "options")?;
             blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
-                match method {
-                    "pull_remote" => repo.pull()?,
-                    "push_remote" => repo.push()?,
-                    _ => unreachable!("matched by the outer arm"),
-                }
+                let options = options.unwrap_or_default();
+                repo.push_repo(&options)?;
                 Ok((repo.root().to_path_buf(), ()))
             })?;
             to_value(())
+        }
+        // Explicit refspecs keep a tag name that matches a branch from ever
+        // deleting that remote branch (GIT-89).
+        "push_tag" | "delete_remote_tag" => {
+            let path = param_string(params, "path")?;
+            let remote = param_string(params, "remote")?;
+            let tag_name = param_string(params, "tagName")?;
+            let output = blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let output = if method == "push_tag" {
+                    repo.push_tag(&remote, &tag_name)?
+                } else {
+                    repo.delete_remote_tag(&remote, &tag_name)?
+                };
+                Ok((repo.root().to_path_buf(), output))
+            })?;
+            to_value(output)
         }
         // Listing is read-only: no watcher baseline refresh is needed.
         "list_remotes" => {

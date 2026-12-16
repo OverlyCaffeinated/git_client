@@ -38,6 +38,10 @@ ui/tests/.fileHistory.test.cjs
 ui/tests/.diffOptions.test.cjs
 ui/tests/.blameView.test.cjs
 ui/tests/.blameModal.test.cjs
+ui/tests/.tagManagement.test.cjs
+ui/tests/.pullStrategy.test.cjs
+ui/tests/.topBar.test.cjs
+ui/tests/.pushTags.test.cjs
 ui/tests/.remoteManager.test.cjs
 
 # VS Code extension build output (generated from ui/dist-vscode)
