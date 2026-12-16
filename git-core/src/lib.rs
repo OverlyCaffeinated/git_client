@@ -33,6 +33,11 @@ pub use error::{GitError, GitErrorKind, Result};
 // GIT-86: per-file history commands (free-function form, like conflict reading).
 pub use history::{get_file_diff_at_commit, get_file_history};
 pub use model::*;
+// GIT-90: remote management free functions and their wire model.
+pub use remotes::{
+    add_remote, fetch_repo, list_remotes, redact_credentials, remove_remote, set_branch_upstream,
+    set_remote_url, RemoteInfo,
+};
 pub use watcher::{root_and_fingerprint, RepoWatcher, WatcherState};
 
 use std::path::PathBuf;

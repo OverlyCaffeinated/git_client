@@ -2584,3 +2584,102 @@ body.is-resizing * {
   user-select: none;
 }
 .full-file-line-content { white-space: pre; padding-right: 16px; }
+
+/* GIT-90: Fetch split-button (primary fetch + prune / manager dropdown). */
+.fetch-split { position: relative; display: inline-flex; }
+.fetch-split-main { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.fetch-split-caret {
+  padding-left: 6px;
+  padding-right: 6px;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left: 0;
+}
+.fetch-split-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  min-width: 190px;
+  padding: 4px;
+  border: 1px solid var(--border-strong, #30363d);
+  border-radius: 8px;
+  background: var(--bg-panel, #131b25);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.4);
+}
+.fetch-split-menu .context-item { white-space: nowrap; }
+
+/* GIT-90: Remotes section summary rows in the left sidebar. */
+.remote-summary-row { width: 100%; border: 0; background: transparent; cursor: pointer; text-align: left; }
+.remote-summary-row:hover { background: var(--bg-row, #1c2530); }
+
+/* GIT-90: Remote Manager modal. */
+.remote-manager { width: min(720px, 94vw); max-height: 84vh; overflow: auto; }
+.remote-manager-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.remote-manager-body { padding: 6px 0 10px; }
+.remote-empty { padding: 18px 6px; color: var(--text-muted, #8b949e); font-size: 12px; }
+.remote-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.remote-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border, #30363d);
+  border-radius: 6px;
+  background: var(--bg-row, #161b22);
+}
+.remote-row-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.remote-name { font-weight: 650; color: var(--text, #c9d1d9); }
+.remote-url {
+  font-family: var(--mono, monospace);
+  font-size: 11px;
+  color: var(--text-dim, #8b949e);
+  overflow-wrap: anywhere;
+}
+.remote-url-label {
+  display: inline-block;
+  min-width: 38px;
+  color: var(--text-faint, #6e7681);
+  font-family: inherit;
+}
+.remote-row-actions { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.remote-edit-form {
+  flex: 1 0 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border, #30363d);
+}
+.remote-edit-form label,
+.remote-add-form label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--text-dim, #8b949e); }
+.remote-edit-form input,
+.remote-add-form input { min-width: 180px; padding: 5px 7px; font-size: 11px; }
+.remote-edit-actions { display: inline-flex; gap: 6px; }
+.remote-add-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 0 4px;
+  border-top: 1px solid var(--border, #30363d);
+}
+.remote-add-title { font-size: 12px; font-weight: 650; }
+.remote-add-fields { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+.remote-form-error { color: var(--red, #f85149); font-size: 11px; }
+.remote-manager-path {
+  padding-top: 6px;
+  color: var(--text-faint, #6e7681);
+  font-family: var(--mono, monospace);
+  font-size: 10px;
+  overflow-wrap: anywhere;
+}

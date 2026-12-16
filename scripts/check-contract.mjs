@@ -31,6 +31,7 @@ const sources = {
   rpc: read('git-rpc/src/main.rs'),
   types: read('ui/src/types.ts'),
   model: read('git-core/src/model.rs'),
+  remotes: read('git-core/src/remotes.rs'),
   diff: read('git-core/src/diff.rs'),
   conflicts: read('git-core/src/conflicts.rs'),
   doc: read('docs/CONTRACT.md'),
@@ -303,6 +304,19 @@ for (const [method, key] of [
   ['stash_apply', 'reference'],
   ['stash_pop', 'reference'],
   ['stash_drop', 'reference'],
+  // GIT-90: remote management and fetch --prune use flat camelCase keys on
+  // every host (Tauri camel-cases push_url to pushUrl).
+  ['fetch_repo', 'path'],
+  ['fetch_repo', 'prune'],
+  ['list_remotes', 'path'],
+  ['add_remote', 'name'],
+  ['add_remote', 'url'],
+  ['set_remote_url', 'name'],
+  ['set_remote_url', 'url'],
+  ['set_remote_url', 'pushUrl'],
+  ['remove_remote', 'name'],
+  ['set_branch_upstream', 'branch'],
+  ['set_branch_upstream', 'upstream'],
 ]) {
   if (!ui.get(method)?.params.has(key)) fail(`${method}: UI does not send camelCase key '${key}'`);
   if (!tauri.get(method)?.has(key)) fail(`${method}: Tauri does not accept camelCase key '${key}'`);
@@ -1027,6 +1041,43 @@ for (const structName of ['FileHistoryEntry', 'FileHistoryPage']) {
 }
 if (!/Per-file history \(GIT-86\)/.test(sources.doc) || !/FileHistoryPage/.test(sources.doc)) {
   fail('docs/CONTRACT.md must document the GIT-86 per-file history contract');
+}
+
+// GIT-90: every remote mutation must refresh WatcherState in BOTH hosts, so
+// neither reports its own change as an external one on the next poll.
+for (const method of [
+  'fetch_repo',
+  'add_remote',
+  'set_remote_url',
+  'remove_remote',
+  'set_branch_upstream',
+]) {
+  const tauriPos = sources.tauri.indexOf(`pub async fn ${method}(`);
+  if (
+    tauriPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.tauri.slice(tauriPos, tauriPos + 900))
+  ) {
+    fail(`${method}: Tauri command must use blocking_with_clean (GIT-90)`);
+  }
+  const rpcPos = sources.rpc.indexOf(`"${method}" =>`);
+  if (
+    rpcPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.rpc.slice(rpcPos, rpcPos + 900))
+  ) {
+    fail(`${method}: git-rpc arm must use blocking_with_clean (GIT-90)`);
+  }
+}
+
+// GIT-90: RemoteInfo crosses both hosts verbatim; the Rust struct is defined
+// in remotes.rs (exported from lib.rs) and the TS mirror lives in types.ts.
+requireFields(sources.types, 'export interface RemoteInfo {', ['name', 'fetchUrl', 'pushUrl'], 'RemoteInfo (ui/src/types.ts)');
+requireFields(sources.remotes, 'pub struct RemoteInfo {', ['pub name', 'pub fetch_url', 'pub push_url'], 'RemoteInfo (git-core/src/remotes.rs)');
+if (!hasCamelCaseSerde(sources.remotes, 'RemoteInfo')) {
+  fail('RemoteInfo (git-core/src/remotes.rs) must use #[serde(rename_all = "camelCase")]');
+}
+if (!/Remote management & fetch --prune \(GIT-90\)/.test(sources.doc) ||
+    !/RemoteInfo/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document remote management and RemoteInfo (GIT-90)');
 }
 
 if (problems.length > 0) {

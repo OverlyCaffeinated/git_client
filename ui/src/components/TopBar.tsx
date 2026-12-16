@@ -23,6 +23,9 @@ export interface TopBarProps {
   onJumpHead?: () => void;
   /** Optional remote sync handlers; rendered only while a repo is open. */
   onFetch?: () => void;
+  /** GIT-90: fetch with `--prune` and the remote manager dropdown actions. */
+  onFetchPrune?: () => void;
+  onManageRemotes?: () => void;
   onPull?: () => void;
   onPush?: () => void;
   /** Active sync operation for this tab, or null when idle. */
@@ -90,6 +93,8 @@ export function TopBar({
   onPalette,
   onJumpHead,
   onFetch,
+  onFetchPrune,
+  onManageRemotes,
   onPull,
   onPush,
   syncing = null,
@@ -110,6 +115,10 @@ export function TopBar({
   } = useApp();
   const [pathInput, setPathInput] = useState(repoPath ?? snapshot?.path ?? '');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // GIT-90: the Fetch split-button's dropdown follows the same dismiss rules as
+  // the settings popover (outside pointerdown or Escape).
+  const [fetchMenuOpen, setFetchMenuOpen] = useState(false);
+  const fetchMenuRef = useRef<HTMLDivElement | null>(null);
   // Keep the page size as a draft string while typing: clamping on every
   // keystroke would turn "2" into "100" before "250" can be entered.
   const [pageSizeDraft, setPageSizeDraft] = useState(String(config.pageSize));
@@ -152,6 +161,22 @@ export function TopBar({
       document.removeEventListener('keydown', onKeyDown);
     };
   }, [settingsOpen]);
+
+  useEffect(() => {
+    if (!fetchMenuOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!fetchMenuRef.current?.contains(event.target as Node)) setFetchMenuOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setFetchMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [fetchMenuOpen]);
 
   const head = snapshot?.head;
   const headText = !head || head.unborn
@@ -249,17 +274,67 @@ export function TopBar({
               All branches
             </button>
           </div>
-          <button
-            className="btn btn--ghost"
-            type="button"
-            onClick={onFetch}
-            disabled={syncBusy}
-            aria-busy={syncing === 'fetch'}
-            title="Fetch from remote"
-          >
-            <span aria-hidden="true">↓</span>{' '}
-            {syncing === 'fetch' ? 'Fetching…' : 'Fetch'}
-          </button>
+          <div className="fetch-split" ref={fetchMenuRef}>
+            <button
+              className="btn btn--ghost fetch-split-main"
+              type="button"
+              onClick={onFetch}
+              disabled={syncBusy}
+              aria-busy={syncing === 'fetch'}
+              title="Fetch from remote"
+            >
+              <span aria-hidden="true">↓</span>{' '}
+              {syncing === 'fetch' ? 'Fetching…' : 'Fetch'}
+            </button>
+            <button
+              className="btn btn--ghost fetch-split-caret"
+              type="button"
+              disabled={syncBusy}
+              aria-label="Fetch options"
+              aria-expanded={fetchMenuOpen}
+              title="Fetch options: prune or manage remotes"
+              onClick={() => setFetchMenuOpen((open) => !open)}
+            >
+              ▾
+            </button>
+            {fetchMenuOpen && (
+              <div className="fetch-split-menu" role="menu" aria-label="Fetch options">
+                <button
+                  className="context-item"
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setFetchMenuOpen(false);
+                    onFetch?.();
+                  }}
+                >
+                  Fetch
+                </button>
+                <button
+                  className="context-item"
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setFetchMenuOpen(false);
+                    onFetchPrune?.();
+                  }}
+                >
+                  Fetch &amp; Prune
+                </button>
+                <button
+                  className="context-item"
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setFetchMenuOpen(false);
+                    onManageRemotes?.();
+                  }}
+                >
+                  Manage Remotes…
+                </button>
+              </div>
+            )}
+          </div>
           <button
             className="btn btn--ghost"
             type="button"

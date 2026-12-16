@@ -44,6 +44,10 @@ export interface SidebarProps {
   onLockWorktree(path: string): void;
   onUnlockWorktree(path: string): void;
   onRemoveWorktree(path: string): void;
+  /** GIT-90: remote manager and local-branch upstream tracking. */
+  onManageRemotes(): void;
+  onSetUpstream(branch: string): void;
+  onUnsetUpstream(branch: string): void;
   /** GIT-72: stash apply/pop are immediate; drop is confirmed in App. */
   onStashApply(reference: string): void;
   onStashPop(reference: string): void;
@@ -81,6 +85,9 @@ interface MenuState {
   compareLabel: string;
   /** GIT-100: full branch name to copy; set only for local/remote branch rows. */
   copyBranchName: string | null;
+  /** GIT-90: local branch whose upstream may be set / cleared. */
+  setUpstreamBranch: string | null;
+  unsetUpstreamBranch: string | null;
   stashReference: string | null;
 }
 
@@ -116,11 +123,12 @@ function matches(filter: string, ...values: (string | null | undefined)[]): bool
 const REF_WINDOW = 100;
 const AUTO_COLLAPSE_ABOVE = 100;
 
-type SectionKey = 'local' | 'remote' | 'tags' | 'stashes' | 'worktrees';
+type SectionKey = 'remotes' | 'local' | 'remote' | 'tags' | 'stashes' | 'worktrees';
 type SectionState = Record<SectionKey, boolean>;
 type SectionLimits = Record<SectionKey, number>;
 
 const initialLimits = (): SectionLimits => ({
+  remotes: REF_WINDOW,
   local: REF_WINDOW,
   remote: REF_WINDOW,
   tags: REF_WINDOW,
@@ -130,6 +138,7 @@ const initialLimits = (): SectionLimits => ({
 
 function initialSections(snapshot: RepoSnapshot): SectionState {
   return {
+    remotes: true,
     local: true,
     remote: (snapshot.remoteBranches?.length ?? 0) <= AUTO_COLLAPSE_ABOVE,
     tags: (snapshot.tags?.length ?? 0) <= AUTO_COLLAPSE_ABOVE,
@@ -539,6 +548,9 @@ export function Sidebar({
   onLockWorktree,
   onUnlockWorktree,
   onRemoveWorktree,
+  onManageRemotes,
+  onSetUpstream,
+  onUnsetUpstream,
   onStashApply,
   onStashPop,
   onStashDrop,
@@ -604,6 +616,12 @@ export function Sidebar({
       matches(deferredFilter, branch.name, branch.remote, branch.fullName),
     ),
     [snapshot.remoteBranches, deferredFilter],
+  );
+  // GIT-90: configured remote names are derivable from remote-tracking refs, so
+  // the Remotes header needs no extra IPC round trip on every snapshot.
+  const remoteNames = useMemo(
+    () => [...new Set((snapshot.remoteBranches ?? []).map((branch) => branch.remote))].sort(),
+    [snapshot.remoteBranches],
   );
   const tags = useMemo(
     () => (snapshot.tags ?? []).filter((tag) => matches(deferredFilter, tag.name)),
@@ -672,6 +690,8 @@ export function Sidebar({
     actions: MenuActions,
     compareHash: string | null = null,
     compareLabel: string = label,
+    setUpstreamBranch: string | null = null,
+    unsetUpstreamBranch: string | null = null,
   ) =>
     setMenu({
       x: event.clientX,
@@ -692,6 +712,9 @@ export function Sidebar({
       wtMain: false,
       compareHash,
       compareLabel,
+      copyBranchName: actions.copyBranchName,
+      setUpstreamBranch,
+      unsetUpstreamBranch,
       stashReference: null,
     });
 
@@ -741,6 +764,8 @@ export function Sidebar({
       compareHash: null,
       compareLabel: '',
       copyBranchName: null,
+      setUpstreamBranch: null,
+      unsetUpstreamBranch: null,
       stashReference: null,
     });
   };
@@ -771,6 +796,8 @@ export function Sidebar({
       compareHash: null,
       compareLabel: '',
       copyBranchName: null,
+      setUpstreamBranch: null,
+      unsetUpstreamBranch: null,
       stashReference: stash.reference,
     });
 
@@ -858,6 +885,8 @@ export function Sidebar({
                         },
                         node.branch.isActive ? null : node.branch.tipHash,
                         node.branch.name,
+                        node.branch.name,
+                        node.branch.upstream ? node.branch.name : null,
                       )
                     }
                   />
@@ -869,6 +898,44 @@ export function Sidebar({
                   onClick={() => setLimits((prev) => ({ ...prev, local: prev.local + REF_WINDOW }))}
                 />
               )}
+            </Section>
+
+            <Section
+              title="Remotes"
+              count={remoteNames.length}
+              total={remoteNames.length}
+              open={sections.remotes || (hasFilter && remoteNames.some((name) => matches(deferredFilter, name)))}
+              onToggle={() => toggle('remotes')}
+              actions={
+                <button
+                  className="section-action"
+                  type="button"
+                  aria-label="Manage remotes"
+                  title="Add, edit or remove remotes"
+                  onClick={onManageRemotes}
+                >
+                  <span aria-hidden="true">⚙</span> Manage
+                </button>
+              }
+            >
+              {remoteNames.length === 0 && !hasFilter && (
+                <div className="sidebar-empty">No remotes configured</div>
+              )}
+              {remoteNames
+                .filter((name) => matches(deferredFilter, name))
+                .slice(0, limits.remotes)
+                .map((name) => (
+                  <button
+                    className="ref-row remote-summary-row"
+                    type="button"
+                    key={name}
+                    title={`Remote ${name} — open the manager to edit its URLs`}
+                    onClick={onManageRemotes}
+                  >
+                    <span className="ref-icon" aria-hidden="true">⇄</span>
+                    <span className="ref-name">{name}</span>
+                  </button>
+                ))}
             </Section>
 
             <Section
@@ -1240,6 +1307,32 @@ export function Sidebar({
                   }}
                 >
                   Compare with current branch
+                </button>
+              )}
+              {menu.setUpstreamBranch && (
+                <button
+                  className="context-item"
+                  type="button"
+                  title="Choose a remote branch to track"
+                  onClick={() => {
+                    onSetUpstream(menu.setUpstreamBranch as string);
+                    setMenu(null);
+                  }}
+                >
+                  Set Upstream…
+                </button>
+              )}
+              {menu.unsetUpstreamBranch && (
+                <button
+                  className="context-item"
+                  type="button"
+                  title="Stop tracking this branch's upstream"
+                  onClick={() => {
+                    onUnsetUpstream(menu.unsetUpstreamBranch as string);
+                    setMenu(null);
+                  }}
+                >
+                  Unset Upstream
                 </button>
               )}
               <button

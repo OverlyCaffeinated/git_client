@@ -600,7 +600,8 @@ contract above; all pre-existing commands and types are unchanged.
 
 ```rust
 impl GitRepo {
-    /// `git fetch --all --prune`; clear Network error when no remotes exist.
+    /// Legacy method form keeps its historical `--prune` behaviour: it
+    /// delegates to `fetch_repo(path, Some(true))`.
     pub fn fetch(&self) -> Result<()>;
     /// Plain `git pull` (honours pull.ff / pull.rebase); requires an upstream
     /// and a real branch. Conflicts map to `GitErrorKind::Conflict`.
@@ -610,6 +611,41 @@ impl GitRepo {
     pub fn push(&self) -> Result<()>;
 }
 ```
+
+## Remote management & fetch --prune (GIT-90)
+
+Adds full remote administration and an opt-in prune. All commands pass values
+as separate argv entries after `--` (never through a shell), inherit
+`GIT_TERMINAL_PROMPT=0`, and reject empty/control-character/leading-dash names
+and URLs. `user:pass@` is redacted from any returned error before a toast shows
+it. `git-core/src/remotes.rs` exposes free functions taking `repo_path`:
+
+```rust
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteInfo {
+    pub name: String,       // -> name
+    pub fetch_url: String,  // -> fetchUrl
+    pub push_url: String,   // -> pushUrl
+}
+
+pub fn list_remotes(repo_path: &Path) -> Result<Vec<RemoteInfo>>;
+pub fn add_remote(repo_path: &Path, name: &str, url: &str) -> Result<()>;
+pub fn set_remote_url(repo_path: &Path, name: &str, url: &str, push_url: Option<&str>) -> Result<()>;
+pub fn remove_remote(repo_path: &Path, name: &str) -> Result<()>;
+pub fn set_branch_upstream(repo_path: &Path, branch: &str, upstream: Option<&str>) -> Result<()>;
+pub fn fetch_repo(repo_path: &Path, prune: Option<bool>) -> Result<()>;
+```
+
+`git remote -v` prints a fetch and a push line per remote; `list_remotes` folds
+them into one `RemoteInfo` each. `--prune` is only passed when `prune` is
+`Some(true)`; plain fetch leaves stale remote-tracking refs in place.
+
+Both hosts wrap `fetch_repo`, `add_remote`, `set_remote_url`, `remove_remote`
+and `set_branch_upstream` in `blocking_with_clean` (listing is read-only and
+uses the plain blocking pool). The UI exposes a Remote Manager modal (list,
+add, edit URL, fetch & prune, confirmed remove), a Fetch split-button, branch
+upstream actions and command-palette entries.
 
 All git invocations inherit `GIT_TERMINAL_PROMPT=0` from the shared
 `git-core/src/util.rs` command builder, so credential prompts can never hang
@@ -622,9 +658,15 @@ actionable messages; pull merge/rebase conflicts map to
 ### Tauri commands (`src-tauri/src/commands.rs`, registered in `src-tauri/src/lib.rs`)
 
 ```rust
-async fn fetch_remote(path: String, state: State<_, WatcherState>) -> Result<()>;
+async fn fetch_repo(path: String, prune: Option<bool>, state: State<_, WatcherState>) -> Result<()>;
 async fn pull_remote(path: String, state: State<_, WatcherState>) -> Result<()>;
 async fn push_remote(path: String, state: State<_, WatcherState>) -> Result<()>;
+// GIT-90
+async fn list_remotes(path: String) -> Result<Vec<RemoteInfo>>;
+async fn add_remote(path: String, name: String, url: String, state: State<_, WatcherState>) -> Result<()>;
+async fn set_remote_url(path: String, name: String, url: String, push_url: Option<String>, state: State<_, WatcherState>) -> Result<()>;
+async fn remove_remote(path: String, name: String, state: State<_, WatcherState>) -> Result<()>;
+async fn set_branch_upstream(path: String, branch: String, upstream: Option<String>, state: State<_, WatcherState>) -> Result<()>;
 ```
 
 Each uses `blocking_with_clean`: the network I/O runs on the blocking pool and
@@ -635,9 +677,15 @@ refresh (GIT-63).
 ### Frontend (`ui/src/api.ts`)
 
 ```ts
-fetchRemote(path: string): Promise<void>  // invoke('fetch_remote', { path })
+fetchRepo(path: string, prune?: boolean): Promise<void> // invoke('fetch_repo', { path, prune })
 pullRemote(path: string): Promise<void>   // invoke('pull_remote', { path })
 pushRemote(path: string): Promise<void>   // invoke('push_remote', { path })
+// GIT-90
+listRemotes(path: string): Promise<RemoteInfo[]>        // invoke('list_remotes', { path })
+addRemote(path: string, name: string, url: string): Promise<void>
+setRemoteUrl(path: string, name: string, url: string, pushUrl: string | null): Promise<void>
+removeRemote(path: string, name: string): Promise<void>
+setBranchUpstream(path: string, branch: string, upstream: string | null): Promise<void>
 ```
 
 ## Dual-host architecture and JSON-RPC wire contract (GIT-53 / GIT-52)
@@ -775,9 +823,14 @@ for the decision and rationale.
 | `abort_operation` | `abortOperation` | `path` | `void` |
 | `get_conflict_file` | `getConflictFile` | `path`, `filePath` | `ConflictFileContent` |
 | `resolve_conflict_file` | `resolveConflictFile` | `path`, `filePath`, `resolution` | `void` |
-| `fetch_remote` | `fetchRemote` | `path` | `void` |
+| `fetch_repo` | `fetchRepo` | `path`, `prune` (optional) | `void` |
 | `pull_remote` | `pullRemote` | `path` | `void` |
 | `push_remote` | `pushRemote` | `path` | `void` |
+| `list_remotes` | `listRemotes` | `path` | `RemoteInfo[]` |
+| `add_remote` | `addRemote` | `path`, `name`, `url` | `void` |
+| `set_remote_url` | `setRemoteUrl` | `path`, `name`, `url`, `pushUrl` (optional) | `void` |
+| `remove_remote` | `removeRemote` | `path`, `name` | `void` |
+| `set_branch_upstream` | `setBranchUpstream` | `path`, `branch`, `upstream` (optional) | `void` |
 | `stage_files` | `stageFiles` | `path`, `paths` | `WorkingTreeStatus` |
 | `unstage_files` | `unstageFiles` | `path`, `paths` | `WorkingTreeStatus` |
 | `discard_files` | `discardFiles` | `path`, `trackedPaths`, `untrackedPaths` | `WorkingTreeStatus` |

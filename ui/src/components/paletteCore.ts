@@ -40,6 +40,8 @@ export type PaletteAction =
       type:
         | 'refresh'
         | 'fetch'
+        | 'fetchPrune'
+        | 'manageRemotes'
         | 'pull'
         | 'push'
         | 'newBranch'
@@ -397,6 +399,24 @@ export function buildCommands(input: PaletteBuildInput): PaletteCommand[] {
     keywords: ['remote', 'sync'],
     disabled: !hasRepo || busy,
     action: { type: 'fetch' },
+  });
+  push({
+    id: 'action:fetchPrune',
+    category: 'action',
+    label: 'Fetch & Prune',
+    detail: 'Fetch and remove stale remote-tracking branches',
+    keywords: ['remote', 'sync', 'prune', 'cleanup'],
+    disabled: !hasRepo || busy,
+    action: { type: 'fetchPrune' },
+  });
+  push({
+    id: 'action:manageRemotes',
+    category: 'action',
+    label: 'Manage Remotes…',
+    detail: 'List, add, edit and remove remotes',
+    keywords: ['remote', 'add', 'remove', 'url', 'upstream'],
+    disabled: !hasRepo,
+    action: { type: 'manageRemotes' },
   });
   push({
     id: 'action:pull',

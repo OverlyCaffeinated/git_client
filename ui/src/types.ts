@@ -213,6 +213,16 @@ export interface DiscardOptions {
   untrackedPaths: string[];
 }
 
+/**
+ * One configured remote, folded from the two lines `git remote -v` prints
+ * (GIT-90). `pushUrl` may be empty when it matches the fetch URL.
+ */
+export interface RemoteInfo {
+  name: string;
+  fetchUrl: string;
+  pushUrl: string;
+}
+
 /** One entry from `git worktree list --porcelain` (GIT-68). */
 export interface WorktreeInfo {
   /** Absolute filesystem path of the worktree root. */
