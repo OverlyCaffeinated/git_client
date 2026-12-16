@@ -601,7 +601,7 @@ export default function App() {
         mod: modLabel,
         state: {
           loading,
-          syncing: !!syncing,
+          syncing: !!syncing || submoduleBusy,
           hasChanges,
           unborn: !!snapshot?.head?.unborn,
           detached: !!snapshot?.head?.detached,
@@ -622,6 +622,7 @@ export default function App() {
       modLabel,
       loading,
       syncing,
+      submoduleBusy,
       hasChanges,
       snapshot?.operation,
       leftVisible,
@@ -988,11 +989,11 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (!repoPath) {
-      setSubmodules([]);
-      return;
-    }
+    // Invalidate any in-flight listing first — an empty tab must never be
+    // populated by a reply started while another repo was active.
     const request = ++submoduleRequestRef.current;
+    setSubmodules([]);
+    if (!repoPath) return;
     void api.listSubmodules(repoPath).then(
       (list) => {
         if (request === submoduleRequestRef.current) setSubmodules(list);
@@ -1007,6 +1008,7 @@ export default function App() {
     (submodulePath: string | null) => {
       if (!repoPath || submoduleBusyRef.current) return;
       const originPath = repoPath;
+      const originTabId = activeTabId;
       submoduleBusyRef.current = true;
       setSubmoduleBusy(true);
       void (async () => {
@@ -1020,7 +1022,12 @@ export default function App() {
           if (ok) {
             const request = ++submoduleRequestRef.current;
             const list = await loadSubmodules(originPath);
-            if (request === submoduleRequestRef.current) setSubmodules(list);
+            if (
+              request === submoduleRequestRef.current &&
+              activeTabIdRef.current === originTabId
+            ) {
+              setSubmodules(list);
+            }
           }
         } finally {
           submoduleBusyRef.current = false;
@@ -1028,14 +1035,19 @@ export default function App() {
         }
       })();
     },
-    [repoPath, runMutation, loadSubmodules],
+    [repoPath, activeTabId, runMutation, loadSubmodules],
   );
 
   const handleRefresh = useCallback(() => {
     // Fetch the log after the snapshot refresh settles, so entries produced by
     // that refresh are visible instead of being missed by a parallel fetch.
     void refresh().finally(refreshCommandLogIfOpen);
-    if (repoPath) void loadSubmodules(repoPath).then(setSubmodules);
+    if (repoPath) {
+      const request = ++submoduleRequestRef.current;
+      void loadSubmodules(repoPath).then((list) => {
+        if (request === submoduleRequestRef.current) setSubmodules(list);
+      });
+    }
   }, [refresh, refreshCommandLogIfOpen, repoPath, loadSubmodules]);
 
   /** GIT-84: the Timeline menu passes an ancestor OID; the palette falls back

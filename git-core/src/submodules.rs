@@ -28,7 +28,16 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GitError, GitErrorKind, Result};
-use crate::util::{run_git, run_git_checked, run_git_text};
+use crate::remotes::redact_credentials;
+use crate::util::{run_git, run_git_text};
+
+/// Redact credentials in a git error before it can reach a `GitError.details`
+/// expander or an error toast (mirrors `remotes.rs::redact_error`).
+fn redact_error(mut error: GitError) -> GitError {
+    error.message = redact_credentials(&error.message);
+    error.details = error.details.map(|details| redact_credentials(&details));
+    error
+}
 
 /// One entry from `git submodule status --recursive` (GIT-95).
 ///
@@ -63,20 +72,19 @@ pub fn list_submodules(repo_path: &Path) -> Result<Vec<SubmoduleInfo>> {
     }
 
     // run_git_text uses the shared command builder, which already sets
-    // GIT_TERMINAL_PROMPT=0 so an auth-requiring submodule fails fast.
-    let raw = run_git_text(
-        repo_path,
-        ["submodule", "status", "--recursive"],
-    )?;
+    // GIT_TERMINAL_PROMPT=0 so an auth-requiring submodule fails fast. Both
+    // stdout and any error are redacted before they can reach the UI.
+    let raw =
+        run_git_text(repo_path, ["submodule", "status", "--recursive"]).map_err(redact_error)?;
+    let raw = redact_credentials(&raw);
 
     // Git's status output carries the path, not the .gitmodules subsection
-    // name, so read the `path` keys once to build path -> name. URLs are then
-    // read with `git config --file .gitmodules --get submodule.<name>.url`.
-    let names_by_path = gitmodules_values(repo_path, "path");
+    // name, so read `path` and `url` together once and map path -> URL.
+    let urls_by_path = gitmodules_values(repo_path);
 
     Ok(raw
         .lines()
-        .filter_map(|line| parse_status_line(line, repo_path, &names_by_path))
+        .filter_map(|line| parse_status_line(line, repo_path, &urls_by_path))
         .collect())
 }
 
@@ -105,7 +113,7 @@ pub fn update_submodules(
         // A path that is not declared in .gitmodules is rejected before any git
         // process runs. This also stops an attacker from using a valid-looking
         // path to reach an unrelated directory inside the work tree.
-        if !gitmodules_values(repo_path, "path").contains_key(&path) {
+        if !gitmodules_values(repo_path).contains_key(&path) {
             return Err(GitError::new(
                 GitErrorKind::InvalidPath,
                 "This path is not a submodule of the current repository.",
@@ -117,73 +125,85 @@ pub fn update_submodules(
     }
 
     // run_git uses the shared command builder: no shell, -C <repo> and
-    // GIT_TERMINAL_PROMPT=0 are always present.
-    let output = run_git(repo_path, &args)?;
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    // GIT_TERMINAL_PROMPT=0 are always present. Never surface a credential
+    // embedded in a submodule URL through git's output or error details.
+    let output = run_git(repo_path, &args).map_err(redact_error)?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(redact_credentials(&stdout).trim().to_string())
 }
 
-/// Read `submodule.<name>.url` for one declared submodule.
+/// Read `submodule.<name>.path` and `submodule.<name>.url` from `.gitmodules`
+/// in one git process, returned as a `path -> url` map.
 ///
-/// Kept as a dedicated helper so the exact, fixed argv is easy to audit. A
-/// missing key (or a failed command) simply yields `None` — a submodule without
-/// a URL is still perfectly displayable.
-fn read_submodule_url(repo_path: &Path, name: &str) -> Option<String> {
-    let key = format!("submodule.{name}.url");
-    let outcome = run_git_checked(
-        repo_path,
-        ["config", "--file", ".gitmodules", "--get", key.as_str()],
-    )
-    .ok()?;
-    if !outcome.status.success() {
-        return None;
-    }
-    let value = String::from_utf8_lossy(&outcome.stdout).trim().to_string();
-    (!value.is_empty()).then_some(value)
-}
-
-/// Read all `submodule.<name>.<field>` values from `.gitmodules` as a
-/// `value -> name` map (e.g. `vendor/lib -> vendor/lib` for the `path` field).
-/// Git lowercases the variable name but preserves the subsection, so
-/// stripping `submodule.` and `.<field>` recovers the original submodule name.
-fn gitmodules_values(repo_path: &Path, field: &str) -> HashMap<String, String> {
-    let pattern = format!(r"^submodule\..*\.{field}$");
-    let mut values = HashMap::new();
+/// `--null` emits `key\nvalue\0` records, so a subsection containing spaces
+/// (e.g. `[submodule "my lib"]`) is parsed without ambiguity: the record is
+/// split on the newline, not on whitespace inside the key. Reading both fields
+/// together also removes the N+1 `git config --get` calls used previously.
+/// URLs are credential-redacted here so no caller can surface a token.
+fn gitmodules_values(repo_path: &Path) -> HashMap<String, Option<String>> {
     let raw = match run_git_text(
         repo_path,
-        ["config", "--file", ".gitmodules", "--get-regexp", pattern.as_str()],
+        [
+            "config",
+            "--file",
+            ".gitmodules",
+            "--null",
+            "--get-regexp",
+            r"^submodule\..*\.(path|url)$",
+        ],
     ) {
         Ok(raw) => raw,
-        // A .gitmodules file with no entries makes git exit 1; treat it as
-        // "nothing declared" instead of failing the whole listing.
-        Err(_) => return values,
+        // A .gitmodules file with no matching entries makes git exit 1; treat
+        // it as "nothing declared" instead of failing the whole listing.
+        Err(_) => return HashMap::new(),
     };
-    let suffix = format!(".{field}");
-    for line in raw.lines() {
-        let Some((key, value)) = line.split_once(' ') else {
-            continue;
-        };
-        let Some(name) = key
-            .strip_prefix("submodule.")
-            .and_then(|rest| rest.strip_suffix(&suffix))
-        else {
+
+    let mut paths: HashMap<String, String> = HashMap::new();
+    let mut urls: HashMap<String, String> = HashMap::new();
+    for record in raw.split('\0') {
+        let Some((key, value)) = record.split_once('\n') else {
             continue;
         };
         let value = value.trim();
-        if !name.is_empty() && !value.is_empty() {
-            values.insert(value.to_string(), name.to_string());
+        // Git lowercases section and variable names but preserves the
+        // subsection; lowercasing the whole key still pairs path/url records
+        // belonging to the same name.
+        let key = key.to_ascii_lowercase();
+        let Some(name) = key.strip_prefix("submodule.") else {
+            continue;
+        };
+        if let Some(name) = name.strip_suffix(".path") {
+            if !name.is_empty() && !value.is_empty() {
+                paths.insert(name.to_string(), value.to_string());
+            }
+        } else if let Some(name) = name.strip_suffix(".url") {
+            if !name.is_empty() && !value.is_empty() {
+                urls.insert(name.to_string(), redact_credentials(value));
+            }
         }
     }
-    values
+
+    paths
+        .into_iter()
+        .map(|(name, path)| (path, urls.get(&name).cloned()))
+        .collect()
 }
 
-/// Reject absolute paths, `..` traversal and option-looking components before
-/// the value is placed after `--` in git's argv.
+/// Reject absolute paths, `..` traversal, option-looking components, control
+/// characters (including NUL), backslashes and padded whitespace before the
+/// value is placed after `--` in git's argv.
 fn validate_submodule_path(path: &str) -> Result<()> {
     let candidate = Path::new(path);
-    if path.trim().is_empty() || candidate.is_absolute() || path.starts_with('-') {
+    if path.trim().is_empty()
+        || path.trim() != path
+        || path.chars().any(char::is_control)
+        || path.contains('\\')
+        || candidate.is_absolute()
+        || path.starts_with('-')
+    {
         return Err(GitError::new(
             GitErrorKind::InvalidPath,
-            "Enter a repository-relative submodule path that does not start with a dash.",
+            "Enter a repository-relative submodule path without a leading dash, backslashes, control characters or leading/trailing whitespace.",
         ));
     }
     for component in candidate.components() {
@@ -213,7 +233,7 @@ fn validate_submodule_path(path: &str) -> Result<()> {
 fn parse_status_line(
     line: &str,
     repo_path: &Path,
-    names_by_path: &HashMap<String, String>,
+    urls_by_path: &HashMap<String, Option<String>>,
 ) -> Option<SubmoduleInfo> {
     let status = match line.chars().next()? {
         ' ' => "clean",
@@ -227,14 +247,19 @@ fn parse_status_line(
     if oid.len() < 7 || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
-    let (path, describe) = split_describe(tail.trim());
+    // Git only prints a describe suffix for an initialized checkout; skip the
+    // parse entirely for uninitialized entries (their tail is just the path).
+    let (path, describe) = if status == "uninitialized" {
+        (tail.trim().to_string(), None)
+    } else {
+        split_describe(tail.trim())
+    };
     if path.is_empty() {
         return None;
     }
 
-    let url = names_by_path
-        .get(&path)
-        .and_then(|name| read_submodule_url(repo_path, name));
+    // URL values were already credential-redacted when .gitmodules was read.
+    let url = urls_by_path.get(&path).cloned().flatten();
 
     Some(SubmoduleInfo {
         path: path.clone(),
@@ -352,7 +377,13 @@ mod tests {
         assert!(!root.join(".gitmodules").exists());
 
         // The fast path returns before any git subprocess is spawned.
+        let recorder = crate::util::git_call_log::Recorder::start();
         assert_eq!(list_submodules(&root).expect("list_submodules"), Vec::new());
+        assert!(
+            recorder.calls().is_empty(),
+            "a repo without .gitmodules must not spawn git: {:?}",
+            recorder.calls()
+        );
 
         fs::remove_dir_all(&root).ok();
     }
@@ -394,7 +425,7 @@ mod tests {
         assert_eq!(listed[0].path, "vendor/lib");
         assert_eq!(listed[0].status, "uninitialized");
         assert_eq!(listed[0].url.as_deref(), Some(lib_url.as_str()));
-        assert!(listed[0].abs_path.ends_with("vendor/lib"));
+        assert!(Path::new(&listed[0].abs_path).ends_with(Path::new("vendor").join("lib")));
         assert_eq!(listed[0].oid.len(), 40);
         assert_eq!(listed[0].short_oid.len(), 7);
 
@@ -411,7 +442,11 @@ mod tests {
         assert_eq!(listed[0].status, "clean", "update should initialize: {listed:?}");
 
         // Advancing the submodule HEAD diverges from the superproject index.
+        // A clone does not inherit the superproject's identity: without this
+        // local config the commit fails on CI runners with no global git user.
         let checkout = super_repo.join("vendor/lib");
+        git(&checkout, &["config", "user.name", "Test User"]);
+        git(&checkout, &["config", "user.email", "test@example.com"]);
         commit_file(&checkout, "lib.txt", "v2\n");
         let listed = list_submodules(&super_repo).expect("list modified");
         assert_eq!(listed[0].status, "modified", "advanced HEAD: {listed:?}");
@@ -469,5 +504,30 @@ mod tests {
         assert!(validate_submodule_path("-x").is_err());
         assert!(validate_submodule_path("a/-x").is_err());
         assert!(validate_submodule_path("").is_err());
+        assert!(validate_submodule_path(" vendor/lib").is_err());
+        assert!(validate_submodule_path("vendor/lib ").is_err());
+        assert!(validate_submodule_path("vendor\nlib").is_err());
+        assert!(validate_submodule_path("vendor\0lib").is_err());
+        assert!(validate_submodule_path("vendor\\lib").is_err());
+    }
+
+    #[test]
+    fn parses_spaced_submodule_names_and_redacts_urls() {
+        let root = temp_dir("spaced");
+        init_repo(&root);
+        fs::write(
+            root.join(".gitmodules"),
+            "[submodule \"my lib\"]\n\tpath = vendor/my lib\n\turl = https://alice:secret@example.com/lib.git\n",
+        )
+        .expect("write .gitmodules");
+
+        let urls = gitmodules_values(&root);
+        assert_eq!(
+            urls.get("vendor/my lib").and_then(|url| url.as_deref()),
+            Some("https://***@example.com/lib.git"),
+            "spaces in the subsection must not break key/value parsing: {urls:?}"
+        );
+
+        fs::remove_dir_all(&root).ok();
     }
 }

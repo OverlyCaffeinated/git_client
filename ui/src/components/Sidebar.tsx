@@ -1288,9 +1288,6 @@ export function Sidebar({
                   </button>
                 }
               >
-                {filteredSubmodules.length === 0 && !hasFilter && (
-                  <div className="sidebar-empty">No submodules yet</div>
-                )}
                 {filteredSubmodules.slice(0, limits.submodules).map((submodule) => (
                   <SubmoduleRow
                     key={submodule.path}
