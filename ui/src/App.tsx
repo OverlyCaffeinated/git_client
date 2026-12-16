@@ -355,7 +355,13 @@ export default function App() {
   // GIT-94: the command log console is closed by default so it adds no visual
   // clutter. Filters and fetched entries survive opening/closing the drawer.
   // GIT-98: identity/template/gpgsign settings for the active repository.
-  const [commitConfig, setCommitConfig] = useState<RepoCommitConfig | null>(null);
+  // Tagged with its path so switching repos synchronously yields `null` on the
+  // first render instead of briefly handing the new repo the old repo's config.
+  const [commitConfigState, setCommitConfigState] = useState<{
+    path: string;
+    config: RepoCommitConfig;
+  } | null>(null);
+  const commitConfig = commitConfigState?.path === repoPath ? commitConfigState.config : null;
   const [commandLogOpen, setCommandLogOpen] = useState(false);
   const [commandLogEntries, setCommandLogEntries] = useState<GitCommandLogEntry[]>([]);
   const [commandLogLoading, setCommandLogLoading] = useState(false);
@@ -886,18 +892,22 @@ export default function App() {
   // active tab's settings after a tab switch.
   const commitConfigRequestRef = useRef(0);
   const refreshCommitConfig = useCallback(async () => {
+    // Invalidate any in-flight lookup first — even when there is no path — so
+    // a stale repo's response can never land on the active tab.
+    const request = ++commitConfigRequestRef.current;
     const path = repoPath;
     if (!path) {
-      setCommitConfig(null);
+      setCommitConfigState(null);
       return;
     }
-    const request = ++commitConfigRequestRef.current;
     try {
       const config = await api.getRepoCommitConfig(path);
-      if (request === commitConfigRequestRef.current) setCommitConfig(config);
+      if (request === commitConfigRequestRef.current) {
+        setCommitConfigState({ path, config });
+      }
     } catch {
       // Config is advisory: identity errors from commit() remain authoritative.
-      if (request === commitConfigRequestRef.current) setCommitConfig(null);
+      if (request === commitConfigRequestRef.current) setCommitConfigState(null);
     }
   }, [repoPath]);
 

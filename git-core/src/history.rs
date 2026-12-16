@@ -415,7 +415,7 @@ pub fn get_commit_signature(repo_path: &Path, oid: &str) -> Result<CommitSignatu
     let oid = resolve_history_oid(&root, oid)?;
     let output = run_git_with_env(
         &root,
-        ["log", "-1", "--format=%G?%x00%GS%x00%GK", oid.as_str()],
+        ["log", "-1", "--format=%G?%x00%GS%x00%GK", oid.as_str(), "--"],
         &[("GIT_TERMINAL_PROMPT", OsString::from("0"))],
     )?;
     Ok(parse_signature(&output.stdout))

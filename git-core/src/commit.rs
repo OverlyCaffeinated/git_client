@@ -401,10 +401,14 @@ fn local_config_present(root: &Path, key: &str) -> bool {
 }
 
 /// Read a configured template as plain text, capped at [`MAX_TEMPLATE_BYTES`].
-/// Missing, unreadable or non-UTF-8 files degrade to `None` instead of failing
-/// the whole config lookup; invalid bytes are replaced lossily.
+/// Missing or unreadable files degrade to `None` instead of failing the whole
+/// config lookup; invalid UTF-8 bytes are replaced lossily. Only regular files
+/// are read — a FIFO would otherwise block `read_to_end` forever.
 fn read_template(path: &Path) -> Option<String> {
     let mut file = File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut bytes = Vec::new();
     file.by_ref()
         .take(MAX_TEMPLATE_BYTES)
@@ -444,13 +448,12 @@ pub fn get_repo_commit_config(repo_path: &Path) -> Result<RepoCommitConfig> {
 /// Reject blank identities and anything that could inject extra config lines
 /// or confuse a log message. Returns the trimmed value that will be stored.
 fn validate_identity(value: &str, field: &str) -> Result<String> {
-    if value
-        .chars()
-        .any(|character| matches!(character, '\n' | '\r' | '\0'))
-    {
+    // `is_control` also covers '\n', '\r' and '\0', so no control byte can
+    // smuggle an extra config line into the value we pass to git.
+    if value.chars().any(char::is_control) {
         return Err(GitError::new(
             GitErrorKind::Other,
-            format!("Git {field} must not contain line breaks or NUL bytes."),
+            format!("Git {field} must not contain line breaks, NUL bytes or other control characters."),
         ));
     }
     let trimmed = value.trim();
@@ -469,8 +472,11 @@ pub fn set_repo_identity(repo_path: &Path, name: &str, email: &str) -> Result<()
     let name = validate_identity(name, "name")?;
     let email = validate_identity(email, "email")?;
     let root = GitRepo::open(repo_path)?.root().to_path_buf();
-    run_git(&root, ["config", "--local", "user.name", name.as_str()])?;
-    run_git(&root, ["config", "--local", "user.email", email.as_str()])?;
+    // `--` ends git config's option parsing: a validated value that happens to
+    // start with a dash (e.g. "--unset") must be stored literally, not treated
+    // as another config option.
+    run_git(&root, ["config", "--local", "--", "user.name", name.as_str()])?;
+    run_git(&root, ["config", "--local", "--", "user.email", email.as_str()])?;
     Ok(())
 }
 
@@ -1623,11 +1629,29 @@ mod tests {
             ("Ada\nBash", "ada@example.com"),
             ("Ada", "ada@example.com\r\nnext"),
             ("Ada\0", "ada@example.com"),
+            ("Ada\u{1b}", "ada@example.com"),
         ] {
             let err = set_repo_identity(&t.dir, name, email).expect_err("invalid identity");
             assert_eq!(err.kind, GitErrorKind::Other);
         }
         assert_eq!(t.git(&["config", "--local", "user.name"]), before);
+    }
+
+    #[test]
+    fn set_repo_identity_stores_leading_dash_values_literally() {
+        let t = TestRepo::new();
+        // Without `--`, git config parses these as its own options (`--unset`
+        // would remove the key) instead of as the values to write.
+        set_repo_identity(&t.dir, "--unset", "-ada@example.com").expect("save identity");
+
+        assert_eq!(t.git(&["config", "--local", "--get", "user.name"]), "--unset");
+        assert_eq!(
+            t.git(&["config", "--local", "--get", "user.email"]),
+            "-ada@example.com"
+        );
+        let config = get_repo_commit_config(&t.dir).expect("config");
+        assert_eq!(config.user_name.as_deref(), Some("--unset"));
+        assert_eq!(config.user_email.as_deref(), Some("-ada@example.com"));
     }
 
     #[test]

@@ -58,8 +58,9 @@ const BADGE_COLORS: Record<string, { background: string; text: string }> = {
 
 /**
  * GIT-98: compact signature badge beside the commit author. Only `unsigned`
- * (and an unrecognised future code) renders nothing; every other `%G?` status
- * gets a colour-coded label and a tooltip with the signer/key id.
+ * (and an unrecognised future code) renders nothing. `good` shows Verified,
+ * `bad`/`revoked` show Bad signature, and every other `%G?` status — including
+ * `unknown` — shows Unverified, with a tooltip naming the signer/key id.
  */
 export function signatureBadge(status: CommitSignatureStatus): {
   label: string;

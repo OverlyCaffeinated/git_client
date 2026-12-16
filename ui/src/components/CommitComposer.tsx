@@ -48,6 +48,34 @@ const LIMIT = 72;
 const PUSHED_WARNING =
   'The last commit has already been pushed to upstream. Amending will rewrite history and require a force push.';
 
+interface GitErrorLike {
+  friendly?: unknown;
+  message?: unknown;
+  hint?: unknown;
+}
+
+/**
+ * Tauri rejects `invoke` with a plain serialized `GitError`, not an `Error`
+ * instance — without this the backend's real message would be swallowed.
+ */
+function formatError(reason: unknown): string {
+  const text = (value: unknown): string | undefined =>
+    typeof value === 'string' && value.trim() ? value.trim() : undefined;
+
+  if (reason instanceof Error) return text(reason.message) ?? String(reason);
+  if (typeof reason === 'string') return text(reason) ?? 'Could not save the local identity.';
+  if (reason && typeof reason === 'object') {
+    const err = reason as GitErrorLike;
+    const friendly = text(err.friendly);
+    if (friendly) return friendly;
+    const message = text(err.message);
+    const hint = text(err.hint);
+    if (message && hint) return `${message} ${hint}`;
+    return message ?? hint ?? 'Could not save the local identity.';
+  }
+  return 'Could not save the local identity.';
+}
+
 /** GIT-98: 50-char subject target, 72-char hard wrap for the body. */
 export type CounterState = 'ok' | 'warn' | 'over';
 
@@ -159,8 +187,28 @@ export function EditIdentityPopover({
   onSave,
   onCancel,
 }: EditIdentityPopoverProps): React.ReactElement {
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!saving) onCancel();
+      return;
+    }
+    // This popover sits inside the composer's onKeyDown div. Keep Ctrl/Cmd+Enter
+    // here instead of letting it bubble up and commit with the old identity.
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  };
+
   return (
-    <div className="identity-popover" role="dialog" aria-label="Edit Local Identity">
+    <div
+      className="identity-popover"
+      role="dialog"
+      aria-label="Edit Local Identity"
+      onKeyDown={handleKeyDown}
+    >
       <div className="identity-popover-title">Edit Local Identity</div>
       <label className="identity-popover-label">
         Name
@@ -348,6 +396,8 @@ export function CommitComposer({
   const [identitySaving, setIdentitySaving] = useState(false);
   const [identityError, setIdentityError] = useState<string | null>(null);
   const appliedTemplateRef = useRef<string | null>(null);
+  // Invalidates a pending identity save after a repo switch or unmount.
+  const identityRequestRef = useRef(0);
   // The draft typed before amend mode was enabled is restored when the user
   // toggles back off, so pre-filling HEAD's message never destroys their work.
   const draftBeforeAmend = useRef<{ summary: string; description: string } | null>(null);
@@ -373,6 +423,23 @@ export function CommitComposer({
     draftBeforeAmend.current = null;
   }, [repoPath, headHash, headUnborn]);
 
+  // GIT-98: a repo switch without a remount must cancel any in-flight identity
+  // save and reset the editor, so another repo's result never surfaces here.
+  useEffect(() => {
+    identityRequestRef.current += 1;
+    setIdentityEditorOpen(false);
+    setIdentityError(null);
+    setIdentitySaving(false);
+  }, [repoPath]);
+
+  // A pending save must not set state after this composer is gone.
+  useEffect(
+    () => () => {
+      identityRequestRef.current += 1;
+    },
+    [],
+  );
+
   // A saved identity is shown immediately; once App reloads the config the
   // prop becomes authoritative and the local override can be dropped.
   useEffect(() => {
@@ -381,21 +448,26 @@ export function CommitComposer({
 
   const template = commitConfig?.commitTemplate?.trim() ? commitConfig.commitTemplate : null;
   const templateKey = `${repoPath ?? ''}\u0000${template ?? ''}`;
+  const parsedTemplate = template ? parseCommitTemplate(template) : null;
+  // A template made only of `#` comments parses to an empty message: never
+  // auto-prefill it or offer a Load Template button that would do nothing.
+  const templateHasContent = Boolean(
+    parsedTemplate && (parsedTemplate.summary.trim() || parsedTemplate.description.trim()),
+  );
   // Auto-prefill only once per (repo, template), and only while the composer
   // is empty and not amending — never over text the user already typed.
   useEffect(() => {
-    if (!template || amend || submitting) return;
+    if (!template || !templateHasContent || amend || submitting) return;
     if (summary.trim() || description.trim()) return;
     if (appliedTemplateRef.current === templateKey) return;
     appliedTemplateRef.current = templateKey;
     const parsed = parseCommitTemplate(template);
-    if (!parsed.summary && !parsed.description) return;
     setSummary(parsed.summary);
     setDescription(parsed.description);
-  }, [template, templateKey, amend, submitting]);
+  }, [template, templateKey, templateHasContent, amend, submitting]);
 
   const loadTemplate = () => {
-    if (!template || amend) return;
+    if (!template || !templateHasContent || amend) return;
     appliedTemplateRef.current = templateKey;
     const parsed = parseCommitTemplate(template);
     setSummary(parsed.summary);
@@ -436,19 +508,20 @@ export function CommitComposer({
       setIdentityError('Open a repository before changing its identity.');
       return;
     }
+    const request = ++identityRequestRef.current;
     setIdentitySaving(true);
     setIdentityError(null);
     try {
       await setRepoIdentity(repoPath, name, email);
+      if (request !== identityRequestRef.current) return;
       setSavedIdentity({ name, email });
       setIdentityEditorOpen(false);
       onIdentitySaved?.();
     } catch (reason) {
-      setIdentityError(
-        reason instanceof Error ? reason.message : 'Could not save the local identity.',
-      );
+      if (request !== identityRequestRef.current) return;
+      setIdentityError(formatError(reason));
     } finally {
-      setIdentitySaving(false);
+      if (request === identityRequestRef.current) setIdentitySaving(false);
     }
   };
 
@@ -567,7 +640,7 @@ export function CommitComposer({
 
       {/* GIT-98: a template is offered while the composer is empty; it is also
           auto-prefilled once when the config first arrives (see effect above). */}
-      {!amend && template && !summary && !description && (
+      {!amend && templateHasContent && !summary && !description && (
         <button
           type="button"
           className="commit-load-template"
