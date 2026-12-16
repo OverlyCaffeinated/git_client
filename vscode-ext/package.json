@@ -64,6 +64,17 @@
           ],
           "default": "currentBranch",
           "description": "Default history scope for newly opened repositories."
+        },
+        "gitClient.defaultPullStrategy": {
+          "type": "string",
+          "enum": [
+            "default",
+            "merge",
+            "rebase",
+            "ff-only"
+          ],
+          "default": "default",
+          "description": "Default strategy used by the Pull button: Git config default, merge (--no-rebase), rebase (--rebase), or fast-forward only (--ff-only)."
         }
       }
     }

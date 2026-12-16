@@ -13,9 +13,9 @@ use git_core::{
     root_and_fingerprint, BlameResult, BranchDeleteInfo, BranchOptions, CommitOptions,
     CommitSummary, ConflictFileContent, ConflictResolution, CreateWorktreeOptions, DiffOptions,
     FileBlobContent, FileDiff, FileDiffSummary, FileHistoryPage, GitError, GitErrorKind, GitRepo,
-    HistoryOptions, HistoryPage, OperationOutcome, PatchTarget, RebasePlanEntry, RebaseTodo,
-    ReflogEntry, RepoSnapshot, RepoValidation, RepoWatcher, ResetMode, Result, SnapshotOptions,
-    TagDetails, WatcherState, WorkingTreeStatus,
+    HistoryOptions, HistoryPage, OperationOutcome, PatchTarget, PullStrategy, PushOptions,
+    RebasePlanEntry, RebaseTodo, ReflogEntry, RemoteInfo, RepoSnapshot, RepoValidation, RepoWatcher,
+    ResetMode, Result, SnapshotOptions, TagDetails, WatcherState, WorkingTreeStatus,
 };
 
 fn repo(path: &str) -> Result<GitRepo> {
@@ -800,36 +800,161 @@ pub async fn stash_drop(
     .await
 }
 
-/// Remote sync commands (GIT-50). All three run off the event loop through
+/// Remote sync commands (GIT-50). All run off the event loop through
 /// `blocking_with_clean` so a slow remote never freezes the UI and the watcher
 /// baseline is refreshed from the resulting repository state.
 
+/// GIT-90: `prune: true` passes `--prune` so stale remote-tracking branches are
+/// removed; a plain fetch leaves them alone.
 #[tauri::command]
-pub async fn fetch_remote(path: String, state: State<'_, WatcherState>) -> Result<()> {
+pub async fn fetch_repo(
+    path: String,
+    prune: Option<bool>,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
-        r.fetch()?;
+        git_core::fetch_repo(r.root(), prune)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+/// GIT-90: remote management. Listing is read-only, so it only needs the
+/// blocking pool; every mutation also refreshes the watcher baseline.
+#[tauri::command]
+pub async fn list_remotes(path: String) -> Result<Vec<RemoteInfo>> {
+    blocking(move || git_core::list_remotes(repo(&path)?.root())).await
+}
+
+#[tauri::command]
+pub async fn add_remote(
+    path: String,
+    name: String,
+    url: String,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        git_core::add_remote(r.root(), &name, &url)?;
         Ok((r.root().to_path_buf(), ()))
     })
     .await
 }
 
 #[tauri::command]
-pub async fn pull_remote(path: String, state: State<'_, WatcherState>) -> Result<()> {
+pub async fn set_remote_url(
+    path: String,
+    name: String,
+    url: String,
+    push_url: Option<String>,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
-        r.pull()?;
+        git_core::set_remote_url(r.root(), &name, &url, push_url.as_deref())?;
         Ok((r.root().to_path_buf(), ()))
     })
     .await
 }
 
 #[tauri::command]
-pub async fn push_remote(path: String, state: State<'_, WatcherState>) -> Result<()> {
+pub async fn remove_remote(
+    path: String,
+    name: String,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
-        r.push()?;
+        git_core::remove_remote(r.root(), &name)?;
         Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_branch_upstream(
+    path: String,
+    branch: String,
+    upstream: Option<String>,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        git_core::set_branch_upstream(r.root(), &branch, upstream.as_deref())?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+/// GIT-91: pull with an explicit (strictly deserialized) strategy. The conflict
+/// result is captured by `blocking_with_clean_result` so the watcher baseline is
+/// refreshed even when the merge/rebase stops mid-conflict; the UI then refreshes
+/// once and shows the existing Continue/Abort operation banner.
+#[tauri::command]
+pub async fn pull_remote(
+    path: String,
+    strategy: Option<PullStrategy>,
+    state: State<'_, WatcherState>,
+) -> Result<OperationOutcome> {
+    blocking_with_clean_result(&state, move || {
+        let repo = repo(&path)?;
+        let root = repo.root().to_path_buf();
+        let result = repo.pull_with_strategy(strategy);
+        Ok((root, result))
+    })
+    .await
+}
+
+/// GIT-89: `options` is optional so older callers that only send `path` keep the
+/// historical fast-forward push behaviour. `--force-with-lease` is the only
+/// supported force mode; raw `--force` is never exposed.
+#[tauri::command]
+pub async fn push_remote(
+    path: String,
+    options: Option<PushOptions>,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        let options = options.unwrap_or_default();
+        r.push_repo(&options)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+/// GIT-89: publish one tag to a validated remote with an explicit
+/// `refs/tags/<name>` refspec. Both mutating tag commands refresh the watcher
+/// baseline just like the other remote operations.
+#[tauri::command]
+pub async fn push_tag(
+    path: String,
+    remote: String,
+    tag_name: String,
+    state: State<'_, WatcherState>,
+) -> Result<String> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        let output = r.push_tag(&remote, &tag_name)?;
+        Ok((r.root().to_path_buf(), output))
+    })
+    .await
+}
+
+/// GIT-89: delete one remote tag with the explicit `:refs/tags/<name>` refspec
+/// so a same-named branch can never be deleted by accident.
+#[tauri::command]
+pub async fn delete_remote_tag(
+    path: String,
+    remote: String,
+    tag_name: String,
+    state: State<'_, WatcherState>,
+) -> Result<String> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        let output = r.delete_remote_tag(&remote, &tag_name)?;
+        Ok((r.root().to_path_buf(), output))
     })
     .await
 }

@@ -24,9 +24,12 @@ import type {
   HistoryPage,
   OperationOutcome,
   PatchTarget,
+  PullStrategy,
+  PushOptions,
   RebasePlanEntry,
   RebaseTodo,
   ReflogEntry,
+  RemoteInfo,
   RepoSnapshot,
   RepoValidation,
   ResetMode,
@@ -291,14 +294,64 @@ export const resolveConflictFile = (
 ): Promise<void> => host.invoke<void>('resolve_conflict_file', { path, filePath, resolution });
 
 /** Remote sync (GIT-49/50/51): each command is followed by one scoped refresh. */
-export const fetchRemote = (path: string): Promise<void> =>
-  host.invoke<void>('fetch_remote', { path });
+/** GIT-90: `prune: true` passes `--prune` and deletes stale remote-tracking refs. */
+export const fetchRepo = (path: string, prune?: boolean): Promise<void> =>
+  host.invoke<void>('fetch_repo', { path, prune: prune ?? false });
 
-export const pullRemote = (path: string): Promise<void> =>
-  host.invoke<void>('pull_remote', { path });
+/**
+ * GIT-91: `strategy` is a flat, validated `PullStrategy` wire value. A missing
+ * or null strategy means "Git config default". Conflicts come back as a normal
+ * `OperationOutcome` so the UI can refresh the operation banner immediately.
+ */
+export const pullRemote = (
+  path: string,
+  strategy?: PullStrategy | null,
+): Promise<OperationOutcome> =>
+  host.invoke<OperationOutcome>('pull_remote', { path, strategy: strategy ?? null });
 
-export const pushRemote = (path: string): Promise<void> =>
-  host.invoke<void>('push_remote', { path });
+/** GIT-89: omitting options keeps the ordinary fast-forward push. Force always
+ * means `--force-with-lease`; raw `--force` is never exposed to the UI. */
+export const pushRepo = (path: string, options: PushOptions = {}): Promise<void> =>
+  host.invoke<void>('push_remote', { path, options });
+
+/** Backward-compatible alias for callers that used the old export name. */
+export const pushRemote = pushRepo;
+
+/** Publish one local tag with an explicit `refs/tags/<name>` refspec. */
+export const pushTag = (path: string, remote: string, tagName: string): Promise<string> =>
+  host.invoke<string>('push_tag', { path, remote, tagName });
+
+/** Delete one remote tag with an explicit `:refs/tags/<name>` refspec. */
+export const deleteRemoteTag = (
+  path: string,
+  remote: string,
+  tagName: string,
+): Promise<string> => host.invoke<string>('delete_remote_tag', { path, remote, tagName });
+
+/* GIT-90: remote management. Listing is read-only; every mutation is followed
+ * by one scoped refresh (the watcher baseline is already updated in both hosts). */
+export const listRemotes = (path: string): Promise<RemoteInfo[]> =>
+  host.invoke<RemoteInfo[]>('list_remotes', { path });
+
+export const addRemote = (path: string, name: string, url: string): Promise<void> =>
+  host.invoke<void>('add_remote', { path, name, url });
+
+export const setRemoteUrl = (
+  path: string,
+  name: string,
+  url: string,
+  pushUrl: string | null,
+): Promise<void> => host.invoke<void>('set_remote_url', { path, name, url, pushUrl });
+
+export const removeRemote = (path: string, name: string): Promise<void> =>
+  host.invoke<void>('remove_remote', { path, name });
+
+/** `upstream: null` clears tracking; otherwise use `<remote>/<branch>`. */
+export const setBranchUpstream = (
+  path: string,
+  branch: string,
+  upstream: string | null,
+): Promise<void> => host.invoke<void>('set_branch_upstream', { path, branch, upstream });
 
 /* Staging changes only the index: these return WorkingTreeStatus (GIT-63). */
 export const stageFiles = (path: string, paths: string[]): Promise<WorkingTreeStatus> =>

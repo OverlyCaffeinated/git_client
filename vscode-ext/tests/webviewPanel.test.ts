@@ -112,6 +112,7 @@ test('ready pushes config and visibility before workspace folders (no startup re
           pageSize: 1000,
           pollIntervalSeconds: 5,
           defaultHistoryScope: 'currentBranch',
+          defaultPullStrategy: 'default',
         },
       },
     },
@@ -134,17 +135,41 @@ test('setting and view-state changes are pushed live to the webview', async () =
   workspace.configuration['pageSize'] = 250;
   workspace.configuration['pollIntervalSeconds'] = 0;
   workspace.configuration['defaultHistoryScope'] = 'allBranches';
-  workspace.changeConfiguration('overlyCaffeinatedGit');
+  workspace.configuration['defaultPullStrategy'] = 'rebase';
+  workspace.changeConfiguration('gitClient');
   await Promise.resolve();
   assert.deepEqual(view.posted, [
     {
       type: 'hostEvent',
       event: {
         type: 'config',
-        config: { pageSize: 250, pollIntervalSeconds: 0, defaultHistoryScope: 'allBranches' },
+        config: {
+          pageSize: 250,
+          pollIntervalSeconds: 0,
+          defaultHistoryScope: 'allBranches',
+          defaultPullStrategy: 'rebase',
+        },
       },
     },
   ]);
+
+  // An unknown strategy must never reach the webview as an actionable value.
+  view.posted.length = 0;
+  workspace.configuration['defaultPullStrategy'] = 'bogus';
+  workspace.changeConfiguration('gitClient');
+  await Promise.resolve();
+  assert.deepEqual(view.posted[0], {
+    type: 'hostEvent',
+    event: {
+      type: 'config',
+      config: {
+        pageSize: 250,
+        pollIntervalSeconds: 0,
+        defaultHistoryScope: 'allBranches',
+        defaultPullStrategy: 'default',
+      },
+    },
+  });
 
   // An unrelated settings change must not spam the webview.
   view.posted.length = 0;
@@ -231,6 +256,14 @@ test('manifest places the icon on the command and keeps the palette title short'
     'allBranches',
   ]);
   assert.equal(props['overlyCaffeinatedGit.defaultHistoryScope'].default, 'currentBranch');
+  // GIT-91: the default pull strategy is a contributed, validated setting.
+  assert.deepEqual(props['gitClient.defaultPullStrategy'].enum, [
+    'default',
+    'merge',
+    'rebase',
+    'ff-only',
+  ]);
+  assert.equal(props['gitClient.defaultPullStrategy'].default, 'default');
 });
 
 test('openFile rejects a symlink inside the repo that points outside it', async () => {

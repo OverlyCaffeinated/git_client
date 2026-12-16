@@ -544,6 +544,58 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 .sync-badge--ahead { background: var(--green-soft); color: var(--green); }
 .sync-badge--behind { background: var(--amber-soft); color: var(--amber); }
 
+/* GIT-91: Pull split button + strategy menu. The primary click uses the
+   persisted default; the caret exposes the four explicit strategies and a
+   one-click "Set as Default Strategy" item. */
+.pull-split { position: relative; display: inline-flex; }
+.pull-split__primary { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.pull-split__caret {
+  padding-left: 6px;
+  padding-right: 6px;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left: 0;
+  font-size: 10px;
+}
+.pull-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 250px;
+  padding: 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-panel, #131b25);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+}
+.pull-menu__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+.pull-menu__item:hover:not(:disabled),
+.pull-menu__item:focus-visible { background: var(--bg-row); }
+.pull-menu__item:disabled { opacity: 0.5; cursor: default; }
+.pull-menu__item--default { color: var(--accent); }
+.pull-menu__check { width: 12px; flex: 0 0 12px; font-size: 11px; }
+.pull-menu__divider { height: 1px; margin: 4px 0; background: var(--border); }
+.pull-menu__label { padding: 2px 8px; font-size: 10px; font-weight: 650; color: var(--text-dim); }
+.pull-menu__hint { padding: 2px 8px; font-size: 10px; color: var(--text-dim); }
+
 /* Settings popover (GIT-65): lightweight preferences anchored to the gear. */
 .settings-wrap { position: relative; display: inline-flex; }
 .settings-popover {
@@ -573,6 +625,47 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 .settings-row input[type="number"] { width: 78px; padding: 4px 6px; font-size: 11px; }
 .settings-row select { padding: 4px 6px; font-size: 11px; }
 .settings-popover .btn { justify-content: center; }
+
+/* Push split button (GIT-89): the primary action is unchanged; the caret opens
+   lease-protected force push and all-tags push, both confirmed in App. */
+.push-split { position: relative; display: inline-flex; align-items: center; }
+.push-split .push-split-main { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.push-split .push-split-caret {
+  padding: 6px 7px;
+  border-left: 0;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  font-size: 10px;
+}
+.push-split-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  min-width: 210px;
+  padding: 5px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-panel, #131b25);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+}
+.push-split-menu button {
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.push-split-menu button:hover,
+.push-split-menu button:focus-visible { background: var(--accent-soft); }
+.push-split-menu button[title*="force-with-lease"] { color: var(--amber, #d97706); }
 
 @media (max-width: 960px) {
   .topbar-git-actions { gap: 4px; }
@@ -2735,3 +2828,102 @@ body.is-resizing * {
   user-select: none;
 }
 .full-file-line-content { white-space: pre; padding-right: 16px; }
+
+/* GIT-90: Fetch split-button (primary fetch + prune / manager dropdown). */
+.fetch-split { position: relative; display: inline-flex; }
+.fetch-split-main { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.fetch-split-caret {
+  padding-left: 6px;
+  padding-right: 6px;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left: 0;
+}
+.fetch-split-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  min-width: 190px;
+  padding: 4px;
+  border: 1px solid var(--border-strong, #30363d);
+  border-radius: 8px;
+  background: var(--bg-panel, #131b25);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.4);
+}
+.fetch-split-menu .context-item { white-space: nowrap; }
+
+/* GIT-90: Remotes section summary rows in the left sidebar. */
+.remote-summary-row { width: 100%; border: 0; background: transparent; cursor: pointer; text-align: left; }
+.remote-summary-row:hover { background: var(--bg-row, #1c2530); }
+
+/* GIT-90: Remote Manager modal. */
+.remote-manager { width: min(720px, 94vw); max-height: 84vh; overflow: auto; }
+.remote-manager-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.remote-manager-body { padding: 6px 0 10px; }
+.remote-empty { padding: 18px 6px; color: var(--text-muted, #8b949e); font-size: 12px; }
+.remote-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.remote-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border, #30363d);
+  border-radius: 6px;
+  background: var(--bg-row, #161b22);
+}
+.remote-row-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.remote-name { font-weight: 650; color: var(--text, #c9d1d9); }
+.remote-url {
+  font-family: var(--mono, monospace);
+  font-size: 11px;
+  color: var(--text-dim, #8b949e);
+  overflow-wrap: anywhere;
+}
+.remote-url-label {
+  display: inline-block;
+  min-width: 38px;
+  color: var(--text-faint, #6e7681);
+  font-family: inherit;
+}
+.remote-row-actions { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.remote-edit-form {
+  flex: 1 0 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border, #30363d);
+}
+.remote-edit-form label,
+.remote-add-form label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--text-dim, #8b949e); }
+.remote-edit-form input,
+.remote-add-form input { min-width: 180px; padding: 5px 7px; font-size: 11px; }
+.remote-edit-actions { display: inline-flex; gap: 6px; }
+.remote-add-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 0 4px;
+  border-top: 1px solid var(--border, #30363d);
+}
+.remote-add-title { font-size: 12px; font-weight: 650; }
+.remote-add-fields { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+.remote-form-error { color: var(--red, #f85149); font-size: 11px; }
+.remote-manager-path {
+  padding-top: 6px;
+  color: var(--text-faint, #6e7681);
+  font-family: var(--mono, monospace);
+  font-size: 10px;
+  overflow-wrap: anywhere;
+}

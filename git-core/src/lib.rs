@@ -37,6 +37,11 @@ pub use model::*;
 // GIT-93: reflog reading is a free function (like file history/blame); the
 // camelCase `ReflogEntry` model is exported by `pub use model::*` above.
 pub use reflog::get_reflog;
+// GIT-89 / GIT-90 / GIT-91: remote management, pull strategy and push options.
+pub use remotes::{
+    add_remote, fetch_repo, list_remotes, pull_repo, redact_credentials, remove_remote,
+    set_branch_upstream, set_remote_url, PullStrategy, PushOptions, RemoteInfo,
+};
 // GIT-92: `TagDetails` is a camelCase model in `model.rs` (covered by the
 // glob above); the `GitRepo::delete_tag` / `GitRepo::get_tag_details` methods
 // live beside `create_tag` in `commit.rs` and are exposed by `pub mod commit`.
