@@ -1016,6 +1016,26 @@ body.is-resizing * {
 .ref-badge--open { color: var(--green); background: var(--green-soft); }
 .ref-badge--locked { color: var(--amber); background: var(--amber-soft); }
 .ref-badge--missing { color: var(--red); background: var(--red-soft); }
+/* GIT-95: submodule OIDs and colour-coded status badges reuse the same
+   semantic tokens as worktree badges, so both host themes stay legible. */
+.ref-badge--oid { color: var(--text-dim); background: var(--bg-row); font-family: var(--mono); }
+.submodule-status { font-weight: 600; }
+.submodule-status--clean { color: var(--green); background: var(--green-soft); }
+.submodule-status--modified { color: var(--amber); background: var(--amber-soft); }
+.submodule-status--uninitialized { color: var(--text-muted); background: var(--bg-row); }
+.submodule-status--conflicted { color: var(--red); background: var(--red-soft); }
+.submodule-spinner {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 4px;
+  vertical-align: -1px;
+  border: 2px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: submodule-spin .7s linear infinite;
+}
+@keyframes submodule-spin { to { transform: rotate(360deg); } }
 /* GIT-72: stash selectors stay monospaced and visually distinct from branches. */
 .ref-badge--stash { color: var(--purple, #d2a8ff); background: var(--purple-soft, rgba(163, 113, 247, 0.22)); flex: 0 0 auto; }
 

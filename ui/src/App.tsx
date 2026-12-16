@@ -25,6 +25,7 @@ import type {
   RemoteInfo,
   RepoSnapshot,
   ResetMode,
+  SubmoduleInfo,
   ToastAction,
   WorkingTreeStatus,
 } from './types';
@@ -519,6 +520,14 @@ export default function App() {
   const [remoteBusy, setRemoteBusy] = useState(false);
   const [upstreamDialog, setUpstreamDialog] = useState<string | null>(null);
 
+  /* GIT-95: submodules are fetched separately (like remotes), so a repository
+   * without .gitmodules never pays for a listing on every snapshot. A request
+   * id keeps a late reply from another tab/repo out of the current sidebar. */
+  const [submodules, setSubmodules] = useState<SubmoduleInfo[]>([]);
+  const [submoduleBusy, setSubmoduleBusy] = useState(false);
+  const submoduleRequestRef = useRef(0);
+  const submoduleBusyRef = useRef(false);
+
   // On-demand delete info must never land in a different tab/repo, and a
   // second click must not leave two confirmation steps stacked (GIT-62).
   const activeTabIdRef = useRef(activeTabId);
@@ -600,6 +609,7 @@ export default function App() {
           leftVisible,
           rightVisible,
         },
+        optional: { submodules: submodules.length > 0 },
       });
     },
     [
@@ -616,6 +626,7 @@ export default function App() {
       snapshot?.operation,
       leftVisible,
       rightVisible,
+      submodules.length,
     ],
   );
 
@@ -961,11 +972,71 @@ export default function App() {
     [repoPath, activeTabId, applyStatus, applySnapshot, refreshTab, pushToast, refreshCommandLogIfOpen],
   );
 
+  /* GIT-95: list is read-only; a request id discards stale replies after a tab
+     switch. HEAD changes refresh status too, so an advanced submodule commit
+     is reflected without waiting for an explicit update action. */
+  const loadSubmodules = useCallback(
+    async (path: string): Promise<SubmoduleInfo[]> => {
+      try {
+        return await api.listSubmodules(path);
+      } catch (error) {
+        pushToast('error', errorMessage(error), errorDetails(error));
+        return [];
+      }
+    },
+    [pushToast],
+  );
+
+  useEffect(() => {
+    if (!repoPath) {
+      setSubmodules([]);
+      return;
+    }
+    const request = ++submoduleRequestRef.current;
+    void api.listSubmodules(repoPath).then(
+      (list) => {
+        if (request === submoduleRequestRef.current) setSubmodules(list);
+      },
+      () => {
+        if (request === submoduleRequestRef.current) setSubmodules([]);
+      },
+    );
+  }, [repoPath, snapshot?.head?.commitHash]);
+
+  const handleUpdateSubmodules = useCallback(
+    (submodulePath: string | null) => {
+      if (!repoPath || submoduleBusyRef.current) return;
+      const originPath = repoPath;
+      submoduleBusyRef.current = true;
+      setSubmoduleBusy(true);
+      void (async () => {
+        try {
+          const ok = await runMutation(
+            (path) => api.updateSubmodules(path, submodulePath, true, true),
+            submodulePath
+              ? `Updated submodule ${submodulePath}.`
+              : 'Updated all submodules.',
+          );
+          if (ok) {
+            const request = ++submoduleRequestRef.current;
+            const list = await loadSubmodules(originPath);
+            if (request === submoduleRequestRef.current) setSubmodules(list);
+          }
+        } finally {
+          submoduleBusyRef.current = false;
+          setSubmoduleBusy(false);
+        }
+      })();
+    },
+    [repoPath, runMutation, loadSubmodules],
+  );
+
   const handleRefresh = useCallback(() => {
     // Fetch the log after the snapshot refresh settles, so entries produced by
     // that refresh are visible instead of being missed by a parallel fetch.
     void refresh().finally(refreshCommandLogIfOpen);
-  }, [refresh, refreshCommandLogIfOpen]);
+    if (repoPath) void loadSubmodules(repoPath).then(setSubmodules);
+  }, [refresh, refreshCommandLogIfOpen, repoPath, loadSubmodules]);
 
   /** GIT-84: the Timeline menu passes an ancestor OID; the palette falls back
    *  to the currently selected commit or HEAD's first parent. */
@@ -2320,6 +2391,9 @@ export default function App() {
         case 'toggleCommandLog':
           toggleCommandLog();
           break;
+        case 'updateSubmodules':
+          handleUpdateSubmodules(null);
+          break;
         case 'openFullDiff':
           openWorkingDiff();
           break;
@@ -2391,6 +2465,7 @@ export default function App() {
       toggleLeftSidebar,
       toggleRightSidebar,
       toggleCommandLog,
+      handleUpdateSubmodules,
     ],
   );
 
@@ -2753,6 +2828,9 @@ export default function App() {
               onLockWorktree={handleLockWorktree}
               onUnlockWorktree={handleUnlockWorktree}
               onRemoveWorktree={handleRemoveWorktree}
+              submodules={submodules}
+              onUpdateSubmodules={handleUpdateSubmodules}
+              submoduleBusy={submoduleBusy}
               onManageRemotes={openRemoteManager}
               onSetUpstream={openSetUpstream}
               onUnsetUpstream={handleUnsetUpstream}

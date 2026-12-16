@@ -37,6 +37,7 @@ const sources = {
   remotes: read('git-core/src/remotes.rs'),
   diff: read('git-core/src/diff.rs'),
   conflicts: read('git-core/src/conflicts.rs'),
+  submodules: read('git-core/src/submodules.rs'),
   doc: read('docs/CONTRACT.md'),
 };
 
@@ -271,6 +272,13 @@ for (const [method, key] of [
   ['lock_worktree', 'reason'],
   ['unlock_worktree', 'worktreePath'],
   ['prune_worktrees', 'path'],
+  // GIT-95: submodule commands use flat camelCase keys on all three surfaces;
+  // submodulePath is nullable (null/omitted means update every submodule).
+  ['list_submodules', 'path'],
+  ['update_submodules', 'path'],
+  ['update_submodules', 'submodulePath'],
+  ['update_submodules', 'init'],
+  ['update_submodules', 'recursive'],
   // GIT-89: push options and remote-tag refspec inputs use flat camelCase keys
   // on all three surfaces; forceWithLease is the only exposed force mode.
   ['push_remote', 'options'],
@@ -418,6 +426,36 @@ for (const method of [
     !/blocking_with_clean\(/.test(sources.rpc.slice(rpcPos, rpcPos + 900))
   ) {
     fail(`${method}: git-rpc arm must use blocking_with_clean (GIT-77)`);
+  }
+}
+
+// GIT-95: updating submodules mutates their working trees, so BOTH hosts must
+// refresh WatcherState; listing is read-only and must not touch it.
+{
+  const tauriPos = sources.tauri.indexOf('pub async fn update_submodules(');
+  if (
+    tauriPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.tauri.slice(tauriPos, tauriPos + 900))
+  ) {
+    fail('update_submodules: Tauri command must use blocking_with_clean (GIT-95)');
+  }
+  const rpcPos = sources.rpc.indexOf('"update_submodules" =>');
+  if (
+    rpcPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.rpc.slice(rpcPos, rpcPos + 900))
+  ) {
+    fail('update_submodules: git-rpc arm must use blocking_with_clean (GIT-95)');
+  }
+  for (const [surface, source, methodName] of [
+    ['Tauri', sources.tauri, 'pub async fn list_submodules('],
+    ['git-rpc', sources.rpc, '"list_submodules" =>'],
+  ]) {
+    const at = source.indexOf(methodName);
+    // Keep the window inside this single small arm/function: the immediately
+    // following update_submodules arm legitimately uses blocking_with_clean.
+    if (at === -1 || /blocking_with_clean/.test(source.slice(at, at + 160))) {
+      fail(`${methodName}: ${surface} must not refresh WatcherState (GIT-95)`);
+    }
   }
 }
 
@@ -1329,6 +1367,41 @@ if (!/Remote management & fetch --prune \(GIT-90\)/.test(sources.doc) ||
     !/RemoteInfo/.test(sources.doc)) {
   fail('docs/CONTRACT.md must document remote management and RemoteInfo (GIT-90)');
 }
+// GIT-95: SubmoduleInfo crosses both hosts verbatim. The Rust struct lives in
+// submodules.rs (exported from lib.rs) and the TS mirror lives in types.ts.
+requireFields(
+  sources.types,
+  'export interface SubmoduleInfo {',
+  ['path', 'absPath', 'oid', 'shortOid', 'describe', 'status', 'url'],
+  'SubmoduleInfo (ui/src/types.ts)',
+);
+requireFields(
+  sources.submodules,
+  'pub struct SubmoduleInfo {',
+  [
+    'pub path',
+    'pub abs_path',
+    'pub oid',
+    'pub short_oid',
+    'pub describe',
+    'pub status',
+    'pub url',
+  ],
+  'SubmoduleInfo (git-core/src/submodules.rs)',
+);
+if (!hasCamelCaseSerde(sources.submodules, 'SubmoduleInfo')) {
+  fail('SubmoduleInfo (git-core/src/submodules.rs) must use #[serde(rename_all = "camelCase")]');
+}
+const submoduleStatusTs = sources.types.match(/export type SubmoduleStatus = [^;]+;/)?.[0] ?? '';
+for (const variant of ['clean', 'uninitialized', 'modified', 'conflicted']) {
+  if (!submoduleStatusTs.includes(`'${variant}'`)) {
+    fail(`SubmoduleStatus (ui/src/types.ts) is missing wire value '${variant}' (GIT-95)`);
+  }
+}
+if (!/Submodule status & update actions \(GIT-95\)/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document the GIT-95 submodule status/update contract');
+}
+
 if (problems.length > 0) {
   console.error('Contract parity FAILED:');
   for (const problem of problems) console.error(`  - ${problem}`);

@@ -141,6 +141,8 @@ pub fn run() {
             commands::lock_worktree,
             commands::unlock_worktree,
             commands::prune_worktrees,
+            commands::list_submodules,
+            commands::update_submodules,
             commands::get_command_log,
             commands::clear_command_log,
         ])

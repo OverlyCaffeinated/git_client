@@ -1,5 +1,5 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { RepoSnapshot, StashEntry, WorktreeInfo } from '../types';
+import type { RepoSnapshot, StashEntry, SubmoduleInfo, SubmoduleStatus, WorktreeInfo } from '../types';
 import { copyTextToClipboard } from '../clipboard';
 import { localBranchCopyName, remoteBranchCopyName } from './branchCopy';
 import {
@@ -20,6 +20,14 @@ import {
   stashMessage,
   stashTooltip,
 } from './stashes';
+import {
+  canOpenSubmodule,
+  filterSubmodules,
+  submoduleLabel,
+  submoduleStatusClass,
+  submoduleStatusLabel,
+  submoduleTooltip,
+} from './submodules';
 
 export interface SidebarProps {
   snapshot: RepoSnapshot;
@@ -48,6 +56,12 @@ export interface SidebarProps {
   onLockWorktree(path: string): void;
   onUnlockWorktree(path: string): void;
   onRemoveWorktree(path: string): void;
+  /** GIT-95: submodule list fetched by the host; empty for normal repos. */
+  submodules: SubmoduleInfo[];
+  /** `null` means update every submodule (init + recursive). */
+  onUpdateSubmodules(submodulePath: string | null): void;
+  /** Disable row and header actions while an update is in flight. */
+  submoduleBusy?: boolean;
   /** GIT-90: remote manager and local-branch upstream tracking. */
   onManageRemotes(): void;
   onSetUpstream(branch: string): void;
@@ -135,7 +149,7 @@ function matches(filter: string, ...values: (string | null | undefined)[]): bool
 const REF_WINDOW = 100;
 const AUTO_COLLAPSE_ABOVE = 100;
 
-type SectionKey = 'remotes' | 'local' | 'remote' | 'tags' | 'stashes' | 'worktrees';
+type SectionKey = 'remotes' | 'local' | 'remote' | 'tags' | 'stashes' | 'worktrees' | 'submodules';
 type SectionState = Record<SectionKey, boolean>;
 type SectionLimits = Record<SectionKey, number>;
 
@@ -146,6 +160,7 @@ const initialLimits = (): SectionLimits => ({
   tags: REF_WINDOW,
   stashes: REF_WINDOW,
   worktrees: REF_WINDOW,
+  submodules: REF_WINDOW,
 });
 
 function initialSections(snapshot: RepoSnapshot): SectionState {
@@ -162,6 +177,9 @@ function initialSections(snapshot: RepoSnapshot): SectionState {
       snapshot.worktrees?.length ?? 0,
       AUTO_COLLAPSE_ABOVE,
     ),
+    // The section is hidden entirely for repositories without submodules, so
+    // it can start open for the few repositories that do declare them.
+    submodules: true,
   };
 }
 
@@ -521,6 +539,62 @@ function WorktreeRow({ worktree, isOpen, selected, onSelect, onOpen, onMenu }: W
   );
 }
 
+interface SubmoduleRowProps {
+  submodule: SubmoduleInfo;
+  busy: boolean;
+  onUpdate(): void;
+  onOpen(path: string): void;
+}
+
+function SubmoduleRow({ submodule, busy, onUpdate, onOpen }: SubmoduleRowProps) {
+  const status = (submodule.status ?? 'clean') as SubmoduleStatus;
+  const canOpen = canOpenSubmodule(submodule);
+
+  return (
+    <div className="ref-row submodule-row" title={submoduleTooltip(submodule)}>
+      <span className="ref-icon" aria-hidden="true">◧</span>
+      <span className="ref-name">{submodule.path}</span>
+      <span className="ref-badge ref-badge--oid" title="Pinned commit">
+        {submoduleLabel(submodule)}
+      </span>
+      <span
+        className={`ref-badge submodule-status submodule-status--${submoduleStatusClass(status)}`}
+        title={`Submodule status: ${submoduleStatusLabel(status)}`}
+      >
+        {submoduleStatusLabel(status)}
+      </span>
+      <span className="row-actions">
+        <button
+          className="row-action"
+          type="button"
+          title={`Update ${submodule.path} (init & recursive)`}
+          aria-label={`Update submodule ${submodule.path}`}
+          disabled={busy}
+          onClick={(event) => {
+            event.stopPropagation();
+            onUpdate();
+          }}
+        >
+          ↻
+        </button>
+        <button
+          className="row-action"
+          type="button"
+          title={canOpen ? 'Open in new tab' : 'Initialize the submodule first'}
+          aria-label={`Open submodule ${submodule.path} in new tab`}
+          disabled={busy || !canOpen}
+          onClick={(event) => {
+            event.stopPropagation();
+            onOpen(submodule.absPath);
+          }}
+        >
+          ↗
+        </button>
+      </span>
+    </div>
+  );
+}
+
 interface StashRowProps {
   stash: StashEntry;
   selected: boolean;
@@ -620,6 +694,9 @@ export function Sidebar({
   onLockWorktree,
   onUnlockWorktree,
   onRemoveWorktree,
+  submodules,
+  onUpdateSubmodules,
+  submoduleBusy = false,
   onManageRemotes,
   onSetUpstream,
   onUnsetUpstream,
@@ -664,6 +741,7 @@ export function Sidebar({
     snapshot.tags,
     snapshot.stashes,
     snapshot.worktrees,
+    submodules,
   ]);
 
   useEffect(() => {
@@ -714,6 +792,10 @@ export function Sidebar({
     () => filterWorktrees(snapshot.worktrees ?? [], deferredFilter),
     [snapshot.worktrees, deferredFilter],
   );
+  const filteredSubmodules = useMemo(
+    () => filterSubmodules(submodules, deferredFilter),
+    [submodules, deferredFilter],
+  );
 
   // Memoize tree construction on the (filtered) ref arrays.
   const localTree = useMemo(() => buildLocalBranchTree(localBranches), [localBranches]);
@@ -725,7 +807,8 @@ export function Sidebar({
       filteredRemoteNames.length +
       tags.length +
       stashes.length +
-      worktrees.length >
+      worktrees.length +
+      filteredSubmodules.length >
     0;
   // A filter should reveal matching refs even in sections that start collapsed
   // (big remote/tag lists). Derive the open state so the user's saved section
@@ -1174,6 +1257,55 @@ export function Sidebar({
                   <ShowMore
                     remaining={stashes.length - limits.stashes}
                     onClick={() => setLimits((prev) => ({ ...prev, stashes: prev.stashes + REF_WINDOW }))}
+                  />
+                )}
+              </Section>
+            )}
+
+            {/* GIT-95: the section only exists for repositories that actually
+                declare submodules, so normal repos stay completely uncluttered. */}
+            {submodules.length > 0 && (
+              <Section
+                title="Submodules"
+                count={filteredSubmodules.length}
+                total={submodules.length}
+                open={sections.submodules || (hasFilter && filteredSubmodules.length > 0)}
+                onToggle={() => toggle('submodules')}
+                actions={
+                  <button
+                    className="section-action"
+                    type="button"
+                    title="Update all submodules (init & recursive)"
+                    aria-label="Update all submodules"
+                    aria-busy={submoduleBusy}
+                    disabled={submoduleBusy}
+                    onClick={() => onUpdateSubmodules(null)}
+                  >
+                    {submoduleBusy ? (
+                      <span className="submodule-spinner" aria-hidden="true" />
+                    ) : null}
+                    Update All
+                  </button>
+                }
+              >
+                {filteredSubmodules.length === 0 && !hasFilter && (
+                  <div className="sidebar-empty">No submodules yet</div>
+                )}
+                {filteredSubmodules.slice(0, limits.submodules).map((submodule) => (
+                  <SubmoduleRow
+                    key={submodule.path}
+                    submodule={submodule}
+                    busy={submoduleBusy}
+                    onUpdate={() => onUpdateSubmodules(submodule.path)}
+                    onOpen={onOpenWorktree}
+                  />
+                ))}
+                {filteredSubmodules.length > limits.submodules && (
+                  <ShowMore
+                    remaining={filteredSubmodules.length - limits.submodules}
+                    onClick={() =>
+                      setLimits((prev) => ({ ...prev, submodules: prev.submodules + REF_WINDOW }))
+                    }
                   />
                 )}
               </Section>

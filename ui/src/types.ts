@@ -280,6 +280,26 @@ export interface WorktreeInfo {
   isPrunable: boolean;
 }
 
+/** Status of one submodule relative to the superproject index (GIT-95). */
+export type SubmoduleStatus = 'clean' | 'uninitialized' | 'modified' | 'conflicted';
+
+/** One entry from `git submodule status --recursive` (GIT-95). */
+export interface SubmoduleInfo {
+  /** Repository-relative POSIX path. */
+  path: string;
+  /** Resolved absolute path, used by the "Open in New Tab" action. */
+  absPath: string;
+  /** Full pinned commit OID recorded by the superproject. */
+  oid: string;
+  /** Short (seven-character) OID for compact display. */
+  shortOid: string;
+  /** Git's `describe` suffix when available. */
+  describe: string | null;
+  status: SubmoduleStatus;
+  /** URL from `.gitmodules`, when declared. */
+  url: string | null;
+}
+
 /** One conflicted file for the GIT-83 resolver. Wire values are snake_case. */
 export type ConflictKind = 'content' | 'add_add' | 'modify_delete' | 'delete_modify' | 'binary';
 
