@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use tauri::State;
 
 use git_core::{
-    root_and_fingerprint, BlameResult, BranchDeleteInfo, BranchOptions, CommitOptions,
+    root_and_fingerprint, AddGitignoreResult, BlameResult, BranchDeleteInfo, BranchOptions, CommitOptions,
     CommitSummary, ConflictFileContent, ConflictResolution, CreateWorktreeOptions, DiffOptions,
     FileBlobContent, FileDiff, FileDiffSummary, FileHistoryPage, GitCommandLogEntry, GitError,
     GitErrorKind, GitRepo, HistoryOptions, HistoryPage, OperationOutcome, PatchTarget,
@@ -720,6 +720,23 @@ pub async fn unstage_all(path: String, state: State<'_, WatcherState>) -> Result
         r.unstage_all()?;
         let status = r.get_status()?;
         Ok((r.root().to_path_buf(), status))
+    })
+    .await
+}
+
+/// GIT-97: append one rule to the repository's `.gitignore`. This mutates the
+/// work tree (the ignored file leaves Untracked and `.gitignore` enters
+/// Modified), so the watcher baseline is refreshed like every other mutation.
+#[tauri::command]
+pub async fn add_to_gitignore(
+    path: String,
+    pattern: String,
+    state: State<'_, WatcherState>,
+) -> Result<AddGitignoreResult> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        let result = git_core::add_to_gitignore(r.root(), &pattern)?;
+        Ok((r.root().to_path_buf(), result))
     })
     .await
 }

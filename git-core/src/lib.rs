@@ -41,6 +41,8 @@ pub use model::*;
 // GIT-93: reflog reading is a free function (like file history/blame); the
 // camelCase `ReflogEntry` model is exported by `pub use model::*` above.
 pub use reflog::get_reflog;
+// GIT-97: add a rule to the repository's .gitignore. Free function like reflog.
+pub use staging::{add_to_gitignore, AddGitignoreResult};
 // GIT-89 / GIT-90 / GIT-91: remote management, pull strategy and push options.
 pub use remotes::{
     add_remote, fetch_repo, list_remotes, pull_repo, redact_credentials, remove_remote,
