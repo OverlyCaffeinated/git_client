@@ -127,6 +127,28 @@ fn resolve_commit(root: &Path, oid: &str, action: &str) -> Result<String> {
 /// A validated, canonical plan row: action + full OID + optional new message.
 type PlannedEntry = (RebaseAction, String, Option<String>);
 
+/// A contiguous `squash`/`fixup` run. Git opens the commit-message editor at
+/// most once for the whole run, and only if at least one line is a squash, so
+/// the message queue needs exactly one record for it (a `K` when blank).
+#[derive(Default)]
+struct SquashGroup {
+    has_squash: bool,
+    message: Option<String>,
+}
+
+/// Emit the single queue record for a finished squash/fixup run. A fixup-only
+/// run never invokes the editor, and a blank squash message keeps git's own
+/// composed template via an explicit `K` record.
+fn emit_squash_message(messages: &mut Vec<u8>, run: SquashGroup) {
+    if !run.has_squash {
+        return;
+    }
+    match run.message {
+        Some(message) => crate::editor_helper::encode_message(messages, &message),
+        None => crate::editor_helper::encode_keep(messages),
+    }
+}
+
 /// Generated todo and per-step commit messages. The `TempDir` owns every file
 /// involved, so an early return, conflict or panic can never leave orphans.
 struct RebasePayload {
@@ -141,19 +163,54 @@ impl RebasePayload {
             .map_err(GitError::io)?;
         let mut todo = String::new();
         let mut messages = Vec::new();
+        let mut run: Option<SquashGroup> = None;
         for (action, oid, new_message) in plan {
-            if *action == RebaseAction::Drop {
-                continue;
+            if matches!(action, RebaseAction::Squash | RebaseAction::Fixup) {
+                // Consecutive squash/fixup lines are one editor invocation.
+                // The last non-blank message in the run wins; a blank run is
+                // represented by an explicit Keep record below.
+                let group = run.get_or_insert_with(SquashGroup::default);
+                if *action == RebaseAction::Squash {
+                    group.has_squash = true;
+                }
+                if let Some(message) = new_message {
+                    if !message.trim().is_empty() {
+                        group.message = Some(message.clone());
+                    }
+                }
+            } else {
+                // Any other line ends the run; git finalises the combined
+                // commit (and calls the editor, if needed) before the next
+                // command is applied.
+                if let Some(group) = run.take() {
+                    emit_squash_message(&mut messages, group);
+                }
+                // An explicit `drop` line keeps git's `missingCommitsCheck`
+                // from rejecting a plan that intentionally removes commits.
+                if *action == RebaseAction::Drop {
+                    todo.push_str("drop ");
+                    todo.push_str(oid);
+                    todo.push('\n');
+                    continue;
+                }
             }
             todo.push_str(action.as_arg());
             todo.push(' ');
             todo.push_str(oid);
             todo.push('\n');
-            if action.edits_message() {
-                if let Some(message) = new_message {
-                    crate::editor_helper::encode_message(&mut messages, message);
+            if *action == RebaseAction::Reword {
+                match new_message {
+                    Some(message) if !message.trim().is_empty() => {
+                        crate::editor_helper::encode_message(&mut messages, message);
+                    }
+                    // Unreachable via the public API (reword messages are
+                    // validated), but keep the queue aligned if reused.
+                    _ => crate::editor_helper::encode_keep(&mut messages),
                 }
             }
+        }
+        if let Some(group) = run.take() {
+            emit_squash_message(&mut messages, group);
         }
         std::fs::write(dir.path().join("todo"), todo).map_err(GitError::io)?;
         std::fs::write(dir.path().join("messages"), messages).map_err(GitError::io)?;
@@ -178,6 +235,9 @@ impl RebasePayload {
             || literal.contains('\r')
             || literal.contains('$')
             || literal.contains('`')
+            // Backslashes are special inside POSIX double quotes; on Windows
+            // they were already replaced with forward slashes above.
+            || (cfg!(not(windows)) && literal.contains('\\'))
         {
             return Err(GitError::new(
                 GitErrorKind::Other,
@@ -385,6 +445,23 @@ impl GitRepo {
     ) -> Result<OperationOutcome> {
         let root = self.root();
         let onto = resolve_commit(root, onto_oid, "rebase onto")?;
+
+        // The planner caps the todo at MAX_REBASE_TODO_ITEMS. Refuse a larger
+        // range here too, so a direct RPC/Tauri caller cannot silently drop
+        // every commit past the cap. An unparsable count fails closed.
+        let range = format!("{onto}..HEAD");
+        let total: usize = run_git_text(root, ["rev-list", "--count", range.as_str(), "--"])?
+            .trim()
+            .parse()
+            .unwrap_or(usize::MAX);
+        if total > MAX_REBASE_TODO_ITEMS {
+            return Err(GitError::new(
+                GitErrorKind::Other,
+                format!(
+                    "This range has {total} commits; interactive rebase supports at most {MAX_REBASE_TODO_ITEMS}. Choose a more recent base so no commits are dropped."
+                ),
+            ));
+        }
 
         if self.current_operation()?.is_some() {
             return Err(GitError::new(

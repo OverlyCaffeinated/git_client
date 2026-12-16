@@ -83,15 +83,17 @@ export function validateRebasePlan(rows: readonly RebasePlanRow[]): string | nul
   return null;
 }
 
-/** Translate edited rows into the backend's flat, camelCase plan entries. */
+/**
+ * Translate edited rows into the backend's flat, camelCase plan entries.
+ * Dropped rows are sent as explicit `drop` entries (not omitted) so git's
+ * `rebase.missingCommitsCheck = error` cannot reject the generated todo.
+ */
 export function buildRebasePlan(rows: readonly RebasePlanRow[]): RebasePlanEntry[] {
-  return rows
-    .filter((row) => row.action !== 'drop')
-    .map((row) => ({
-      action: row.action,
-      oid: row.item.oid,
-      // Squash with no message keeps git's composed template; reword is
-      // guaranteed non-empty by validateRebasePlan before this is called.
-      newMessage: row.message.trim() ? row.message : null,
-    }));
+  return rows.map((row) => ({
+    action: row.action,
+    oid: row.item.oid,
+    // Squash with no message keeps git's composed template; reword is
+    // guaranteed non-empty by validateRebasePlan before this is called.
+    newMessage: row.message.trim() ? row.message : null,
+  }));
 }

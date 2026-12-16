@@ -1899,7 +1899,8 @@ body.is-resizing * {
   color: var(--amber);
   font-size: 11.5px;
 }
-.rebase-loading { padding: 24px 0; color: var(--text-muted); font-size: 12px; text-align: center; }
+.rebase-loading,
+.rebase-empty { padding: 24px 0; color: var(--text-muted); font-size: 12px; text-align: center; }
 .rebase-list {
   display: flex;
   flex-direction: column;

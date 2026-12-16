@@ -54,7 +54,7 @@ async function main(): Promise<void> {
   );
   const withAnchor = [
     ...droppedFirst,
-    { ...item('ccccccc333', 'third'), action: 'pick' as const, message: '' },
+    { item: item('ccccccc333', 'third'), action: 'pick' as const, message: '' },
   ];
   assert.equal(validateRebasePlan(setRowAction(withAnchor, 2, 'squash')), null);
   assert.match(
@@ -62,7 +62,7 @@ async function main(): Promise<void> {
     /at least one/i,
   );
 
-  // Reword needs a message; buildRebasePlan drops rows and keeps messages.
+  // Reword needs a message; buildRebasePlan keeps messages and sends explicit drops.
   const reword = setRowAction(rows, 0, 'reword');
   assert.match(validateRebasePlan(reword) ?? '', /new message/i);
   const withMessage: RebasePlanRow[] = reword.map((row, index) =>
@@ -71,11 +71,12 @@ async function main(): Promise<void> {
   assert.equal(validateRebasePlan(withMessage), null);
   const plan = buildRebasePlan([
     ...withMessage,
-    { ...item('ccccccc333', 'gone'), action: 'drop', message: '' },
+    { item: item('ccccccc333', 'gone'), action: 'drop', message: '' },
   ]);
   assert.deepEqual(plan, [
     { action: 'reword', oid: 'aaaaaaa111', newMessage: 'a better subject' },
     { action: 'pick', oid: 'bbbbbbb222', newMessage: null },
+    { action: 'drop', oid: 'ccccccc333', newMessage: null },
   ]);
 
   // The modal's two commands use the same camelCase params on this host too.

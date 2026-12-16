@@ -162,6 +162,115 @@ fn reword_and_squash_consume_messages_in_apply_order() {
 }
 
 #[test]
+fn squash_with_blank_message_keeps_template_and_reword_gets_its_own_message() {
+    use_helper_binary();
+    let fixture = Fixture::new("rebase-squash-blank-reword");
+    write_text(fixture.path(), "base.txt", "base\n");
+    let base = commit_all(fixture.path(), "base");
+    write_text(fixture.path(), "a.txt", "a\n");
+    let a = commit_all(fixture.path(), "A original");
+    write_text(fixture.path(), "b.txt", "b\n");
+    let b = commit_all(fixture.path(), "B original");
+    write_text(fixture.path(), "c.txt", "c\n");
+    let c = commit_all(fixture.path(), "C original");
+
+    let outcome = fixture
+        .repo
+        .run_interactive_rebase(
+            &base,
+            vec![
+                pick(&a),
+                RebasePlanEntry {
+                    action: RebaseAction::Squash,
+                    oid: b,
+                    new_message: None,
+                },
+                RebasePlanEntry {
+                    action: RebaseAction::Reword,
+                    oid: c,
+                    new_message: Some("C rewritten".into()),
+                },
+            ],
+        )
+        .expect("squash + reword must complete");
+    assert!(
+        matches!(outcome, OperationOutcome::Completed { .. }),
+        "outcome: {outcome:?}"
+    );
+    assert_eq!(head_message(fixture.path()), "C rewritten");
+    assert_eq!(
+        git_text(fixture.path(), &["rev-list", "--count", &format!("{base}..HEAD")]),
+        "2"
+    );
+    let first = git_text(fixture.path(), &["log", "-1", "--format=%B", "HEAD~1"]);
+    assert!(
+        first.contains("A original") && first.contains("B original"),
+        "the blank squash must keep git's composed message: {first}"
+    );
+    assert!(!first.contains("C rewritten"));
+    assert_eq!(fixture.repo.current_operation().unwrap(), None);
+}
+
+#[test]
+fn consecutive_squashes_are_one_editor_step_and_reword_keeps_its_message() {
+    use_helper_binary();
+    let fixture = Fixture::new("rebase-consecutive-squashes");
+    write_text(fixture.path(), "base.txt", "base\n");
+    let base = commit_all(fixture.path(), "base");
+    write_text(fixture.path(), "a.txt", "a\n");
+    let a = commit_all(fixture.path(), "A original");
+    write_text(fixture.path(), "b.txt", "b\n");
+    let b = commit_all(fixture.path(), "B original");
+    write_text(fixture.path(), "c.txt", "c\n");
+    let c = commit_all(fixture.path(), "C original");
+    write_text(fixture.path(), "d.txt", "d\n");
+    let d = commit_all(fixture.path(), "D original");
+
+    let outcome = fixture
+        .repo
+        .run_interactive_rebase(
+            &base,
+            vec![
+                pick(&a),
+                RebasePlanEntry {
+                    action: RebaseAction::Squash,
+                    oid: b,
+                    new_message: None,
+                },
+                RebasePlanEntry {
+                    action: RebaseAction::Squash,
+                    oid: c,
+                    new_message: None,
+                },
+                RebasePlanEntry {
+                    action: RebaseAction::Reword,
+                    oid: d,
+                    new_message: Some("D rewritten".into()),
+                },
+            ],
+        )
+        .expect("two squashes + reword must complete");
+    assert!(
+        matches!(outcome, OperationOutcome::Completed { .. }),
+        "outcome: {outcome:?}"
+    );
+    assert_eq!(head_message(fixture.path()), "D rewritten");
+    assert_eq!(
+        git_text(fixture.path(), &["rev-list", "--count", &format!("{base}..HEAD")]),
+        "2"
+    );
+    let first = git_text(fixture.path(), &["log", "-1", "--format=%B", "HEAD~1"]);
+    assert!(
+        first.contains("A original")
+            && first.contains("B original")
+            && first.contains("C original"),
+        "both squashes must fold into the first commit: {first}"
+    );
+    assert!(!first.contains("D rewritten"));
+    assert_eq!(fixture.repo.current_operation().unwrap(), None);
+}
+
+#[test]
 fn fixup_and_drop_change_commit_count_and_tree() {
     use_helper_binary();
     let fixture = Fixture::new("rebase-fixup-drop");
@@ -173,6 +282,11 @@ fn fixup_and_drop_change_commit_count_and_tree() {
     let drop = commit_all(fixture.path(), "drop me");
     write_text(fixture.path(), "fix.txt", "folded in\n");
     let fix = commit_all(fixture.path(), "fixup target");
+    // An explicit `drop` line must survive git's strict missing-commit check.
+    git(
+        fixture.path(),
+        &["config", "rebase.missingCommitsCheck", "error"],
+    );
 
     let outcome = fixture
         .repo
@@ -248,6 +362,15 @@ fn todo_is_capped_and_flagged_as_truncated() {
     assert_eq!(todo.total, 201);
     assert_eq!(todo.items.len(), 200);
     assert_eq!(todo.items[0].summary, "change 0");
+
+    // A direct caller must not be able to start a truncated range: the plan
+    // would silently drop the 201st commit.
+    let err = fixture
+        .repo
+        .run_interactive_rebase(&base, vec![pick(&todo.items[0].oid)])
+        .expect_err("a truncated range must be refused by run_interactive_rebase");
+    assert!(err.message.contains("200"), "unexpected error: {}", err.message);
+    assert_eq!(fixture.repo.current_operation().unwrap(), None);
 }
 
 #[test]

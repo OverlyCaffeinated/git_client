@@ -9,8 +9,10 @@
 //!   generated todo file over git's `git-rebase-todo`.
 //! * `GIT_EDITOR` runs the program with `--message` → it consumes the next
 //!   message from a length-prefixed queue and writes it to the commit-message
-//!   file git handed us (reword/squash with a supplied message). With no queued
-//!   message the file is left untouched, which keeps git's own template.
+//!   file git handed us (reword/squash with a supplied message). A `K` record
+//!   explicitly means "keep git's template", so a blank squash message cannot
+//!   shift a later reword's message onto it. Each record corresponds to one
+//!   real `GIT_EDITOR` invocation (a contiguous squash/fixup run counts once).
 //!
 //! In the shipped apps the program is the app executable itself: each host
 //! calls [`maybe_run`] at the very top of `main`, before any GUI/daemon
@@ -108,6 +110,22 @@ fn write_next_message(payload: &Path, target: &Path) -> Result<(), String> {
             + offset;
         let header = std::str::from_utf8(&bytes[offset..header_end])
             .map_err(|err| format!("malformed message queue header: {err}"))?;
+
+        // `K` is an explicit "keep git's composed message" record. Git still
+        // opens the message editor for a squash run whose message was left
+        // blank, so the queue must contain a record for it — otherwise later
+        // reword messages would be consumed one step too early.
+        if header == "K" {
+            if index == current {
+                fs::write(&index_path, (current + 1).to_string())
+                    .map_err(|err| format!("could not advance the message queue: {err}"))?;
+                return Ok(());
+            }
+            offset = header_end + 1;
+            index += 1;
+            continue;
+        }
+
         let length = usize::from_str_radix(header, 16)
             .map_err(|err| format!("malformed message queue length: {err}"))?;
         let body_start = header_end + 1;
@@ -141,6 +159,12 @@ pub(crate) fn encode_message(into: &mut Vec<u8>, message: &str) {
     into.push(b'\n');
 }
 
+/// Encode one "keep git's default template" record. Unlike `W` records this
+/// has no body; the header's newline is also the record separator.
+pub(crate) fn encode_keep(into: &mut Vec<u8>) {
+    into.extend_from_slice(b"K\n");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,5 +193,31 @@ mod tests {
             offset = start + len + 1;
         }
         assert_eq!(decoded, ["first\n\nbody", " Zweite Zeile ✓ "]);
+    }
+
+    #[test]
+    fn keep_records_advance_the_queue_without_touching_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = dir.path();
+        let mut queue = Vec::new();
+        encode_keep(&mut queue);
+        encode_message(&mut queue, "reword subject");
+        fs::write(payload.join("messages"), &queue).unwrap();
+        fs::write(payload.join("message-index"), "0").unwrap();
+        let target = payload.join("commit-message");
+        fs::write(&target, "git's composed squash message\n").unwrap();
+
+        // The squash with a blank message keeps git's template but still
+        // consumes a queue slot; the following reword gets its own message.
+        write_next_message(payload, &target).unwrap();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "git's composed squash message\n"
+        );
+        assert_eq!(fs::read_to_string(payload.join("message-index")).unwrap(), "1");
+
+        write_next_message(payload, &target).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "reword subject");
+        assert_eq!(fs::read_to_string(payload.join("message-index")).unwrap(), "2");
     }
 }

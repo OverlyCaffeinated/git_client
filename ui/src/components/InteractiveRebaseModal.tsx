@@ -79,12 +79,33 @@ export function InteractiveRebaseModal({
     };
   }, [path, ontoOid]);
 
+  // App's global Escape handler is on window; block it in the capture phase
+  // while a rebase is running so the dialog cannot be dismissed mid-flight.
+  useEffect(() => {
+    if (!busy) return;
+    const blockEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    };
+    window.addEventListener('keydown', blockEscape, true);
+    return () => window.removeEventListener('keydown', blockEscape, true);
+  }, [busy]);
+
   const handleBackdrop = (event: ReactMouseEvent<HTMLDivElement>) => {
     if (event.target === event.currentTarget && !busy) onClose();
   };
 
+  /** Every local edit clears stale validation/drop-confirmation banners. */
+  const applyRowEdit = (next: RebasePlanRow[]) => {
+    setRows(next);
+    setError(null);
+    setConfirmDrop(false);
+  };
+
   const handleStart = () => {
-    if (busy || loading) return;
+    if (busy || loading || truncated) return;
     const validation = validateRebasePlan(rows);
     if (validation) {
       setConfirmDrop(false);
@@ -124,13 +145,17 @@ export function InteractiveRebaseModal({
         </p>
         {truncated && (
           <p className="rebase-truncated" role="status">
-            Showing the first {rows.length} of {total} commits. Choose a more recent base to
-            include the rest.
+            Showing the first {rows.length} of {total} commits. Starting a rebase is disabled
+            until you choose a more recent base that includes the rest.
           </p>
         )}
 
         {loading ? (
           <p className="rebase-loading">Loading commits…</p>
+        ) : rows.length === 0 ? (
+          <p className="rebase-empty" role="status">
+            There are no commits after this base to rebase. Choose an earlier commit.
+          </p>
         ) : (
           <div className="rebase-list" role="list" aria-label="Rebase todo">
             {rows.map((row, index) => (
@@ -142,7 +167,7 @@ export function InteractiveRebaseModal({
                     aria-label={`Move ${row.item.shortOid} earlier`}
                     title="Move earlier (apply before the previous commit)"
                     disabled={index === 0 || busy}
-                    onClick={() => setRows(reorderRows(rows, index, index - 1))}
+                    onClick={() => applyRowEdit(reorderRows(rows, index, index - 1))}
                   >
                     ↑
                   </button>
@@ -152,7 +177,7 @@ export function InteractiveRebaseModal({
                     aria-label={`Move ${row.item.shortOid} later`}
                     title="Move later (apply after the next commit)"
                     disabled={index === rows.length - 1 || busy}
-                    onClick={() => setRows(reorderRows(rows, index, index + 1))}
+                    onClick={() => applyRowEdit(reorderRows(rows, index, index + 1))}
                   >
                     ↓
                   </button>
@@ -175,7 +200,7 @@ export function InteractiveRebaseModal({
                         title={ACTION_HINTS[row.action]}
                         disabled={busy}
                         onChange={(event) =>
-                          setRows(setRowAction(rows, index, event.target.value as RebaseAction))
+                          applyRowEdit(setRowAction(rows, index, event.target.value as RebaseAction))
                         }
                       >
                         {REBASE_ACTIONS.map((action) => (
@@ -197,7 +222,9 @@ export function InteractiveRebaseModal({
                               ? 'Enter the replacement commit message'
                               : 'Leave blank to keep git’s combined message'
                           }
-                          onChange={(event) => setRows(setRowMessage(rows, index, event.target.value))}
+                          onChange={(event) =>
+                            applyRowEdit(setRowMessage(rows, index, event.target.value))
+                          }
                         />
                       </label>
                     )}
@@ -233,7 +260,7 @@ export function InteractiveRebaseModal({
             type="button"
             className="btn btn--primary"
             onClick={handleStart}
-            disabled={loading || busy || rows.length === 0}
+            disabled={loading || busy || truncated || rows.length === 0}
           >
             {busy ? 'Rebasing…' : 'Start Rebase'}
           </button>
