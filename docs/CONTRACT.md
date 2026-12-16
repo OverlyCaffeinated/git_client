@@ -530,7 +530,8 @@ export const getSnapshot = (path: string): Promise<RepoSnapshot> =>
   invoke('get_snapshot', { path });
 ```
 Also export `openRepository`, `validatePath`, `getCommitDiff`,
-`getCommitFiles`, `getCommitFileDiff`, `getWorkingDiff`, `getWorkingFileDiff`,
+`getCommitFiles`, `getCommitFileDiff`, `getFileHistory`, `getFileDiffAtCommit`,
+`getWorkingDiff`, `getWorkingFileDiff`,
 `getHistoryPage`, `getCommitDetail`, `getBranchDeleteInfo`,
 `checkoutBranch`, `createBranch`, `deleteBranch`, `mergeBranch`, `rebaseBranch`,
 `renameBranch`, `continueOperation`, `abortOperation`, `stageFiles`,
@@ -731,7 +732,7 @@ spec: no `jsonrpc` version field, no `error.code`/`error.message` object, no
 notifications, and no batch requests. See `docs/adr/0002-dual-host-vscode.md`
 for the decision and rationale.
 
-### Command registry (all 51, names and params from `ui/src/api.ts`)
+### Command registry (all 53, names and params from `ui/src/api.ts`)
 
 | `method` | JS export (`ui/src/api.ts`) | `params` keys (camelCase) | `result` |
 | --- | --- | --- | --- |
@@ -744,6 +745,8 @@ for the decision and rationale.
 | `get_file_content_at_rev` | `getFileContentAtRev` | `path`, `rev`, `filePath` | `FileBlobContent` |
 | `get_commit_files` | `getCommitFiles` | `path`, `hash` | `FileDiffSummary[]` |
 | `get_commit_file_diff` | `getCommitFileDiff` | `path`, `hash`, `filePath`, `oldPath`, `options` (optional) | `FileDiff \| null` |
+| `get_file_history` | `getFileHistory` | `path`, `filePath`, `maxCount`, `skip` | `FileHistoryPage` |
+| `get_file_diff_at_commit` | `getFileDiffAtCommit` | `path`, `oid`, `filePath` | `FileDiff` |
 | `get_compare_files` | `getCompareFiles` | `path`, `base`, `target`, `threeDot` | `FileDiffSummary[]` |
 | `get_compare_file_diff` | `getCompareFileDiff` | `path`, `base`, `target`, `threeDot`, `filePath`, `oldPath`, `options` (optional) | `FileDiff \| null` |
 | `get_compare_diff` | `getCompareDiff` | `path`, `base`, `target`, `threeDot`, `options` (optional) | `FileDiff[]` |
@@ -848,6 +851,62 @@ interface FileDiffSummary {
   additions: number;
   deletions: number;
   isBinary: boolean;
+}
+```
+
+### Per-file history (GIT-86)
+
+Two read-only commands add a dedicated file-history viewer. Both are implemented
+in `git-core/src/history.rs` (free functions re-exported from `lib.rs`) and
+wired identically through the Tauri command list and the `git-rpc` dispatcher:
+
+```ts
+getFileHistory(path, filePath, maxCount?, skip?): Promise<FileHistoryPage>
+getFileDiffAtCommit(path, oid, filePath): Promise<FileDiff>
+```
+
+`getFileHistory` runs
+`git --literal-pathspecs log --follow --name-status -z --max-count=<limit+1>
+--skip=<skip> -- <file_path>` and parses the NUL-delimited name-status records.
+The `filePath` is validated as a repo-relative path (no `..`, no leading `-`,
+no NUL, no `.git` component), backslashes are normalized to `/`, and the global
+`--literal-pathspecs` plus the `--` separator keep spaces, tabs, quotes and glob
+characters literal. `%x1e`/`%x1f` bracket the commit metadata so a multi-word
+subject cannot shift the following fields. One extra record answers `hasMore`
+without a second walk; `maxCount` defaults to 50 and is clamped to 1..=5000.
+
+Each `FileHistoryEntry` is camelCase (`oid`, `shortOid`, `summary`, `authorName`,
+`authorEmail`, `timestamp` in milliseconds, `status` as `A`/`M`/`D`/`R`/`C`/`T`,
+`pathAtCommit`, `previousPath`). `pathAtCommit` is the path the file had *at that
+commit*: for a `git mv old.ts new.ts`, the rename entry has `pathAtCommit:
+"new.ts"` and `previousPath: "old.ts"`, while older commits report
+`pathAtCommit: "old.ts"`. The UI therefore fetches the patch with the path that
+was current at the selected commit.
+
+`getFileDiffAtCommit` verifies `oid` with
+`git rev-parse --verify --end-of-options <oid>^{commit}`, validates `filePath`,
+then runs `git show --format= --patch -M --root -- <file_path>` (with
+`-c core.quotePath=false`, `--literal-pathspecs`, `--no-color` and
+`--no-ext-diff`). `--root` includes root commits and the shared unified-diff
+parser builds the same `FileDiff` model used by every other diff endpoint. An
+untracked file yields an empty `FileHistoryPage` rather than an error, and the UI
+shows “No commit history for this file yet”.
+
+```ts
+interface FileHistoryEntry {
+  oid: string;
+  shortOid: string;
+  summary: string;
+  authorName: string;
+  authorEmail: string;
+  timestamp: number;
+  status: 'A' | 'M' | 'D' | 'R' | 'C' | 'T' | 'U';
+  pathAtCommit: string;
+  previousPath: string | null;
+}
+interface FileHistoryPage {
+  entries: FileHistoryEntry[];
+  hasMore: boolean;
 }
 ```
 

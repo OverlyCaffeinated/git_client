@@ -14,6 +14,8 @@ export interface InspectorProps {
     selectedPath: string | null,
     files: FileDiffSummary[],
   ) => void;
+  /** GIT-86: open the file-history viewer for one changed-file row. */
+  onFileHistory?: (filePath: string) => void;
 }
 
 /* Semantic tokens with the dark desktop palette as fallbacks: in a VS Code
@@ -96,7 +98,7 @@ function placeholderFile(summary: FileDiffSummary): FileDiff {
  * only the selected file's patch is fetched, and cached by `${hash}:${path}`.
  */
 export const Inspector = (props: InspectorProps): React.ReactElement => {
-  const { snapshot, hash, onSelect, onExpandDiff } = props;
+  const { snapshot, hash, onSelect, onExpandDiff, onFileHistory } = props;
 
   const commit = React.useMemo(
     () => (hash ? (snapshot?.commits ?? []).find((entry) => entry.hash === hash) ?? null : null),
@@ -591,61 +593,88 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
                   : file.path;
               const active = selectedFile === file.path;
               return (
-                <button
+                <div
                   key={`${file.path}:${index}`}
-                  type="button"
-                  onClick={() => handleFileClick(file)}
-                  title={pathLabel}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 8,
-                    width: '100%',
-                    textAlign: 'left',
-                    background: active ? 'var(--row-selected-bg, rgba(88, 166, 255, 0.12))' : 'transparent',
-                    color: 'var(--text, #c9d1d9)',
-                    border: '1px solid transparent',
-                    borderRadius: 4,
-                    padding: '4px 6px',
-                    cursor: 'pointer',
-                  }}
+                  className="inspector-file-row"
+                  style={{ display: 'flex', alignItems: 'center', gap: 4 }}
                 >
-                  <span
+                  <button
+                    type="button"
+                    onClick={() => handleFileClick(file)}
+                    title={pathLabel}
                     style={{
-                      flex: '0 0 18px',
-                      width: 18,
-                      height: 18,
-                      display: 'inline-flex',
+                      display: 'flex',
                       alignItems: 'center',
-                      justifyContent: 'center',
-                      borderRadius: 4,
-                      background: color.background,
-                      color: color.text,
-                      fontFamily: 'var(--font-mono, monospace)',
-                      fontWeight: 700,
-                      fontSize: 11,
-                    }}
-                  >
-                    {badge}
-                  </span>
-                  <span
-                    style={{
+                      gap: 8,
                       flex: '1 1 auto',
                       minWidth: 0,
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                      fontFamily: 'var(--font-mono, monospace)',
-                      fontSize: 11,
+                      textAlign: 'left',
+                      background: active ? 'var(--row-selected-bg, rgba(88, 166, 255, 0.12))' : 'transparent',
+                      color: 'var(--text, #c9d1d9)',
+                      border: '1px solid transparent',
+                      borderRadius: 4,
+                      padding: '4px 6px',
+                      cursor: 'pointer',
                     }}
                   >
-                    {pathLabel}
-                  </span>
-                  <span style={{ fontFamily: 'var(--font-mono, monospace)', fontSize: 11, whiteSpace: 'nowrap' }}>
-                    <span style={{ color: 'var(--green, #7ee787)' }}>+{file.additions}</span>{' '}
-                    <span style={{ color: 'var(--red, #ff7b72)' }}>−{file.deletions}</span>
-                  </span>
-                </button>
+                    <span
+                      style={{
+                        flex: '0 0 18px',
+                        width: 18,
+                        height: 18,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        borderRadius: 4,
+                        background: color.background,
+                        color: color.text,
+                        fontFamily: 'var(--font-mono, monospace)',
+                        fontWeight: 700,
+                        fontSize: 11,
+                      }}
+                    >
+                      {badge}
+                    </span>
+                    <span
+                      style={{
+                        flex: '1 1 auto',
+                        minWidth: 0,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                        fontFamily: 'var(--font-mono, monospace)',
+                        fontSize: 11,
+                      }}
+                    >
+                      {pathLabel}
+                    </span>
+                    <span style={{ fontFamily: 'var(--font-mono, monospace)', fontSize: 11, whiteSpace: 'nowrap' }}>
+                      <span style={{ color: 'var(--green, #7ee787)' }}>+{file.additions}</span>{' '}
+                      <span style={{ color: 'var(--red, #ff7b72)' }}>−{file.deletions}</span>
+                    </span>
+                  </button>
+                  {onFileHistory && (
+                    <button
+                      type="button"
+                      className="inspector-file-history"
+                      aria-label={`File history for ${file.path}`}
+                      title="Show this file's commit history"
+                      onClick={() => onFileHistory(file.path)}
+                      style={{
+                        flex: '0 0 auto',
+                        background: 'var(--button-bg, #21262d)',
+                        color: 'var(--text, #c9d1d9)',
+                        border: '1px solid var(--border, #30363d)',
+                        borderRadius: 4,
+                        padding: '2px 6px',
+                        fontSize: 10,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      History
+                    </button>
+                  )}
+                </div>
               );
             })}
           </div>

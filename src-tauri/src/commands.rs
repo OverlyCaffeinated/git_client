@@ -12,9 +12,10 @@ use tauri::State;
 use git_core::{
     root_and_fingerprint, BranchDeleteInfo, BranchOptions, CommitOptions, CommitSummary,
     ConflictFileContent, ConflictResolution, CreateWorktreeOptions, DiffOptions, FileBlobContent,
-    FileDiff, FileDiffSummary, GitError, GitErrorKind, GitRepo, HistoryOptions, HistoryPage,
-    OperationOutcome, PatchTarget, RebasePlanEntry, RebaseTodo, RepoSnapshot, RepoValidation,
-    RepoWatcher, ResetMode, Result, SnapshotOptions, WatcherState, WorkingTreeStatus,
+    FileDiff, FileDiffSummary, FileHistoryPage, GitError, GitErrorKind, GitRepo, HistoryOptions,
+    HistoryPage, OperationOutcome, PatchTarget, RebasePlanEntry, RebaseTodo, RepoSnapshot,
+    RepoValidation, RepoWatcher, ResetMode, Result, SnapshotOptions, WatcherState,
+    WorkingTreeStatus,
 };
 
 fn repo(path: &str) -> Result<GitRepo> {
@@ -212,6 +213,29 @@ pub async fn get_commit_file_diff(
         repo(&path)?.commit_file_diff_with_options(&hash, &file_path, old_path.as_deref(), &options)
     })
     .await
+}
+
+// GIT-86: per-file history. Both reads are pure, so no watcher baseline is taken.
+
+/// One page of `git log --follow` for a single file (renames included).
+#[tauri::command]
+pub async fn get_file_history(
+    path: String,
+    file_path: String,
+    max_count: Option<usize>,
+    skip: Option<usize>,
+) -> Result<FileHistoryPage> {
+    blocking(move || git_core::get_file_history(Path::new(&path), &file_path, max_count, skip)).await
+}
+
+/// The patch of one file at the given historical commit.
+#[tauri::command]
+pub async fn get_file_diff_at_commit(
+    path: String,
+    oid: String,
+    file_path: String,
+) -> Result<FileDiff> {
+    blocking(move || git_core::get_file_diff_at_commit(Path::new(&path), &oid, &file_path)).await
 }
 
 // --- GIT-75: compare two commits/branches (same lazy pattern as GIT-64) -----

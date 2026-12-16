@@ -28,6 +28,8 @@ pub use conflicts::{get_conflict_file, resolve_conflict_file, ConflictFileConten
 pub use diff::{get_file_content_at_rev, DiffOptions, FileBlobContent};
 pub use editor_helper::{maybe_run as maybe_run_editor_helper, run_editor_helper};
 pub use error::{GitError, GitErrorKind, Result};
+// GIT-86: per-file history commands (free-function form, like conflict reading).
+pub use history::{get_file_diff_at_commit, get_file_history};
 pub use model::*;
 pub use watcher::{root_and_fingerprint, RepoWatcher, WatcherState};
 

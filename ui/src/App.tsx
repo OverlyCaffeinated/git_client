@@ -65,6 +65,7 @@ import { ResetDialog } from './components/ResetDialog';
 import { SquashCommitsDialog } from './components/SquashCommitsDialog';
 import { squashRange } from './components/commitMenu';
 import { FullDiffModal, type FullDiffSource } from './components/FullDiffModal';
+import { FileHistoryModal } from './components/FileHistoryModal';
 import { CommandPalette } from './components/CommandPalette';
 import { InteractiveRebaseModal } from './components/InteractiveRebaseModal';
 import { buildCommands, type PaletteAction } from './components/paletteCore';
@@ -418,6 +419,9 @@ export default function App() {
   const [fullDiffLoading, setFullDiffLoading] = useState(false);
   const [fullDiffInitialPath, setFullDiffInitialPath] = useState<string | null>(null);
   const fullDiffRequestRef = useRef(0);
+  // GIT-86: the file-history viewer is scoped to the tab/repo it was opened
+  // from so a tab switch cannot show one repository's path in another's tree.
+  const [fileHistory, setFileHistory] = useState<{ path: string; filePath: string } | null>(null);
   // Commit progress and the synchronous double-submit guard are per tab so a
   // slow hook in one tab cannot be reset by switching to another tab.
   const [committingTabs, setCommittingTabs] = useState<Record<string, boolean>>({});
@@ -666,6 +670,7 @@ export default function App() {
     setFullDiffFiles([]);
     setFullDiffLoading(false);
     setFullDiffInitialPath(null);
+    setFileHistory(null);
   }, [activeTabId, repoPath]);
 
   useEffect(() => {
@@ -1712,6 +1717,29 @@ export default function App() {
     setFullDiffLoading(false);
   }, []);
 
+  /** GIT-86: open the file-history viewer from any changed-file entry point. */
+  const openFileHistory = useCallback(
+    (filePath: string) => {
+      if (!repoPath || !filePath) return;
+      setFileHistory({ path: repoPath, filePath });
+    },
+    [repoPath],
+  );
+
+  const closeFileHistory = useCallback(() => setFileHistory(null), []);
+
+  /** Selecting a historical commit closes the modal and reveals it in the Timeline. */
+  const jumpToFileHistoryCommit = useCallback(
+    (oid: string) => {
+      // FileHistoryModal can be opened from FullDiffModal; close both so the
+      // Timeline and Inspector are not left covered by the full-diff overlay.
+      closeFullDiff();
+      setFileHistory(null);
+      handleSelect(oid);
+    },
+    [closeFullDiff, handleSelect],
+  );
+
   const moveSelection = useCallback(
     (delta: number) => {
       const commits = snapshot?.commits ?? [];
@@ -1872,7 +1900,9 @@ export default function App() {
   // Escape is handled globally (not just on .modal-card) so it closes the
   // active dialog/overlay even when focus is on static text or document.body.
   const handleEscape = useCallback(() => {
-    if (resolverPaths !== null) {
+    if (fileHistory !== null) {
+      closeFileHistory();
+    } else if (resolverPaths !== null) {
       // The modal traps Escape itself (with unsaved-edit confirmation); this
       // branch is a fallback for focus outside the dialog.
       setResolverPaths(null);
@@ -1920,6 +1950,8 @@ export default function App() {
       setShortcutsOpen(false);
     }
   }, [
+    fileHistory,
+    closeFileHistory,
     resolverPaths,
     paletteOpen,
     interactiveRebase,
@@ -1948,6 +1980,7 @@ export default function App() {
   // Background shortcuts must not fire behind an open modal or shortcuts overlay.
   // Esc stays active via handleEscape so the dialog can always be dismissed.
   const modalsOpen =
+    fileHistory !== null ||
     resolverPaths !== null ||
     paletteOpen ||
     !!interactiveRebase ||
@@ -2271,6 +2304,7 @@ export default function App() {
                   hash={selectedHash}
                   onSelect={handleSelect}
                   onExpandDiff={openCommitDiff}
+                  onFileHistory={openFileHistory}
                 />
               ) : (
                 <div className="changes-stack">
@@ -2299,6 +2333,7 @@ export default function App() {
                     onResolve={openResolver}
                     onUseOurs={(path) => resolveQuick(path, { mode: 'ours' })}
                     onUseTheirs={(path) => resolveQuick(path, { mode: 'theirs' })}
+                    onFileHistory={openFileHistory}
                   />
                   <CommitComposer
                     key={`${activeTabId}:${repoPath ?? ''}`}
@@ -2394,9 +2429,21 @@ export default function App() {
           initialPath={fullDiffInitialPath}
           source={fullDiffSource}
           onCompareChange={openCompare}
+          onFileHistory={openFileHistory}
           onApplyPatch={handleApplyPatch}
           reloadToken={patchRevision}
           onClose={closeFullDiff}
+        />
+      )}
+
+      {fileHistory && (
+        <FileHistoryModal
+          key={`${fileHistory.path}:${fileHistory.filePath}`}
+          open
+          repoPath={fileHistory.path}
+          filePath={fileHistory.filePath}
+          onClose={closeFileHistory}
+          onJumpToCommit={jumpToFileHistoryCommit}
         />
       )}
 

@@ -226,6 +226,12 @@ for (const [method, key] of [
   ['get_commit_files', 'hash'],
   ['get_commit_file_diff', 'filePath'],
   ['get_commit_file_diff', 'oldPath'],
+  // GIT-86: per-file history uses flat camelCase params on all three surfaces.
+  ['get_file_history', 'filePath'],
+  ['get_file_history', 'maxCount'],
+  ['get_file_history', 'skip'],
+  ['get_file_diff_at_commit', 'oid'],
+  ['get_file_diff_at_commit', 'filePath'],
   // GIT-75: both comparison revisions, the three-dot flag and the optional
   // old path (for renames) must use identical camelCase keys on all hosts.
   ['get_compare_files', 'base'],
@@ -923,6 +929,50 @@ for (const variant of ['Completed', 'StoppedForEdit', 'Conflicts']) {
 }
 if (!/RepoSnapshot\.operation|GIT-84/.test(sources.doc) || !/Interactive rebase \(GIT-84\)/.test(sources.doc)) {
   fail('docs/CONTRACT.md must document the GIT-84 interactive rebase contract');
+}
+
+// GIT-86: the per-file history page/entry models cross both hosts verbatim.
+requireFields(
+  sources.types,
+  'export interface FileHistoryEntry {',
+  ['oid', 'shortOid', 'summary', 'authorName', 'authorEmail', 'timestamp', 'status', 'pathAtCommit', 'previousPath'],
+  'FileHistoryEntry (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct FileHistoryEntry {',
+  [
+    'pub oid',
+    'pub short_oid',
+    'pub summary',
+    'pub author_name',
+    'pub author_email',
+    'pub timestamp',
+    'pub status',
+    'pub path_at_commit',
+    'pub previous_path',
+  ],
+  'FileHistoryEntry (git-core/src/model.rs)',
+);
+requireFields(
+  sources.types,
+  'export interface FileHistoryPage {',
+  ['entries', 'hasMore'],
+  'FileHistoryPage (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct FileHistoryPage {',
+  ['pub entries', 'pub has_more'],
+  'FileHistoryPage (git-core/src/model.rs)',
+);
+for (const structName of ['FileHistoryEntry', 'FileHistoryPage']) {
+  if (!hasCamelCaseSerde(sources.model, structName)) {
+    fail(`${structName} (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]`);
+  }
+}
+if (!/Per-file history \(GIT-86\)/.test(sources.doc) || !/FileHistoryPage/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document the GIT-86 per-file history contract');
 }
 
 if (problems.length > 0) {

@@ -62,6 +62,8 @@ export interface FullDiffModalProps {
     targetLabel: string,
     threeDot: boolean,
   ): void;
+  /** GIT-86: open the file-history viewer for the currently selected file. */
+  onFileHistory?: (filePath: string) => void;
   /** GIT-70: working-tree patches are applied by App, which owns the RPC. */
   onApplyPatch?: (request: PatchRequest) => void;
   /** Bumped after a patch lands so cached patches are refetched. */
@@ -146,6 +148,7 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
     initialPath,
     source,
     onCompareChange,
+    onFileHistory,
     onApplyPatch,
     reloadToken,
     onClose,
@@ -622,7 +625,19 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
             </div>
           )}
           {selectedPath && (
-            <OpenFileButton repoPath={repoPath} relativePath={selectedPath} />
+            <>
+              <OpenFileButton repoPath={repoPath} relativePath={selectedPath} />
+              {onFileHistory && (
+                <button
+                  type="button"
+                  className="full-diff-file-history"
+                  title="Show this file's commit history"
+                  onClick={() => onFileHistory(selectedPath)}
+                >
+                  File History
+                </button>
+              )}
+            </>
           )}
           <DiffOptionsToolbar
             ignoreWhitespace={prefs.ignoreWhitespace}

@@ -18,6 +18,7 @@ import type {
   FileBlobContent,
   FileDiff,
   FileDiffSummary,
+  FileHistoryPage,
   HistoryOptions,
   HistoryPage,
   OperationOutcome,
@@ -77,6 +78,23 @@ export const getCommitFileDiff = (
   options?: DiffOptions,
 ): Promise<FileDiff | null> =>
   host.invoke<FileDiff | null>('get_commit_file_diff', { path, hash, filePath, oldPath, options });
+
+/** GIT-86: one page of `git log --follow` for a single tracked file. */
+export const getFileHistory = (
+  path: string,
+  filePath: string,
+  maxCount?: number | null,
+  skip?: number | null,
+): Promise<FileHistoryPage> =>
+  host.invoke<FileHistoryPage>('get_file_history', { path, filePath, maxCount, skip });
+
+/** GIT-86: the patch of one file at a historical commit (path from that commit). */
+export const getFileDiffAtCommit = (
+  path: string,
+  oid: string,
+  filePath: string,
+): Promise<FileDiff> =>
+  host.invoke<FileDiff>('get_file_diff_at_commit', { path, oid, filePath });
 
 /** GIT-75: lazy comparison endpoints (same pattern as GIT-64 commit diffs). */
 export const getCompareFiles = (
