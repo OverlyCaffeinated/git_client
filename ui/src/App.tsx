@@ -1039,6 +1039,9 @@ export default function App() {
     (hash: string) => {
       selectCommit(hash);
       setRightTab('inspector');
+      // A plain commit selection must not keep a tag card from a previous
+      // selection pinned in the Inspector (GIT-92 review).
+      setSelectedTagName(null);
     },
     [selectCommit],
   );
@@ -1047,11 +1050,12 @@ export default function App() {
    * selection) and tells the Inspector which tag's details to expand. */
   const handleSelectTag = useCallback(
     (name: string, hash: string) => {
+      selectCommit(hash);
+      setRightTab('inspector');
       setSelectedTagName(name);
       setTagNavKey((key) => key + 1);
-      handleSelect(hash);
     },
-    [handleSelect],
+    [selectCommit],
   );
 
   const openBlame = useCallback(

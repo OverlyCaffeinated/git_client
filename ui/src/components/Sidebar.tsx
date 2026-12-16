@@ -989,7 +989,6 @@ export function Sidebar({
                     deleteTitle="Delete tag"
                     deleteIcon={<TrashIcon />}
                     onSelect={(target) => {
-                      onSelect(target);
                       onSelectTag(tag.name, target);
                     }}
                     onCheckout={() => undefined}
@@ -1237,7 +1236,6 @@ export function Sidebar({
                     onClick={() => {
                       const name = menu.tagName as string;
                       const target = menu.startPoint;
-                      onSelect(target);
                       onSelectTag(name, target);
                       setMenu(null);
                     }}

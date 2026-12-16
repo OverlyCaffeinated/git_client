@@ -93,6 +93,7 @@ const withDelete = renderToStaticMarkup(
   <TagDetailsCard details={annotated} onDelete={() => {}} />,
 );
 assert.match(withDelete, /aria-label="Delete tag v2\.0\.0"/);
+assert.match(withDelete, /class="btn btn--danger btn--small tag-details-delete"/);
 
 // Lightweight tags render cleanly without a tagger or a message.
 const lightweight: TagDetails = {

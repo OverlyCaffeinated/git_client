@@ -195,21 +195,36 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
   React.useEffect(() => {
     setSelectedFile(null);
     setCopied(false);
+  }, [hash]);
+
+  React.useEffect(() => {
     // Navigating from a Sidebar tag carries the tag name; a plain commit click
     // clears any card that belonged to the previous selection.
     setActiveTagName(selectedTagName ?? null);
   }, [hash, selectedTagName, tagNavKey]);
 
+  // A tag deleted from the Sidebar, the card itself or another client can
+  // disappear from the snapshot while its card is still expanded. Close the
+  // stale card instead of leaving a dead "Delete tag" action mounted.
+  React.useEffect(() => {
+    if (activeTagName && !(snapshot?.tags ?? []).some((tag) => tag.name === activeTagName)) {
+      setActiveTagName(null);
+    }
+  }, [activeTagName, snapshot?.tags]);
+
   // GIT-92: load full details for the active tag. Stale replies from a
   // different tag/repository are dropped by the request id.
   React.useEffect(() => {
     const requestId = ++tagRequestRef.current;
+    const invalidate = () => {
+      tagRequestRef.current += 1;
+    };
     const path = snapshot?.path;
     setTagDetails(null);
     setTagDetailsError(null);
     if (!activeTagName || !path) {
       setTagDetailsLoading(false);
-      return;
+      return invalidate;
     }
     setTagDetailsLoading(true);
     getTagDetails(path, activeTagName)
@@ -224,6 +239,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
         setTagDetailsError(formatError(reason));
         setTagDetailsLoading(false);
       });
+    return invalidate;
   }, [activeTagName, snapshot?.path]);
 
   // A different repository can reuse commit hashes; its patches must not be
@@ -531,7 +547,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
                     ? `Annotated tag ${tag.name} — click to inspect its details`
                     : `Lightweight tag ${tag.name} — click to inspect`
                 }
-                onClick={() => setActiveTagName(tag.name)}
+                onClick={() => setActiveTagName((prev) => (prev === tag.name ? null : tag.name))}
                 style={{
                   background:
                     activeTagName === tag.name

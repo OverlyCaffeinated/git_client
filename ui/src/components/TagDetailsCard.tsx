@@ -46,7 +46,7 @@ export function TagDetailsCard({ details, onDelete }: TagDetailsCardProps): Reac
         {onDelete && (
           <button
             type="button"
-            className="tag-details-delete"
+            className="btn btn--danger btn--small tag-details-delete"
             aria-label={`Delete tag ${details.name}`}
             title="Delete this local tag"
             onClick={() => onDelete(details.name)}

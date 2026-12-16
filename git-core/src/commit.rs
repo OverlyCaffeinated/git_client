@@ -168,7 +168,13 @@ impl GitRepo {
             "%(taggeremail)%1f%(taggerdate:iso-strict)%1f%(contents)%1e",
         );
         let format_arg = format!("--format={format}");
-        let output = run_git(root, ["for-each-ref", format_arg.as_str(), full_ref.as_str()])?;
+        // `--` keeps the validated ref pattern from being read as an option.
+        let output = run_git(root, [
+            "for-each-ref",
+            format_arg.as_str(),
+            "--",
+            full_ref.as_str(),
+        ])?;
         let raw = String::from_utf8_lossy(&output.stdout);
 
         // `for-each-ref` appends one newline after each formatted record;
