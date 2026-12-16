@@ -3,6 +3,9 @@ import type { RecentRepo } from './recentRepos';
 
 export interface EmptyStateProps {
   onOpen(): void;
+  /** GIT-96: open the clone / init dialogs from the welcome screen. */
+  onClone?(): void;
+  onInit?(): void;
   recentRepos?: RecentRepo[];
   onOpenRecent?(path: string): void;
   onRemoveRecent?(path: string): void;
@@ -54,6 +57,13 @@ const styles: Record<string, CSSProperties> = {
     fontSize: 14,
     color: 'var(--text-muted, #9aa8b8)',
   },
+  actions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+  },
   button: {
     display: 'inline-flex',
     alignItems: 'center',
@@ -67,6 +77,19 @@ const styles: Record<string, CSSProperties> = {
     fontSize: 14,
     cursor: 'pointer',
     boxShadow: '0 6px 16px rgba(0,0,0,0.35)',
+  },
+  buttonSecondary: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 8,
+    padding: '11px 20px',
+    borderRadius: 9,
+    border: '1px solid var(--border, #303b4a)',
+    background: 'var(--bg-elevated, #141b24)',
+    color: 'var(--text, #e6edf3)',
+    fontWeight: 600,
+    fontSize: 14,
+    cursor: 'pointer',
   },
   hint: {
     marginTop: 20,
@@ -171,6 +194,8 @@ function truncatePath(path: string, max = 46): string {
 
 export function EmptyState({
   onOpen,
+  onClone,
+  onInit,
   recentRepos = [],
   onOpenRecent,
   onRemoveRecent,
@@ -190,13 +215,43 @@ export function EmptyState({
           Open a repository to explore its history, branches, and working tree — and stage and commit
           changes without leaving the app.
         </p>
-        <button type="button" style={styles.button} onClick={onOpen}>
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4.2l1.6 2H19.5A1.5 1.5 0 0 1 21 9.5v8A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z" />
-          </svg>
-          Open Repository
-        </button>
-        <div style={styles.hint}>Any local folder with a Git repository will work — no setup required.</div>
+        <div style={styles.actions}>
+          <button
+            type="button"
+            className="empty-open-button"
+            style={styles.button}
+            onClick={onOpen}
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4.2l1.6 2H19.5A1.5 1.5 0 0 1 21 9.5v8A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z" />
+            </svg>
+            Open Repository
+          </button>
+          <button
+            type="button"
+            className="empty-clone-button"
+            style={styles.buttonSecondary}
+            onClick={onClone}
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M4 8h10a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z" />
+              <path d="M8 8V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-3" />
+            </svg>
+            Clone Repository...
+          </button>
+          <button
+            type="button"
+            className="empty-init-button"
+            style={styles.buttonSecondary}
+            onClick={onInit}
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M12 5v14M5 12h14" />
+            </svg>
+            Initialize Repository...
+          </button>
+        </div>
+        <div style={styles.hint}>Open an existing folder, clone a remote, or initialise a new repository.</div>
 
         {recentRepos.length > 0 && (
           <section style={styles.recentSection} aria-label="Recent Repositories">

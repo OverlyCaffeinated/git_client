@@ -74,6 +74,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::open_repository,
             commands::validate_path,
+            // GIT-96: clone/init create new repositories; no watcher baseline.
+            commands::clone_repository,
+            commands::init_repository,
             commands::get_snapshot,
             commands::get_status,
             commands::get_history_page,

@@ -468,6 +468,27 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             let path = param_string(params, "path")?;
             to_value(GitRepo::validate(&path))
         }
+        // GIT-96: clone/init build brand-new repositories. No `GitRepo` is
+        // opened and no watcher baseline is taken; the returned canonical path
+        // is opened by the UI, which starts a watcher as usual.
+        "clone_repository" => {
+            let url = param_string(params, "url")?;
+            let parent_dir = param_string(params, "parentDir")?;
+            let folder_name = param_opt_value::<String>(params, "folderName")?;
+            to_value(git_core::clone_repository(
+                &url,
+                Path::new(&parent_dir),
+                folder_name,
+            )?)
+        }
+        "init_repository" => {
+            let target_dir = param_string(params, "targetDir")?;
+            let default_branch = param_opt_value::<String>(params, "defaultBranch")?;
+            to_value(git_core::init_repository(
+                Path::new(&target_dir),
+                default_branch,
+            )?)
+        }
         "check_external_changes" => {
             let path = param_string(params, "path")?;
             // The cached helper resolves the root only on a miss, so repeated
