@@ -19,6 +19,7 @@ import type {
   GraphConnection,
   GraphLayout,
   GraphRow,
+  OperationOutcome,
   RepoSnapshot,
   ResetMode,
   WorkingTreeStatus,
@@ -64,6 +65,7 @@ import { SquashCommitsDialog } from './components/SquashCommitsDialog';
 import { squashRange } from './components/commitMenu';
 import { FullDiffModal, type FullDiffSource } from './components/FullDiffModal';
 import { CommandPalette } from './components/CommandPalette';
+import { InteractiveRebaseModal } from './components/InteractiveRebaseModal';
 import { buildCommands, type PaletteAction } from './components/paletteCore';
 import { stashMessage } from './components/stashes';
 import type { PatchRequest } from './components/patchBuilder';
@@ -338,6 +340,12 @@ export default function App() {
   const [tagDialogHash, setTagDialogHash] = useState<string | null>(null);
   const [checkoutCommitHash, setCheckoutCommitHash] = useState<string | null>(null);
   const [resetDialogHash, setResetDialogHash] = useState<string | null>(null);
+  // GIT-84: capture both path and base so a tab switch cannot retarget the
+  // rebase planner while its todo is loading.
+  const [interactiveRebase, setInteractiveRebase] = useState<{
+    path: string;
+    ontoOid: string;
+  } | null>(null);
   // GIT-85: quick-squash dialog state holds only the oldest target OID; the
   // range and upstream warning are derived from the active snapshot at render.
   const [squashOldestOid, setSquashOldestOid] = useState<string | null>(null);
@@ -490,6 +498,7 @@ export default function App() {
           hasChanges,
           unborn: !!snapshot?.head?.unborn,
           detached: !!snapshot?.head?.detached,
+          operation: !!snapshot?.operation,
           leftVisible,
           rightVisible,
         },
@@ -506,6 +515,7 @@ export default function App() {
       loading,
       syncing,
       hasChanges,
+      snapshot?.operation,
       leftVisible,
       rightVisible,
     ],
@@ -789,6 +799,31 @@ export default function App() {
   const handleRefresh = useCallback(() => {
     void refresh();
   }, [refresh]);
+
+  /** GIT-84: the Timeline menu passes an ancestor OID; the palette falls back
+   *  to the currently selected commit or HEAD's first parent. */
+  const openInteractiveRebase = useCallback(
+    (ontoOid: string) => {
+      if (!repoPath) return;
+      setInteractiveRebase({ path: repoPath, ontoOid });
+    },
+    [repoPath],
+  );
+
+  const finishInteractiveRebase = useCallback(
+    (outcome: OperationOutcome) => {
+      const originTabId = activeTabId;
+      setInteractiveRebase(null);
+      void (async () => {
+        // Conflicts and `edit` stops leave rebase state behind; refresh once so
+        // the existing Continue/Abort banner and conflicts appear immediately.
+        await refreshTab(originTabId);
+        if (outcome.type === 'completed') pushToast('success', outcome.message);
+        else pushToast('warning', outcome.message);
+      })();
+    },
+    [activeTabId, refreshTab, pushToast],
+  );
 
   const handleLoadMore = useCallback(() => {
     void loadMore(activeTabId);
@@ -1731,6 +1766,17 @@ export default function App() {
         case 'setScope':
           void setHistoryScope(action.scope);
           break;
+        case 'interactiveRebase': {
+          // Prefer the selected ancestor; otherwise rebase the range starting
+          // at HEAD's parent (HEAD itself would yield an empty plan).
+          const selected =
+            selectedHash && selectedHash !== headHash
+              ? selectedHash
+              : headCommit?.parents[0] ?? headHash;
+          if (selected) openInteractiveRebase(selected);
+          else pushToast('error', 'There are no commits to rebase yet.');
+          break;
+        }
         case 'showChanges':
           // Both commands explicitly target the right pane, so a hidden pane
           // must come back (unlike a passive commit-row click).
@@ -1793,6 +1839,11 @@ export default function App() {
       handlePush,
       handleNewBranch,
       setHistoryScope,
+      selectedHash,
+      headHash,
+      headCommit,
+      openInteractiveRebase,
+      pushToast,
       setRightTab,
       ensureStatus,
       openWorkingDiff,
@@ -1819,6 +1870,8 @@ export default function App() {
       setResolverPaths(null);
     } else if (paletteOpen) {
       setPaletteOpen(false);
+    } else if (interactiveRebase) {
+      setInteractiveRebase(null);
     } else if (patchDialog) {
       setPatchDialog(null);
     } else if (fullDiff) {
@@ -1861,6 +1914,7 @@ export default function App() {
   }, [
     resolverPaths,
     paletteOpen,
+    interactiveRebase,
     patchDialog,
     fullDiff,
     closeFullDiff,
@@ -1888,6 +1942,7 @@ export default function App() {
   const modalsOpen =
     resolverPaths !== null ||
     paletteOpen ||
+    !!interactiveRebase ||
     shortcutsOpen ||
     branchDialogOpen ||
     worktreeDialogOpen ||
@@ -2141,6 +2196,7 @@ export default function App() {
               onCherryPick={handleCherryPick}
               onRevertCommit={handleRevertCommit}
               onReset={setResetDialogHash}
+              onInteractiveRebase={openInteractiveRebase}
               onSquashCommits={setSquashOldestOid}
               onCreateFixupCommit={handleCreateFixupCommit}
               onToast={pushToast}
@@ -2299,6 +2355,15 @@ export default function App() {
         hostKind={host.kind}
         mod={modLabel}
       />
+      {interactiveRebase && (
+        <InteractiveRebaseModal
+          key={`${interactiveRebase.path}:${interactiveRebase.ontoOid}`}
+          path={interactiveRebase.path}
+          ontoOid={interactiveRebase.ontoOid}
+          onClose={() => setInteractiveRebase(null)}
+          onFinished={finishInteractiveRebase}
+        />
+      )}
       <ShortcutsOverlay open={shortcutsOpen} onClose={closeShortcuts} hostKind={host.kind} />
       {fullDiff && (
         <FullDiffModal

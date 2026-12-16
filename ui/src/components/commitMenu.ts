@@ -6,7 +6,7 @@
  */
 import type { CommitActionState, CommitSummary, WorkingTreeStatus } from '../types';
 
-/** Rough footprint of the menu (title + ten actions); used to keep it on-screen. */
+/** Rough footprint of the menu (title + eleven actions); used to keep it on-screen. */
 export const COMMIT_MENU_WIDTH = 230;
 export const COMMIT_MENU_HEIGHT = 400;
 

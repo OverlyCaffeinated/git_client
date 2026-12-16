@@ -53,6 +53,7 @@ export type PaletteAction =
         | 'toggleRightSidebar';
     }
   | { type: 'setScope'; scope: HistoryScope }
+  | { type: 'interactiveRebase' }
   | { type: 'checkout'; branch: string }
   | { type: 'inspect'; hash: string }
   | { type: 'openWorktree'; path: string }
@@ -311,6 +312,8 @@ export interface PaletteState {
   unborn?: boolean;
   /** Detached HEAD: pull/push need a branch (see TopBar). */
   detached?: boolean;
+  /** A merge/rebase/cherry-pick/revert is already in progress (GIT-84). */
+  operation?: boolean;
   /** Current sidebar visibility, used to label the toggle commands (GIT-81). */
   leftVisible?: boolean;
   rightVisible?: boolean;
@@ -435,6 +438,20 @@ export function buildCommands(input: PaletteBuildInput): PaletteCommand[] {
       action: { type: 'setScope', scope },
     });
   }
+  push({
+    id: 'action:interactiveRebase',
+    category: 'action',
+    label: 'Interactive Rebase…',
+    detail: 'Reorder, reword, squash or drop recent commits',
+    keywords: ['rebase', 'interactive', 'reorder', 'squash', 'fixup', 'drop'],
+    disabled:
+      !hasRepo ||
+      busy ||
+      branchBlocked ||
+      !!state.hasChanges ||
+      !!state.operation,
+    action: { type: 'interactiveRebase' },
+  });
   push({
     id: 'action:showChanges',
     category: 'action',

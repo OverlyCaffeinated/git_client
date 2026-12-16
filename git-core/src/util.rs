@@ -1,7 +1,7 @@
 //! Shared helpers for invoking the installed `git` binary.
 
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -125,6 +125,28 @@ where
         command.creation_flags(CREATE_NO_WINDOW);
     }
 
+    command
+}
+
+/// Build a git command with extra environment variables (GIT-84). Used by the
+/// interactive-rebase driver for its non-interactive sequence/commit editors;
+/// the shared builder still supplies `-C <repo>`, null stdin, the C locale and
+/// `GIT_TERMINAL_PROMPT=0`. Callers must pass literal values only — no shell
+/// interprets these variables, and no user text is ever placed in an editor
+/// command string.
+pub(crate) fn git_command_with_env<I, S>(
+    repo: &Path,
+    args: I,
+    envs: &[(&str, OsString)],
+) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut command = git_command(repo, args);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
     command
 }
 

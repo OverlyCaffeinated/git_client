@@ -37,6 +37,8 @@ export interface TimelineProps {
   onCherryPick?(hash: string): void;
   onRevertCommit?(hash: string): void;
   onReset?(hash: string): void;
+  /** GIT-84: open the interactive rebase planner based on this commit. */
+  onInteractiveRebase?(ontoOid: string): void;
   /** GIT-85: open the quick-squash dialog for a strict, non-HEAD ancestor. */
   onSquashCommits?(oldestOid: string): void;
   /** GIT-85: create a `fixup!` commit from the staged changes. */
@@ -261,6 +263,7 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
     onCherryPick,
     onRevertCommit,
     onReset,
+    onInteractiveRebase,
     onSquashCommits,
     onCreateFixupCommit,
     onToast,
@@ -422,6 +425,26 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
   const loadedCount = snapshot.commits.length;
   const scopeLabel = historyScope === 'allRefs' ? 'all branches' : 'current branch';
   const headUnborn = snapshot.head?.unborn ?? false;
+  // GIT-84: an interactive rebase needs a clean worktree, no operation in
+  // progress, and a real ancestor of HEAD as its (exclusive) base.
+  const status = snapshot.status;
+  const worktreeDirty =
+    !!status &&
+    (status.hasConflicts ||
+      status.staged.length + status.unstaged.length + status.untracked.length > 0);
+  const headIndex = snapshot.commits.findIndex((commit) => commit.hash === snapshot.head?.commitHash);
+  const interactiveRebaseBlocker = (hash: string): string | null => {
+    if (headUnborn) return 'No HEAD to rebase onto yet';
+    if (snapshot.operation) return 'Finish or abort the operation in progress first';
+    if (worktreeDirty) return 'Commit or stash your working-tree changes first';
+    if (!onInteractiveRebase) return 'Interactive rebase is not available in this host';
+    const index = snapshot.commits.findIndex((commit) => commit.hash === hash);
+    if (headIndex >= 0 ? index <= headIndex : index < 0) {
+      return 'Choose an ancestor of HEAD (not HEAD itself) as the rebase base';
+    }
+    return null;
+  };
+  const rebaseBlocker = menu ? interactiveRebaseBlocker(menu.hash) : null;
   // GIT-85: availability of the two quick-cleanup actions for the clicked row.
   const menuSquash = menu
     ? squashActionState(snapshot.commits ?? [], snapshot.head?.commitHash, menu.hash)
@@ -804,6 +827,18 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
             }}
           >
             Checkout commit (detached)…
+          </button>
+          <button
+            className="context-item"
+            type="button"
+            disabled={!!rebaseBlocker}
+            title={rebaseBlocker ?? undefined}
+            onClick={() => {
+              onInteractiveRebase?.(menu.hash);
+              setMenu(null);
+            }}
+          >
+            Interactive Rebase from Here…
           </button>
           <button
             className="context-item"

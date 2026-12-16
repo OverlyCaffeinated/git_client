@@ -95,6 +95,8 @@ pub fn run() {
             commands::delete_branch,
             commands::merge_branch,
             commands::rebase_branch,
+            commands::get_rebase_todo,
+            commands::run_interactive_rebase,
             commands::rename_branch,
             commands::continue_operation,
             commands::abort_operation,

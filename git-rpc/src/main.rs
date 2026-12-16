@@ -24,8 +24,8 @@ use serde_json::Value;
 
 use git_core::{
     root_and_fingerprint, BranchOptions, CommitOptions, ConflictResolution, CreateWorktreeOptions,
-    GitError, GitErrorKind, GitRepo, HistoryOptions, PatchTarget, RepoWatcher, ResetMode, Result,
-    SnapshotOptions, WatcherState,
+    GitError, GitErrorKind, GitRepo, HistoryOptions, PatchTarget, RebasePlanEntry, RepoWatcher,
+    ResetMode, Result, SnapshotOptions, WatcherState,
 };
 
 /// Removes an id from the in-flight set when a worker finishes (or panics), so
@@ -348,9 +348,9 @@ where
 /// Mirror of `blocking_with_clean_result` in `src-tauri/src/commands.rs`:
 /// refresh the watcher baseline even when the captured operation failed with a
 /// conflict, then return that operation's result (GIT-76).
-fn blocking_with_clean_result<F>(watchers: &WatcherState, func: F) -> Result<()>
+fn blocking_with_clean_result<T, F>(watchers: &WatcherState, func: F) -> Result<T>
 where
-    F: FnOnce() -> Result<(PathBuf, Result<()>)>,
+    F: FnOnce() -> Result<(PathBuf, Result<T>)>,
 {
     let (root, result) = func()?;
     if let Ok(fingerprint) = RepoWatcher::new(&root).fingerprint() {
@@ -607,6 +607,24 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
                 Ok((repo.root().to_path_buf(), result))
             })?;
             to_value(())
+        }
+        // GIT-84: the todo read is pure; applying a plan refreshes the
+        // watcher baseline even when rebase stops at a conflict or `edit`.
+        "get_rebase_todo" => {
+            let path = param_string(params, "path")?;
+            let onto_oid = param_string(params, "ontoOid")?;
+            to_value(GitRepo::open(&path)?.get_rebase_todo(&onto_oid)?)
+        }
+        "run_interactive_rebase" => {
+            let path = param_string(params, "path")?;
+            let onto_oid = param_string(params, "ontoOid")?;
+            let entries: Vec<RebasePlanEntry> = param_value(params, "entries")?;
+            let outcome = blocking_with_clean_result(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let result = repo.run_interactive_rebase(&onto_oid, entries);
+                Ok((repo.root().to_path_buf(), result))
+            })?;
+            to_value(outcome)
         }
         "rename_branch" => {
             let path = param_string(params, "path")?;
@@ -910,6 +928,11 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
 }
 
 fn main() {
+    // GIT-84: `git rebase -i` runs this executable as its non-interactive
+    // sequence/commit-message editor when the private helper flag is present.
+    if git_core::maybe_run_editor_helper() {
+        return;
+    }
     let watchers = Arc::new(WatcherState::new());
     let stdout = Arc::new(Mutex::new(io::stdout()));
     let in_flight = Arc::new(Mutex::new(HashSet::<String>::new()));

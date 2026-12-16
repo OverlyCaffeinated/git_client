@@ -525,3 +525,84 @@ pub struct OperationResult {
     pub message: String,
     pub snapshot: Option<RepoSnapshot>,
 }
+
+// --- GIT-84: interactive rebase --------------------------------------------
+
+/// One line of an interactive-rebase todo. The wire action is `pick`,
+/// `reword`, `edit`, `squash`, `fixup` or `drop` (camelCase serde rename).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum RebaseAction {
+    #[default]
+    Pick,
+    Reword,
+    Edit,
+    Squash,
+    Fixup,
+    Drop,
+}
+
+impl RebaseAction {
+    /// The verb written into `git-rebase-todo`.
+    pub fn as_arg(self) -> &'static str {
+        match self {
+            Self::Pick => "pick",
+            Self::Reword => "reword",
+            Self::Edit => "edit",
+            Self::Squash => "squash",
+            Self::Fixup => "fixup",
+            Self::Drop => "drop",
+        }
+    }
+
+    /// True for actions that need an inline commit-message editor in the UI.
+    pub fn edits_message(self) -> bool {
+        matches!(self, Self::Reword | Self::Squash)
+    }
+}
+
+/// One commit offered for interactive rebasing, oldest first (apply order).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RebaseTodoItem {
+    pub oid: String,
+    pub short_oid: String,
+    pub summary: String,
+    pub author: String,
+    /// ISO 8601 author date (`%aI`).
+    pub date: String,
+    pub action: RebaseAction,
+}
+
+/// A capped todo listing. `truncated` is true when the range held more commits
+/// than [`crate::operations::MAX_REBASE_TODO_ITEMS`]; `total` is the full count.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RebaseTodo {
+    pub items: Vec<RebaseTodoItem>,
+    pub truncated: bool,
+    pub total: usize,
+}
+
+/// One user-edited row sent to `run_interactive_rebase`. `newMessage` is
+/// required for `reword` and optional for `squash`; absent means keep git's
+/// composed message.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RebasePlanEntry {
+    pub action: RebaseAction,
+    pub oid: String,
+    #[serde(default)]
+    pub new_message: Option<String>,
+}
+
+/// Result of an interactive rebase. `conflicts` / `stoppedForEdit` are normal
+/// outcomes: the operation state is left in place for the Continue/Abort
+/// banner, exactly like GIT-76's merge/rebase conflict handling.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", tag = "type")]
+pub enum OperationOutcome {
+    Completed { message: String },
+    StoppedForEdit { message: String },
+    Conflicts { message: String },
+}

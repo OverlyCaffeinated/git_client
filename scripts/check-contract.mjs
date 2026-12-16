@@ -255,6 +255,10 @@ for (const [method, key] of [
   // GIT-76: merge/rename use multi-word camelCase keys on all three surfaces.
   ['merge_branch', 'noFastForward'],
   ['rebase_branch', 'onto'],
+  // GIT-84: flat camelCase params for the interactive rebase planner.
+  ['get_rebase_todo', 'ontoOid'],
+  ['run_interactive_rebase', 'ontoOid'],
+  ['run_interactive_rebase', 'entries'],
   ['rename_branch', 'oldName'],
   ['rename_branch', 'newName'],
   // GIT-83: conflict payloads use a literal filePath; the resolution is an
@@ -316,6 +320,35 @@ for (const method of [
     !/blocking_with_clean\(/.test(sources.rpc.slice(rpcPos, rpcPos + 900))
   ) {
     fail(`${method}: git-rpc arm must use blocking_with_clean (GIT-77)`);
+  }
+}
+
+// GIT-84: applying an interactive rebase can stop at a conflict or `edit`, so
+// both hosts must refresh WatcherState with the conflict-safe helper.
+{
+  const tauriPos = sources.tauri.indexOf('pub async fn run_interactive_rebase(');
+  if (
+    tauriPos === -1 ||
+    !/blocking_with_clean_result\(/.test(sources.tauri.slice(tauriPos, tauriPos + 900))
+  ) {
+    fail('run_interactive_rebase: Tauri command must use blocking_with_clean_result (GIT-84)');
+  }
+  const rpcPos = sources.rpc.indexOf('"run_interactive_rebase" =>');
+  if (
+    rpcPos === -1 ||
+    !/blocking_with_clean_result\(/.test(sources.rpc.slice(rpcPos, rpcPos + 900))
+  ) {
+    fail('run_interactive_rebase: git-rpc arm must use blocking_with_clean_result (GIT-84)');
+  }
+  for (const hostName of ['src-tauri/src/main.rs', 'git-rpc/src/main.rs']) {
+    try {
+      const source = read(hostName);
+      if (!/maybe_run_editor_helper\(\)/.test(source)) {
+        fail(`${hostName}: must enter the GIT-84 editor helper mode before startup`);
+      }
+    } catch {
+      fail(`${hostName}: missing (GIT-84 editor helper entry point)`);
+    }
   }
 }
 
@@ -760,6 +793,79 @@ requireFields(
 );
 if (!/StashEntry/.test(sources.doc) || !/RepoSnapshot\.stashes/.test(sources.doc)) {
   fail('docs/CONTRACT.md must document StashEntry and RepoSnapshot.stashes (GIT-72)');
+}
+
+// GIT-84: the rebase todo/plan/outcome models cross both hosts verbatim.
+requireFields(
+  sources.types,
+  'export interface RebaseTodoItem {',
+  ['oid', 'shortOid', 'summary', 'author', 'date', 'action'],
+  'RebaseTodoItem (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct RebaseTodoItem {',
+  ['pub oid', 'pub short_oid', 'pub summary', 'pub author', 'pub date', 'pub action'],
+  'RebaseTodoItem (git-core/src/model.rs)',
+);
+requireFields(
+  sources.types,
+  'export interface RebaseTodo {',
+  ['items', 'truncated', 'total'],
+  'RebaseTodo (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct RebaseTodo {',
+  ['pub items', 'pub truncated', 'pub total'],
+  'RebaseTodo (git-core/src/model.rs)',
+);
+requireFields(
+  sources.types,
+  'export interface RebasePlanEntry {',
+  ['action', 'oid', 'newMessage'],
+  'RebasePlanEntry (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct RebasePlanEntry {',
+  ['pub action', 'pub oid', 'pub new_message'],
+  'RebasePlanEntry (git-core/src/model.rs)',
+);
+for (const structName of ['RebaseTodoItem', 'RebaseTodo', 'RebasePlanEntry']) {
+  if (!hasCamelCaseSerde(sources.model, structName)) {
+    fail(`${structName} (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]`);
+  }
+}
+const rebaseActionTs = sources.types.match(/export type RebaseAction = [^;]+;/)?.[0] ?? '';
+for (const variant of ['pick', 'reword', 'edit', 'squash', 'fixup', 'drop']) {
+  if (!rebaseActionTs.includes(`'${variant}'`)) {
+    fail(`RebaseAction (ui/src/types.ts) is missing wire value '${variant}'`);
+  }
+}
+const rebaseActionRs = block(sources.model, 'pub enum RebaseAction {');
+for (const variant of ['Pick', 'Reword', 'Edit', 'Squash', 'Fixup', 'Drop']) {
+  if (!new RegExp(`^\\s*${variant}\\b`, 'm').test(rebaseActionRs)) {
+    fail(`RebaseAction (git-core/src/model.rs) is missing variant '${variant}'`);
+  }
+}
+if (!hasCamelCaseSerdeEnum(sources.model, 'RebaseAction')) {
+  fail('RebaseAction (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]');
+}
+const outcomeTs = sources.types.match(/export type OperationOutcome =[\s\S]*?;\n\n/)?.[0] ?? '';
+for (const variant of ['completed', 'stoppedForEdit', 'conflicts']) {
+  if (!outcomeTs.includes(`'${variant}'`)) {
+    fail(`OperationOutcome (ui/src/types.ts) is missing wire value '${variant}'`);
+  }
+}
+const outcomeRs = block(sources.model, 'pub enum OperationOutcome {');
+for (const variant of ['Completed', 'StoppedForEdit', 'Conflicts']) {
+  if (!new RegExp(`^\\s*${variant}\\s*\\{`, 'm').test(outcomeRs)) {
+    fail(`OperationOutcome (git-core/src/model.rs) is missing variant '${variant}'`);
+  }
+}
+if (!/RepoSnapshot\.operation|GIT-84/.test(sources.doc) || !/Interactive rebase \(GIT-84\)/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document the GIT-84 interactive rebase contract');
 }
 
 if (problems.length > 0) {
