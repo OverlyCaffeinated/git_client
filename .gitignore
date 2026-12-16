@@ -33,6 +33,7 @@ ui/tests/.interactiveRebase.test.cjs
 ui/tests/.conflictParser.test.cjs
 ui/tests/.conflictResolver.test.cjs
 ui/tests/.paneLayout.test.cjs
+ui/tests/.clipboard.test.cjs
 
 # VS Code extension build output (generated from ui/dist-vscode)
 vscode-ext/dist/
