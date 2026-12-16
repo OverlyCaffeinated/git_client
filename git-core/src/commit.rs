@@ -1,5 +1,5 @@
 //! Creating commits (GIT-22), amending HEAD (GIT-71) and commit-level history
-//! operations (GIT-74).
+//! operations (GIT-74), plus quick squash / fixup commits (GIT-85).
 //!
 //! Every history mutation resolves its `hash` through [`resolve_commit`] before
 //! running git, so a user-supplied value can never become an option or an
@@ -11,7 +11,7 @@ use std::process::Output;
 
 use crate::error::{GitError, GitErrorKind, Result};
 use crate::model::{CommitOptions, CommitSummary, ResetMode};
-use crate::util::{run_git, run_git_checked};
+use crate::util::{run_git, run_git_checked, run_git_no_editor, run_git_stdin};
 use crate::GitRepo;
 
 impl GitRepo {
@@ -155,6 +155,131 @@ impl GitRepo {
         let oid = resolve_commit(self, hash)?;
         run_git(self.root(), ["reset", mode.as_arg(), oid.as_str()])?;
         Ok(())
+    }
+
+    /// Squash the contiguous, linear range `oldest_oid..HEAD` into one commit
+    /// with `message` (GIT-85). This is deliberately *not* an interactive
+    /// rebase: every precondition is checked before anything is mutated, and a
+    /// failed `git commit` restores the original HEAD with `reset --soft`.
+    pub fn squash_commits(&self, oldest_oid: &str, message: &str) -> Result<String> {
+        let message = message.trim();
+        if message.is_empty() {
+            return Err(GitError::new(
+                GitErrorKind::Other,
+                "Enter a commit message before squashing.",
+            ));
+        }
+        let oldest = resolve_commit(self, oldest_oid)?;
+        let head = resolve_commit(self, "HEAD")?;
+
+        // A staged index must not be swept silently into the squashed commit.
+        if has_staged_changes(self)? {
+            return Err(GitError::new(
+                GitErrorKind::Other,
+                "You have staged changes. Unstage, stash, or commit them before squashing so they are not swept into the combined commit.",
+            ));
+        }
+        if oldest == head {
+            return Err(GitError::new(
+                GitErrorKind::Other,
+                "Select a commit older than HEAD to squash into.",
+            ));
+        }
+
+        // `merge-base --is-ancestor` exits 0 for an ancestor, 1 for a commit
+        // that is not reachable from HEAD, and >1 for a real git error.
+        let ancestor = run_git_checked(
+            self.root(),
+            ["merge-base", "--is-ancestor", oldest.as_str(), "HEAD"],
+        )?;
+        match ancestor.status.code() {
+            Some(0) => {}
+            Some(1) => {
+                return Err(GitError::new(
+                    GitErrorKind::Other,
+                    "The selected commit is not an ancestor of HEAD on the current branch.",
+                ));
+            }
+            _ => {
+                return Err(GitError::from_command(
+                    &["merge-base", "--is-ancestor"],
+                    &ancestor,
+                ));
+            }
+        }
+
+        // The oldest commit must have a parent to soft-reset onto. Resolve it
+        // before the merge check: the squashed range is inclusive of `oldest`,
+        // so a merge commit at the target must be detected too.
+        let parent_spec = format!("{oldest}^1");
+        let parent = run_git_checked(
+            self.root(),
+            ["rev-parse", "--verify", "--end-of-options", parent_spec.as_str()],
+        )?;
+        if !parent.status.success() {
+            return Err(GitError::new(
+                GitErrorKind::Other,
+                "Cannot squash a root commit. Select a commit that has a parent.",
+            ));
+        }
+        let parent = String::from_utf8_lossy(&parent.stdout).trim().to_string();
+
+        // A merge anywhere in the inclusive range would be lost by a linear
+        // soft reset, including when `oldest` itself is that merge commit.
+        let merges = run_git(
+            self.root(),
+            ["rev-list", "--merges", &format!("{parent}..HEAD"), "--"],
+        )?;
+        if !String::from_utf8_lossy(&merges.stdout).trim().is_empty() {
+            return Err(GitError::new(
+                GitErrorKind::Other,
+                "Cannot squash a range that contains merge commits. Choose a commit above the last merge instead.",
+            ));
+        }
+
+        // From here on the repository is mutated. `reset --soft` keeps the
+        // combined tree in the index; the message travels through stdin so no
+        // shell or argv escaping is involved.
+        run_git(self.root(), ["reset", "--soft", parent.as_str()])?;
+        if let Err(error) = run_git_stdin(self.root(), ["commit", "-F", "-"], message.as_bytes()) {
+            // A hook (or any other refusal) must not leave HEAD rewritten with
+            // the whole range still staged. Restore the original commit first.
+            let _ = run_git(self.root(), ["reset", "--soft", head.as_str()]);
+            return Err(error);
+        }
+
+        resolve_commit(self, "HEAD")
+    }
+
+    /// Create a `fixup! <subject>` commit from the staged changes, targeting an
+    /// existing commit (GIT-85). The editor and terminal prompts are disabled so
+    /// a desktop/webview host can never block interactive git.
+    pub fn create_fixup_commit(&self, target_oid: &str) -> Result<String> {
+        let target = resolve_commit(self, target_oid)?;
+        if !has_staged_changes(self)? {
+            return Err(GitError::new(
+                GitErrorKind::NothingToCommit,
+                "Stage changes before creating a fixup commit.",
+            ));
+        }
+
+        let fixup = format!("--fixup={target}");
+        run_git_no_editor(self.root(), ["commit", fixup.as_str()])?;
+        resolve_commit(self, "HEAD")
+    }
+}
+
+/// `git diff --cached --quiet` exits 0 when the index matches HEAD, 1 when
+/// staged differences exist, and >1 on a real error. Both commands share the
+/// check so a fixup never runs on an empty index and a squash never sweeps in
+/// staged files.
+fn has_staged_changes(repo: &GitRepo) -> Result<bool> {
+    let args = ["diff", "--cached", "--quiet"];
+    let output = run_git_checked(repo.root(), args)?;
+    match output.status.code() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err(GitError::from_command(&args, &output)),
     }
 }
 
@@ -909,5 +1034,236 @@ mod tests {
             .expect_err("conflicts must block an amend");
         assert_eq!(err.kind, GitErrorKind::Conflict);
         assert_eq!(t.git(&["rev-parse", "HEAD"]), original);
+    }
+
+    // ---- GIT-85: quick squash & fixup commits ----------------------------
+
+    #[test]
+    fn squash_commits_combines_three_linear_commits_with_custom_message() {
+        let t = TestRepo::new();
+        // Root commit stays outside the range; the three commits above it are
+        // squashed into one, preserving the combined tree.
+        t.write("root.txt", b"root\n");
+        t.repo.stage_all().expect("stage");
+        t.repo.commit(&TestRepo::options("root", "")).expect("root");
+
+        t.write("a.txt", b"a\n");
+        t.repo.stage_all().expect("stage");
+        let oldest = t.repo.commit(&TestRepo::options("first", "")).expect("first");
+
+        t.write("b.txt", b"b\n");
+        t.repo.stage_all().expect("stage");
+        t.repo.commit(&TestRepo::options("second", "")).expect("second");
+
+        t.write("c.txt", b"c\n");
+        t.repo.stage_all().expect("stage");
+        t.repo.commit(&TestRepo::options("third", "")).expect("third");
+
+        let combined_tree = t.git(&["rev-parse", "HEAD^{tree}"]);
+        let new_oid = t
+            .repo
+            .squash_commits(&oldest.hash, "  Squashed history  ")
+            .expect("squash");
+
+        assert_eq!(t.git(&["rev-parse", "HEAD"]), new_oid);
+        assert_eq!(t.git(&["rev-list", "--count", "HEAD"]), "2"); // root + squashed
+        assert_eq!(t.git(&["log", "-1", "--format=%s", "HEAD"]), "Squashed history");
+        assert_eq!(t.git(&["rev-parse", "HEAD^{tree}"]), combined_tree);
+        for file in ["root.txt", "a.txt", "b.txt", "c.txt"] {
+            assert!(t.dir.join(file).exists(), "{file} survived the squash");
+        }
+    }
+
+    #[test]
+    fn squash_commits_refuses_staged_changes_without_moving_head() {
+        let t = TestRepo::new();
+        t.write("a.txt", b"a\n");
+        t.repo.stage_all().expect("stage");
+        let first = t.repo.commit(&TestRepo::options("first", "")).expect("first");
+        t.write("b.txt", b"b\n");
+        t.repo.stage_all().expect("stage");
+        t.repo.commit(&TestRepo::options("second", "")).expect("second");
+
+        t.write("staged.txt", b"staged\n");
+        t.repo.stage_all().expect("stage staged file");
+
+        let before = t.git(&["rev-parse", "HEAD"]);
+        let err = t
+            .repo
+            .squash_commits(&first.hash, "msg")
+            .expect_err("staged changes must block a squash");
+        assert!(err.message.to_lowercase().contains("stage"), "{}", err.message);
+        assert_eq!(t.git(&["rev-parse", "HEAD"]), before);
+        assert!(t
+            .git(&["diff", "--cached", "--name-only"])
+            .contains("staged.txt"));
+    }
+
+    #[test]
+    fn squash_commits_refuses_merge_in_range_without_moving_head() {
+        let t = TestRepo::new();
+        t.write("base.txt", b"base\n");
+        t.repo.stage_all().expect("stage");
+        t.repo.commit(&TestRepo::options("base", "")).expect("base");
+
+        let main = t.default_branch();
+        t.git(&["checkout", "-q", "-b", "side"]);
+        t.write("side.txt", b"side\n");
+        t.repo.stage_all().expect("stage");
+        t.repo.commit(&TestRepo::options("side", "")).expect("side commit");
+
+        t.git(&["checkout", "-q", &main]);
+        t.write("main.txt", b"main\n");
+        t.repo.stage_all().expect("stage");
+        // A non-root target keeps the merge check reachable: the root guard now
+        // runs first (so the parent can be used as the inclusive range start).
+        let oldest = t.repo.commit(&TestRepo::options("main", "")).expect("main commit");
+        t.git(&["merge", "-q", "--no-ff", "-m", "merge side", "side"]);
+
+        let before = t.git(&["rev-parse", "HEAD"]);
+        let err = t
+            .repo
+            .squash_commits(&oldest.hash, "msg")
+            .expect_err("a merge in range must block a linear squash");
+        assert!(err.message.to_lowercase().contains("merge"), "{}", err.message);
+        assert_eq!(t.git(&["rev-parse", "HEAD"]), before);
+    }
+
+    #[test]
+    fn squash_commits_refuses_merge_as_oldest_without_moving_head() {
+        let t = TestRepo::new();
+        t.write("base.txt", b"base\n");
+        t.repo.stage_all().expect("stage");
+        t.repo.commit(&TestRepo::options("base", "")).expect("base");
+
+        let main = t.default_branch();
+        t.git(&["checkout", "-q", "-b", "side"]);
+        t.write("side.txt", b"side\n");
+        t.repo.stage_all().expect("stage");
+        t.repo.commit(&TestRepo::options("side", "")).expect("side commit");
+
+        t.git(&["checkout", "-q", &main]);
+        t.write("main.txt", b"main\n");
+        t.repo.stage_all().expect("stage");
+        t.repo.commit(&TestRepo::options("main", "")).expect("main commit");
+        t.git(&["merge", "-q", "--no-ff", "-m", "merge side", "side"]);
+        let merge = t.git(&["rev-parse", "HEAD"]);
+
+        t.write("tip.txt", b"tip\n");
+        t.repo.stage_all().expect("stage");
+        t.repo.commit(&TestRepo::options("tip", "")).expect("tip commit");
+        let before = t.git(&["rev-parse", "HEAD"]);
+
+        // `merge..HEAD` alone would inspect only the tip and silently drop the
+        // merge's second parent, so the target itself must be included.
+        let err = t
+            .repo
+            .squash_commits(&merge, "msg")
+            .expect_err("the oldest commit may itself be a merge");
+        assert!(err.message.to_lowercase().contains("merge"), "{}", err.message);
+        assert_eq!(t.git(&["rev-parse", "HEAD"]), before);
+        assert_eq!(
+            t.git(&["rev-list", "--parents", "-n", "1", &merge])
+                .split_whitespace()
+                .count(),
+            3, // merge oid + two parents
+            "the merge must keep both parents"
+        );
+    }
+
+    #[test]
+    fn squash_commits_restores_head_when_commit_fails() {
+        let t = TestRepo::new();
+        t.write("file.txt", b"base\n");
+        t.repo.stage_all().expect("stage");
+        t.repo.commit(&TestRepo::options("base", "")).expect("base");
+
+        t.write("file.txt", b"changed\n");
+        t.repo.stage_all().expect("stage");
+        let oldest = t.repo.commit(&TestRepo::options("change", "")).expect("change");
+
+        // Net-zero tree change: after `reset --soft <parent>` the index matches
+        // HEAD, so `git commit -F -` fails and exercises the rollback path.
+        t.write("file.txt", b"base\n");
+        t.repo.stage_all().expect("stage");
+        t.repo.commit(&TestRepo::options("revert", "")).expect("revert");
+        let before = t.git(&["rev-parse", "HEAD"]);
+
+        t.repo
+            .squash_commits(&oldest.hash, "msg")
+            .expect_err("an empty commit must be refused");
+        assert_eq!(t.git(&["rev-parse", "HEAD"]), before);
+        assert_eq!(t.git(&["diff", "--cached", "--name-only"]), "");
+        assert_eq!(std::fs::read_to_string(t.dir.join("file.txt")).unwrap(), "base\n");
+    }
+
+    #[test]
+    fn squash_commits_rejects_root_commit_leading_dash_and_blank_message() {
+        let t = TestRepo::new();
+        t.write("a.txt", b"a\n");
+        t.repo.stage_all().expect("stage");
+        let first = t.repo.commit(&TestRepo::options("first", "")).expect("first");
+        t.write("b.txt", b"b\n");
+        t.repo.stage_all().expect("stage");
+        t.repo.commit(&TestRepo::options("second", "")).expect("second");
+
+        let before = t.git(&["rev-parse", "HEAD"]);
+        let err = t
+            .repo
+            .squash_commits(&first.hash, "msg")
+            .expect_err("a root commit has no parent to reset onto");
+        assert!(err.message.to_lowercase().contains("root"), "{}", err.message);
+
+        let err = t
+            .repo
+            .squash_commits("--all", "msg")
+            .expect_err("leading dash must be rejected");
+        assert!(err.message.to_lowercase().contains("dash"), "{}", err.message);
+
+        let err = t
+            .repo
+            .squash_commits(&first.hash, "   ")
+            .expect_err("blank message must be rejected");
+        assert!(err.message.to_lowercase().contains("message"), "{}", err.message);
+
+        assert_eq!(t.git(&["rev-parse", "HEAD"]), before);
+    }
+
+    #[test]
+    fn create_fixup_commit_uses_fixup_subject() {
+        let t = TestRepo::new();
+        t.write("file.txt", b"one\n");
+        t.repo.stage_all().expect("stage");
+        let first = t
+            .repo
+            .commit(&TestRepo::options("Original subject", ""))
+            .expect("first");
+
+        t.write("file.txt", b"two\n");
+        t.repo.stage_all().expect("stage");
+
+        let new_oid = t.repo.create_fixup_commit(&first.hash).expect("fixup");
+        assert_eq!(t.git(&["rev-parse", "HEAD"]), new_oid);
+        assert_eq!(
+            t.git(&["log", "-1", "--format=%s", "HEAD"]),
+            "fixup! Original subject"
+        );
+        assert_eq!(t.git(&["rev-list", "--count", "HEAD"]), "2");
+    }
+
+    #[test]
+    fn create_fixup_commit_requires_staged_changes() {
+        let t = TestRepo::new();
+        t.write("file.txt", b"one\n");
+        t.repo.stage_all().expect("stage");
+        let first = t.repo.commit(&TestRepo::options("subject", "")).expect("first");
+
+        let err = t
+            .repo
+            .create_fixup_commit(&first.hash)
+            .expect_err("no staged changes");
+        assert_eq!(err.kind, GitErrorKind::NothingToCommit);
+        assert!(err.message.to_lowercase().contains("stage"));
+        assert_eq!(t.git(&["rev-parse", "HEAD"]), first.hash);
     }
 }

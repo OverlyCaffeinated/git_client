@@ -23,9 +23,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use git_core::{
-    root_and_fingerprint, BranchOptions, CommitOptions, CreateWorktreeOptions, GitError,
-    GitErrorKind, GitRepo, HistoryOptions, PatchTarget, RebasePlanEntry, RepoWatcher, ResetMode,
-    Result, SnapshotOptions, WatcherState,
+    root_and_fingerprint, BranchOptions, CommitOptions, ConflictResolution, CreateWorktreeOptions,
+    GitError, GitErrorKind, GitRepo, HistoryOptions, PatchTarget, RebasePlanEntry, RepoWatcher,
+    ResetMode, Result, SnapshotOptions, WatcherState,
 };
 
 /// Removes an id from the in-flight set when a worker finishes (or panics), so
@@ -651,6 +651,24 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             })?;
             to_value(())
         }
+        /* GIT-83: conflict reading is a plain lookup; resolution is a mutation
+         * and therefore refreshes WatcherState through blocking_with_clean. */
+        "get_conflict_file" => {
+            let path = param_string(params, "path")?;
+            let file_path = param_string(params, "filePath")?;
+            to_value(git_core::get_conflict_file(Path::new(&path), &file_path)?)
+        }
+        "resolve_conflict_file" => {
+            let path = param_string(params, "path")?;
+            let file_path = param_string(params, "filePath")?;
+            let resolution = param_value::<ConflictResolution>(params, "resolution")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.resolve_conflict_file(&file_path, resolution)?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
         /* GIT-74: commit-level history actions. Each mutates refs/worktree,
          * refreshes the watcher through `blocking_with_clean`, and returns void
          * so the UI owns the single scoped snapshot refresh. */
@@ -706,6 +724,29 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
                 Ok((repo.root().to_path_buf(), ()))
             })?;
             to_value(())
+        }
+        // GIT-85: quick squash / fixup commits. Both mutate refs, so both run
+        // through blocking_with_clean and return the new commit OID as a string.
+        "squash_commits" => {
+            let path = param_string(params, "path")?;
+            let oldest_oid = param_string(params, "oldestOid")?;
+            let message = param_string(params, "message")?;
+            let oid = blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let oid = repo.squash_commits(&oldest_oid, &message)?;
+                Ok((repo.root().to_path_buf(), oid))
+            })?;
+            to_value(oid)
+        }
+        "create_fixup_commit" => {
+            let path = param_string(params, "path")?;
+            let target_oid = param_string(params, "targetOid")?;
+            let oid = blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let oid = repo.create_fixup_commit(&target_oid)?;
+                Ok((repo.root().to_path_buf(), oid))
+            })?;
+            to_value(oid)
         }
         "fetch_remote" | "pull_remote" | "push_remote" => {
             let path = param_string(params, "path")?;

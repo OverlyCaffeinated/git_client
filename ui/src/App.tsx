@@ -11,6 +11,7 @@ import { host } from './host';
 import { useApp, type RepoTab } from './store';
 import { rootKey } from './path';
 import type {
+  ConflictResolution,
   CreateWorktreeOptions,
   DiscardOptions,
   FileDiff,
@@ -48,6 +49,7 @@ import { Timeline } from './components/Timeline';
 import { Inspector } from './components/Inspector';
 import { DiffView } from './components/DiffView';
 import { StagingPanel } from './components/StagingPanel';
+import { ConflictResolverModal } from './components/ConflictResolverModal';
 import { CommitComposer } from './components/CommitComposer';
 import { EmptyState } from './components/EmptyState';
 import { TabBar } from './components/TabBar';
@@ -59,6 +61,8 @@ import { StashDialog } from './components/StashDialog';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { TagDialog } from './components/TagDialog';
 import { ResetDialog } from './components/ResetDialog';
+import { SquashCommitsDialog } from './components/SquashCommitsDialog';
+import { squashRange } from './components/commitMenu';
 import { FullDiffModal, type FullDiffSource } from './components/FullDiffModal';
 import { CommandPalette } from './components/CommandPalette';
 import { InteractiveRebaseModal } from './components/InteractiveRebaseModal';
@@ -342,6 +346,11 @@ export default function App() {
     path: string;
     ontoOid: string;
   } | null>(null);
+  // GIT-85: quick-squash dialog state holds only the oldest target OID; the
+  // range and upstream warning are derived from the active snapshot at render.
+  const [squashOldestOid, setSquashOldestOid] = useState<string | null>(null);
+  // Mirrors the dialog's in-flight flag so Escape cannot dismiss it mid-squash.
+  const [squashBusy, setSquashBusy] = useState(false);
   // Destructive discards are always confirmed; the two buckets are derived
   // from the displayed status before the dialog opens (GIT-69).
   const [discardDialog, setDiscardDialog] = useState<DiscardOptions | null>(null);
@@ -358,6 +367,11 @@ export default function App() {
   // Tab switches invalidate in-flight operations so a slow Tab A continuation
   // cannot clear Tab B's busy state when it finally resolves (GIT-76).
   const operationRequestRef = useRef(0);
+  // GIT-83: conflict resolver state is scoped to the tab/repo it was opened
+  // from so a tab switch cannot resolve paths in a different repository.
+  const [resolverPaths, setResolverPaths] = useState<string[] | null>(null);
+  const [resolverInitial, setResolverInitial] = useState<string | null>(null);
+  const resolverOriginRef = useRef<{ tabId: string; path: string } | null>(null);
   // GIT-70: hunk/line patches are confirmed (discard) and applied here so both
   // the Changes pane and the full-diff modal share one RPC + status merge path.
   const [patchDialog, setPatchDialog] = useState<PatchRequest | null>(null);
@@ -623,11 +637,16 @@ export default function App() {
     setTagDialogHash(null);
     setCheckoutCommitHash(null);
     setResetDialogHash(null);
+    setSquashOldestOid(null);
+    setSquashBusy(false);
     setDiscardDialog(null);
     setMergeDialog(null);
     setRebaseDialog(null);
     setRenameDialog(null);
     setAbortDialog(false);
+    setResolverPaths(null);
+    setResolverInitial(null);
+    resolverOriginRef.current = null;
     setOperationBusy(false);
     operationInFlight.current = false;
     operationRequestRef.current += 1;
@@ -1351,6 +1370,34 @@ export default function App() {
     [resetDialogHash, repoPath, runMutation],
   );
 
+  /* GIT-85: the squash dialog owns the API call so a hook failure can be shown
+   * inline; App still performs exactly one scoped refresh and one success toast. */
+  const handleSquashDone = useCallback(
+    (oid: string) => {
+      setSquashOldestOid(null);
+      void refreshTab(activeTabId);
+      pushToast('success', `Squashed commits into ${oid.slice(0, 7)}.`);
+    },
+    [activeTabId, refreshTab, pushToast],
+  );
+
+  const handleSquashError = useCallback(
+    (message: string, details?: string) => {
+      pushToast('error', message, details);
+    },
+    [pushToast],
+  );
+
+  const handleCreateFixupCommit = useCallback(
+    (hash: string) => {
+      void runMutation(
+        (path) => api.createFixupCommit(path, hash),
+        `Created fixup commit for ${hash.slice(0, 7)}.`,
+      );
+    },
+    [runMutation],
+  );
+
   const handleDelete = useCallback(
     (name: string) => {
       if (!repoPath) return;
@@ -1511,6 +1558,42 @@ export default function App() {
     setAbortDialog(false);
     void runOperation(api.abortOperation, 'Operation aborted.');
   }, [runOperation]);
+
+  // GIT-83: unmerged paths appear in both status buckets; de-duplicate them so
+  // the file rail never offers the same conflict twice.
+  const conflictedPaths = useCallback((): string[] => {
+    const seen = new Set<string>();
+    for (const file of [...(status?.staged ?? []), ...(status?.unstaged ?? []), ...(status?.untracked ?? [])]) {
+      if (file.status === 'conflict') seen.add(file.path);
+    }
+    return [...seen];
+  }, [status]);
+
+  const openResolver = useCallback((path?: string) => {
+    if (!repoPath) return;
+    const paths = conflictedPaths();
+    if (paths.length === 0) return;
+    ensureStatus();
+    resolverOriginRef.current = { tabId: activeTabId, path: repoPath };
+    setResolverPaths(paths);
+    setResolverInitial(path && paths.includes(path) ? path : paths[0]);
+  }, [repoPath, conflictedPaths, ensureStatus, activeTabId]);
+
+  const resolveQuick = useCallback((path: string, resolution: ConflictResolution) => {
+    void runMutation((originPath) => api.resolveConflictFile(originPath, path, resolution));
+  }, [runMutation]);
+
+  // The modal keeps the full rail (with resolved badges) and advances itself;
+  // App only owns the single scoped snapshot refresh and the error toast.
+  const handleResolverResolved = useCallback((_path: string) => {
+    const origin = resolverOriginRef.current;
+    if (origin) void refreshTab(origin.tabId);
+    else void refresh();
+  }, [refreshTab, refresh]);
+
+  const resolverError = useCallback((message: string, details?: string) => {
+    pushToast('error', message, details);
+  }, [pushToast]);
 
   // A StagingPanel click selects only that file: the effect above fetches one
   // patch, never the whole working tree or a scan of all untracked files
@@ -1781,7 +1864,11 @@ export default function App() {
   // Escape is handled globally (not just on .modal-card) so it closes the
   // active dialog/overlay even when focus is on static text or document.body.
   const handleEscape = useCallback(() => {
-    if (paletteOpen) {
+    if (resolverPaths !== null) {
+      // The modal traps Escape itself (with unsaved-edit confirmation); this
+      // branch is a fallback for focus outside the dialog.
+      setResolverPaths(null);
+    } else if (paletteOpen) {
       setPaletteOpen(false);
     } else if (interactiveRebase) {
       setInteractiveRebase(null);
@@ -1791,6 +1878,8 @@ export default function App() {
       closeFullDiff();
     } else if (resetDialogHash) {
       setResetDialogHash(null);
+    } else if (squashOldestOid) {
+      if (!squashBusy) setSquashOldestOid(null);
     } else if (tagDialogHash) {
       setTagDialogHash(null);
     } else if (checkoutCommitHash) {
@@ -1823,6 +1912,7 @@ export default function App() {
       setShortcutsOpen(false);
     }
   }, [
+    resolverPaths,
     paletteOpen,
     interactiveRebase,
     patchDialog,
@@ -1839,6 +1929,8 @@ export default function App() {
     rebaseDialog,
     abortDialog,
     resetDialogHash,
+    squashOldestOid,
+    squashBusy,
     tagDialogHash,
     checkoutCommitHash,
     stashDropReference,
@@ -1848,6 +1940,7 @@ export default function App() {
   // Background shortcuts must not fire behind an open modal or shortcuts overlay.
   // Esc stays active via handleEscape so the dialog can always be dismissed.
   const modalsOpen =
+    resolverPaths !== null ||
     paletteOpen ||
     !!interactiveRebase ||
     shortcutsOpen ||
@@ -1867,7 +1960,8 @@ export default function App() {
     patchDialog !== null ||
     tagDialogHash !== null ||
     checkoutCommitHash !== null ||
-    resetDialogHash !== null;
+    resetDialogHash !== null ||
+    squashOldestOid !== null;
 
   const expandedStash =
     fullDiff?.kind === 'commit'
@@ -1908,6 +2002,13 @@ export default function App() {
             }
           : { kind: 'working', repoPath, staged: fullDiff.staged }
       : null;
+
+  // GIT-85: derive the squash preview from the active snapshot when the dialog
+  // opens, so a later refresh cannot silently change the range being confirmed.
+  const squashCommits = squashOldestOid
+    ? (squashRange(snapshot?.commits ?? [], snapshot?.head?.commitHash, squashOldestOid) ?? [])
+    : [];
+  const squashPushedWarning = hasUpstream && (snapshot?.ahead ?? 0) < squashCommits.length;
 
   const focusCommitSearch = useCallback(() => {
     const input = searchInputRef.current;
@@ -1994,9 +2095,11 @@ export default function App() {
                     // Status may still be pending after a tab/repo switch: ask
                     // for it now so the conflicted files actually appear.
                     ensureStatus();
+                    openResolver(conflictedPaths()[0]);
                   }}
+                  title="Open the three-way resolver on the first conflicted file"
                 >
-                  Review conflicts →
+                  Resolve Conflicts →
                 </button>
               </>
             ) : statusLoading ? (
@@ -2094,6 +2197,8 @@ export default function App() {
               onRevertCommit={handleRevertCommit}
               onReset={setResetDialogHash}
               onInteractiveRebase={openInteractiveRebase}
+              onSquashCommits={setSquashOldestOid}
+              onCreateFixupCommit={handleCreateFixupCommit}
               onToast={pushToast}
               searchFilter={searchFilter}
               onSearchFilterChange={setSearchFilter}
@@ -2182,6 +2287,9 @@ export default function App() {
                     onUnstageAll={handleUnstageAll}
                     onStash={handleOpenStash}
                     onSelectFile={handleSelectFile}
+                    onResolve={openResolver}
+                    onUseOurs={(path) => resolveQuick(path, { mode: 'ours' })}
+                    onUseTheirs={(path) => resolveQuick(path, { mode: 'theirs' })}
                   />
                   <CommitComposer
                     key={`${activeTabId}:${repoPath ?? ''}`}
@@ -2396,6 +2504,22 @@ export default function App() {
         />
       )}
 
+      {squashOldestOid && (
+        <SquashCommitsDialog
+          key={squashOldestOid}
+          open
+          repoPath={repoPath ?? ''}
+          commits={squashCommits}
+          oldestOid={squashOldestOid}
+          pushedWarning={squashPushedWarning}
+          squash={api.squashCommits}
+          onBusyChange={setSquashBusy}
+          onDone={handleSquashDone}
+          onError={handleSquashError}
+          onCancel={() => setSquashOldestOid(null)}
+        />
+      )}
+
       {stashDialogOpen && (
         <StashDialog
           open
@@ -2596,6 +2720,21 @@ export default function App() {
           <p><strong>This cannot be undone.</strong> The matching lines will be
             reverted to the staged version in the work tree.</p>
         </ConfirmDialog>
+      )}
+
+      {resolverPaths !== null && repoPath && (
+        <ConflictResolverModal
+          repoPath={resolverOriginRef.current?.path ?? repoPath}
+          files={resolverPaths}
+          initialPath={resolverInitial}
+          onClose={() => {
+            setResolverPaths(null);
+            setResolverInitial(null);
+            resolverOriginRef.current = null;
+          }}
+          onResolved={handleResolverResolved}
+          onError={resolverError}
+        />
       )}
     </div>
   );

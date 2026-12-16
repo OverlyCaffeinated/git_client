@@ -36,6 +36,23 @@ fn git(repo: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
+/// Like `git`, for commands whose non-zero exit is the expected outcome (a
+/// conflicting merge, for example).
+fn git_allow_fail(repo: &Path, args: &[&str]) -> std::process::Output {
+    Command::new("git")
+        .current_dir(repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "RPC Test")
+        .env("GIT_AUTHOR_EMAIL", "rpc@example.com")
+        .env("GIT_COMMITTER_NAME", "RPC Test")
+        .env("GIT_COMMITTER_EMAIL", "rpc@example.com")
+        .env("GIT_MERGE_AUTOEDIT", "no")
+        .args(args)
+        .output()
+        .expect("run git")
+}
+
 /// An isolated repository that cleans itself up after each test.
 struct TempRepo {
     path: PathBuf,
@@ -1231,6 +1248,57 @@ fn reset_branch_soft_mixed_and_hard_over_stdio() {
     assert_eq!(bad_mode["ok"], false);
     assert_eq!(bad_mode["error"]["kind"], "other");
 }
+
+#[test]
+fn squash_and_fixup_commits_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    let root = commit_with_message(&repo, "root.txt", "root");
+    let oldest = commit_with_message(&repo, "a.txt", "first");
+    commit_with_message(&repo, "b.txt", "second");
+    commit_with_message(&repo, "c.txt", "third");
+    let tree = git(&repo.path, &["rev-parse", "HEAD^{tree}"]);
+
+    // GIT-85: the flat camelCase params travel over stdio and return the OID.
+    let squashed = assert_ok(&client.send(
+        "squash_commits",
+        json!({ "path": path, "oldestOid": oldest, "message": "  Combined  " }),
+    ));
+    let head = git(&repo.path, &["rev-parse", "HEAD"]);
+    assert_eq!(squashed.as_str(), Some(head.as_str()));
+    assert_eq!(git(&repo.path, &["rev-list", "--count", "HEAD"]), "2"); // root + squash
+    assert_eq!(git(&repo.path, &["log", "-1", "--format=%s"]), "Combined");
+    assert_eq!(git(&repo.path, &["rev-parse", "HEAD^{tree}"]), tree);
+
+    // A root commit is refused without moving HEAD.
+    let failed = client.send(
+        "squash_commits",
+        json!({ "path": path, "oldestOid": root, "message": "nope" }),
+    );
+    assert_eq!(failed["ok"], false);
+    assert_eq!(git(&repo.path, &["rev-parse", "HEAD"]), head);
+
+    // Fixup needs staged changes and copies the target subject.
+    repo.write("a.txt", "amended\n");
+    git(&repo.path, &["add", "-A"]);
+    let fixup = assert_ok(&client.send(
+        "create_fixup_commit",
+        json!({ "path": path, "targetOid": head.clone() }),
+    ));
+    let fixup_head = git(&repo.path, &["rev-parse", "HEAD"]);
+    assert_eq!(fixup.as_str(), Some(fixup_head.as_str()));
+    assert_eq!(git(&repo.path, &["log", "-1", "--format=%s"]), "fixup! Combined");
+
+    let no_staged = client.send(
+        "create_fixup_commit",
+        json!({ "path": path, "targetOid": head }),
+    );
+    assert_eq!(no_staged["ok"], false);
+    assert_eq!(no_staged["error"]["kind"], "nothingToCommit");
+}
+
 #[test]
 fn history_search_message_author_and_sha_over_stdio() {
     let repo = TempRepo::new();
@@ -1966,4 +2034,57 @@ fn operation_recovery_reports_conflicts_and_clears_them_over_stdio() {
         assert_ok(&client.send("get_snapshot", json!({ "path": path })))["operation"],
         Value::Null
     );
+}
+
+#[test]
+fn conflict_commands_round_trip_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    repo.commit_file("conflict.txt", "base\n");
+    git(&repo.path, &["checkout", "-b", "feature"]);
+    repo.commit_file("conflict.txt", "feature\n");
+    git(&repo.path, &["checkout", "main"]);
+    repo.commit_file("conflict.txt", "main\n");
+    let merge = git_allow_fail(&repo.path, &["merge", "feature"]);
+    assert!(!merge.status.success(), "expected a conflicting merge");
+
+    let result = assert_ok(&client.send(
+        "get_conflict_file",
+        json!({ "path": path, "filePath": "conflict.txt" }),
+    ));
+    assert_eq!(result["path"], "conflict.txt");
+    assert_eq!(result["conflictKind"], "content");
+    assert_eq!(result["ours"], "main\n");
+    assert_eq!(result["theirs"], "feature\n");
+    assert!(result["workingTree"].as_str().unwrap().contains("<<<<<<<"));
+    assert_eq!(result["oursLabel"], "main");
+
+    // Unsafe paths never reach the repository, even over the wire protocol.
+    let error = client.send(
+        "get_conflict_file",
+        json!({ "path": path, "filePath": "../secret.txt" }),
+    );
+    assert_eq!(error["ok"], false);
+    assert_eq!(error["error"]["kind"], "invalidPath");
+
+    // The internally tagged resolution object is passed through unchanged.
+    assert_eq!(
+        assert_ok(&client.send(
+            "resolve_conflict_file",
+            json!({
+                "path": path,
+                "filePath": "conflict.txt",
+                "resolution": { "mode": "content", "content": "fixed\n" }
+            }),
+        )),
+        Value::Null
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path.join("conflict.txt")).unwrap(),
+        "fixed\n"
+    );
+    let status = assert_ok(&client.send("get_status", json!({ "path": path })));
+    assert_eq!(status["hasConflicts"], false);
 }

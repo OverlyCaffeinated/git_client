@@ -11,6 +11,8 @@ import type {
   BranchOptions,
   CommitOptions,
   CommitSummary,
+  ConflictFileContent,
+  ConflictResolution,
   CreateWorktreeOptions,
   FileDiff,
   FileDiffSummary,
@@ -153,6 +155,17 @@ export const revertCommit = (path: string, hash: string): Promise<void> =>
 export const resetBranch = (path: string, hash: string, mode: ResetMode): Promise<void> =>
   host.invoke<void>('reset_branch', { path, hash, mode });
 
+/* GIT-85: quick squash / fixup commits. Flat camelCase params on every host;
+ * each returns the new commit OID and is followed by one scoped UI refresh. */
+export const squashCommits = (
+  path: string,
+  oldestOid: string,
+  message: string,
+): Promise<string> => host.invoke<string>('squash_commits', { path, oldestOid, message });
+
+export const createFixupCommit = (path: string, targetOid: string): Promise<string> =>
+  host.invoke<string>('create_fixup_commit', { path, targetOid });
+
 export const deleteBranch = (
   path: string,
   name: string,
@@ -195,6 +208,17 @@ export const continueOperation = (path: string): Promise<void> =>
 
 export const abortOperation = (path: string): Promise<void> =>
   host.invoke<void>('abort_operation', { path });
+
+/* GIT-83: conflict payloads are fetched one file at a time; resolution returns
+ * void and the UI performs one scoped snapshot refresh (then auto-advances). */
+export const getConflictFile = (path: string, filePath: string): Promise<ConflictFileContent> =>
+  host.invoke<ConflictFileContent>('get_conflict_file', { path, filePath });
+
+export const resolveConflictFile = (
+  path: string,
+  filePath: string,
+  resolution: ConflictResolution,
+): Promise<void> => host.invoke<void>('resolve_conflict_file', { path, filePath, resolution });
 
 /** Remote sync (GIT-49/50/51): each command is followed by one scoped refresh. */
 export const fetchRemote = (path: string): Promise<void> =>

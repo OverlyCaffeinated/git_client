@@ -15,6 +15,11 @@ export interface StagingPanelProps {
   onStash(): void;
   /** `oldPath` lets the caller fetch a staged rename with both pathspecs. */
   onSelectFile(path: string, staged: boolean, oldPath: string | null): void;
+  /** GIT-83: open the three-way resolver on one conflicted path. */
+  onResolve(path: string): void;
+  /** GIT-83: quick one-click resolutions from the conflict row. */
+  onUseOurs(path: string): void;
+  onUseTheirs(path: string): void;
 }
 
 type FileStatusValue = FileChange['status'];
@@ -167,6 +172,16 @@ const styles: Record<string, CSSProperties> = {
     color: 'var(--muted, #6b7280)',
     flex: '0 0 auto',
   },
+  conflictAction: {
+    border: '1px solid var(--border, #e5e7eb)',
+    background: 'var(--red-soft, rgba(248,81,73,0.1))',
+    color: 'var(--red, #ff9b95)',
+    borderRadius: 5,
+    padding: '3px 7px',
+    fontSize: 11,
+    cursor: 'pointer',
+    flex: '0 0 auto',
+  },
   miniButton: {
     border: '1px solid var(--border, #e5e7eb)',
     background: 'var(--button-bg, transparent)',
@@ -228,6 +243,9 @@ interface FileRowProps {
   onSelect(): void;
   onAction(): void;
   onDiscard(): void;
+  onResolve(): void;
+  onUseOurs(): void;
+  onUseTheirs(): void;
 }
 
 function FileRow({
@@ -238,6 +256,9 @@ function FileRow({
   onSelect,
   onAction,
   onDiscard,
+  onResolve,
+  onUseOurs,
+  onUseTheirs,
 }: FileRowProps) {
   const actionLabel = staged ? 'Unstage' : 'Stage';
   // `--untracked-files=normal` reports a whole untracked directory as `dir/`.
@@ -297,6 +318,37 @@ function FileRow({
           </button>
         </span>
       )}
+      {!staged && change.status === 'conflict' && (
+        <span className="row-actions conflict-actions">
+          <button
+            type="button"
+            style={styles.conflictAction}
+            onClick={onResolve}
+            aria-label={`Resolve conflict in ${change.path}`}
+            title="Open the three-way conflict resolver"
+          >
+            Resolve
+          </button>
+          <button
+            type="button"
+            style={styles.conflictAction}
+            onClick={onUseOurs}
+            aria-label={`Use ours for ${change.path}`}
+            title="Keep the version from the current branch and stage it"
+          >
+            Use Ours
+          </button>
+          <button
+            type="button"
+            style={styles.conflictAction}
+            onClick={onUseTheirs}
+            aria-label={`Use theirs for ${change.path}`}
+            title="Keep the incoming version and stage it"
+          >
+            Use Theirs
+          </button>
+        </span>
+      )}
       <button type="button" style={styles.miniButton} onClick={onAction} aria-label={`${actionLabel} ${change.path}`}>
         {actionLabel}
       </button>
@@ -316,6 +368,9 @@ interface FileSectionProps {
   onDiscard(paths: string[]): void;
   onDiscardAll(): void;
   onAll(): void;
+  onResolve(path: string): void;
+  onUseOurs(path: string): void;
+  onUseTheirs(path: string): void;
 }
 
 function FileSection({
@@ -330,6 +385,9 @@ function FileSection({
   onDiscard,
   onDiscardAll,
   onAll,
+  onResolve,
+  onUseOurs,
+  onUseTheirs,
 }: FileSectionProps) {
   const prefix = staged ? 's:' : 'u:';
   const sectionPaths = new Set(files.map((file) => file.path));
@@ -385,6 +443,9 @@ function FileSection({
                 onSelect={() => onSelectFile(change.path, staged, change.oldPath ?? null)}
                 onAction={() => onAction([change.path])}
                 onDiscard={() => onDiscard([change.path])}
+                onResolve={() => onResolve(change.path)}
+                onUseOurs={() => onUseOurs(change.path)}
+                onUseTheirs={() => onUseTheirs(change.path)}
               />
             );
           })}
@@ -404,6 +465,9 @@ export function StagingPanel({
   onUnstageAll,
   onStash,
   onSelectFile,
+  onResolve,
+  onUseOurs,
+  onUseTheirs,
 }: StagingPanelProps) {
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
 
@@ -545,6 +609,9 @@ export function StagingPanel({
             onDiscard={onDiscard}
             onDiscardAll={onDiscardAll}
             onAll={handleUnstageAll}
+            onResolve={onResolve}
+            onUseOurs={onUseOurs}
+            onUseTheirs={onUseTheirs}
           />
           <FileSection
             title="Unstaged / Untracked Changes"
@@ -558,6 +625,9 @@ export function StagingPanel({
             onDiscard={onDiscard}
             onDiscardAll={onDiscardAll}
             onAll={handleStageAll}
+            onResolve={onResolve}
+            onUseOurs={onUseOurs}
+            onUseTheirs={onUseTheirs}
           />
         </>
       )}

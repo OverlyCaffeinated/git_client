@@ -11,9 +11,10 @@ use tauri::State;
 
 use git_core::{
     root_and_fingerprint, BranchDeleteInfo, BranchOptions, CommitOptions, CommitSummary,
-    CreateWorktreeOptions, FileDiff, FileDiffSummary, GitError, GitErrorKind, GitRepo,
-    HistoryOptions, HistoryPage, OperationOutcome, PatchTarget, RebasePlanEntry, RebaseTodo,
-    RepoSnapshot, RepoValidation, RepoWatcher, ResetMode, Result, SnapshotOptions, WatcherState,
+    ConflictFileContent, ConflictResolution, CreateWorktreeOptions, FileDiff, FileDiffSummary,
+    GitError, GitErrorKind, GitRepo, HistoryOptions, HistoryPage, OperationOutcome, PatchTarget,
+    RebasePlanEntry, RebaseTodo, RepoSnapshot, RepoValidation, RepoWatcher, ResetMode, Result,
+    SnapshotOptions, WatcherState,
     WorkingTreeStatus,
 };
 
@@ -426,6 +427,28 @@ pub async fn continue_operation(path: String, state: State<'_, WatcherState>) ->
     })
     .await
 }
+
+/* GIT-83: three-way conflict inspection and resolution. Reading is a plain
+ * blocking call; the resolving mutation refreshes WatcherState in both hosts. */
+#[tauri::command]
+pub async fn get_conflict_file(path: String, file_path: String) -> Result<ConflictFileContent> {
+    blocking(move || git_core::get_conflict_file(Path::new(&path), &file_path)).await
+}
+
+#[tauri::command]
+pub async fn resolve_conflict_file(
+    path: String,
+    file_path: String,
+    resolution: ConflictResolution,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.resolve_conflict_file(&file_path, resolution)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
 #[tauri::command]
 pub async fn revert_commit(
     path: String,
@@ -460,6 +483,39 @@ pub async fn reset_branch(
         let r = repo(&path)?;
         r.reset_branch(&hash, mode)?;
         Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+/// GIT-85: squash the linear range from `oldest_oid` to HEAD into one commit.
+/// The watcher baseline is refreshed on success so the next poll cannot report
+/// our own history rewrite as an external change.
+#[tauri::command]
+pub async fn squash_commits(
+    path: String,
+    oldest_oid: String,
+    message: String,
+    state: State<'_, WatcherState>,
+) -> Result<String> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        let oid = r.squash_commits(&oldest_oid, &message)?;
+        Ok((r.root().to_path_buf(), oid))
+    })
+    .await
+}
+
+/// GIT-85: create a `fixup! <subject>` commit from the staged changes.
+#[tauri::command]
+pub async fn create_fixup_commit(
+    path: String,
+    target_oid: String,
+    state: State<'_, WatcherState>,
+) -> Result<String> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        let oid = r.create_fixup_commit(&target_oid)?;
+        Ok((r.root().to_path_buf(), oid))
     })
     .await
 }

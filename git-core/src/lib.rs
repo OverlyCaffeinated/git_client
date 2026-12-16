@@ -7,6 +7,7 @@
 
 pub mod branches;
 pub mod commit;
+pub mod conflicts;
 pub mod diff;
 pub mod editor_helper;
 pub mod error;
@@ -23,6 +24,7 @@ pub mod util;
 pub mod watcher;
 pub mod worktrees;
 
+pub use conflicts::{get_conflict_file, resolve_conflict_file, ConflictFileContent, ConflictKind, ConflictResolution};
 pub use editor_helper::{maybe_run as maybe_run_editor_helper, run_editor_helper};
 pub use error::{GitError, GitErrorKind, Result};
 pub use model::*;

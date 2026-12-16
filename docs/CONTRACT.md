@@ -214,7 +214,8 @@ history/ref/sync mutations return `void` and the UI performs a single scoped
 noFastForward)`, `rebase_branch(path, onto)`,
 `get_rebase_todo(path, ontoOid)`, `run_interactive_rebase(path, ontoOid, entries)`,
 `rename_branch(path, oldName, newName)`, `continue_operation(path)`,
-`abort_operation(path)`, `stage_files(path, paths)`,
+`abort_operation(path)`, `get_conflict_file(path, filePath)`,
+`resolve_conflict_file(path, filePath, resolution)`, `stage_files(path, paths)`,
 `unstage_files(path, paths)`, `discard_files(path, trackedPaths, untrackedPaths)`,
 `apply_working_patch(path, patch, target, reverse)`,
 `stage_all(path)`, `unstage_all(path)`, `commit(path, opts)`,
@@ -295,6 +296,52 @@ The result is `OperationOutcome` tagged `completed`, `stoppedForEdit` or
 in place for the existing Continue/Abort banner. Like GIT-76, both hosts wrap
 the mutation in `blocking_with_clean_result` so the watcher baseline is
 refreshed even when rebase stops.
+
+### Three-way conflict resolver (GIT-83)
+
+`get_conflict_file(path, filePath)` validates `filePath` as a safe repo-relative
+path (no `..`, NUL, leading `-`, `.git` component or symlinked parent; the
+deepest existing part must canonicalize inside the repo root), then reads the
+unmerged index through `git ls-files --unmerged -z -- <path>` and the three
+sides through `git cat-file -p :1:<path>` / `:2:` / `:3:` plus the bounded
+working-tree bytes (2 MiB limit); stage blobs are sized with `git cat-file -s`
+first, and an oversized stage is omitted from the payload with `truncated: true`
+while `hasOurs` / `hasTheirs` still mark the side as present. The `ls-files`
+records are additionally filtered to the exact requested path, so a directory
+path cannot resolve the whole directory. All git calls use argv arrays and the
+shared `GIT_TERMINAL_PROMPT=0` guardrail; no shell is involved.
+
+`resolve_conflict_file(path, filePath, resolution)` accepts the internally
+tagged `ConflictResolution` (`{"mode":"ours" | "theirs" | "delete"}` or
+`{"mode":"content","content":"..."}`), writes `Content` atomically via a
+sibling temp file plus rename — preserving the file's existing CRLF/LF style —
+and stages with `git add -- <path>` / `git rm -f -- <path>` / `git checkout
+--ours|--theirs -- <path>`. Only paths with unmerged index entries are
+accepted. The resolution mutation runs through `blocking_with_clean` in **both**
+hosts; the UI then does one scoped snapshot refresh and auto-advances.
+
+```ts
+interface ConflictFileContent {
+  path: string;
+  conflictKind: 'content' | 'add_add' | 'modify_delete' | 'delete_modify' | 'binary';
+  isBinary: boolean;
+  base: string | null;       // :1:
+  ours: string | null;       // :2:
+  theirs: string | null;     // :3:
+  hasBase: boolean;          // stage presence, even when the text is null
+  hasOurs: boolean;
+  hasTheirs: boolean;
+  workingTree: string | null;
+  oursLabel: string;
+  theirsLabel: string;
+  truncated: boolean;
+}
+type ConflictResolution =
+  | { mode: 'ours' }
+  | { mode: 'theirs' }
+  | { mode: 'content'; content: string }
+  | { mode: 'delete' };
+```
 
 `RepoSnapshot.operation` is `null` or one of `merge`, `rebase`, `cherryPick`,
 `revert`. It is detected cheaply from the worktree's **private** `git_dir`
@@ -488,15 +535,17 @@ Also export `openRepository`, `validatePath`, `getCommitDiff`,
 `checkoutBranch`, `createBranch`, `deleteBranch`, `mergeBranch`, `rebaseBranch`,
 `renameBranch`, `continueOperation`, `abortOperation`, `stageFiles`,
 `unstageFiles`, `discardFiles`, `stageAll`, `unstageAll`, `commitChanges`,
-`headLabel`.
+`squashCommits`, `createFixupCommit`, `headLabel`.
 `checkoutBranch`, `createBranch`, `deleteBranch`, `mergeBranch`, `rebaseBranch`,
 `renameBranch`, `continueOperation`, `abortOperation`, `checkoutCommit`,
-`createTag`, `cherryPick`, `revertCommit`, `resetBranch`, `stageFiles`,
-`unstageFiles`, `discardFiles`, `stageAll`, `unstageAll`, `commitChanges`,
-`stashPush`, `stashApply`, `stashPop`, `stashDrop`, `headLabel`.
+`createTag`, `cherryPick`, `revertCommit`, `resetBranch`, `squashCommits`,
+`createFixupCommit`, `stageFiles`, `unstageFiles`, `discardFiles`, `stageAll`,
+`unstageAll`, `commitChanges`, `stashPush`, `stashApply`, `stashPop`,
+`stashDrop`, `headLabel`.
 `checkoutBranch`, `createBranch`, `checkoutCommit`, `createTag`, `cherryPick`,
-`revertCommit`, `resetBranch`, `deleteBranch`, `stageFiles`, `unstageFiles`,
-`discardFiles`, `stageAll`, `unstageAll`, `commitChanges`, `headLabel`.
+`revertCommit`, `resetBranch`, `squashCommits`, `createFixupCommit`,
+`deleteBranch`, `stageFiles`, `unstageFiles`, `discardFiles`, `stageAll`,
+`unstageAll`, `commitChanges`, `headLabel`.
 `checkoutBranch`, `createBranch`, `deleteBranch`, `stageFiles`, `unstageFiles`,
 `discardFiles`, `applyWorkingPatch`, `stageAll`, `unstageAll`, `commitChanges`,
 `stashPush`, `stashApply`, `stashPop`, `stashDrop`, `headLabel`.
@@ -709,6 +758,8 @@ for the decision and rationale.
 | `cherry_pick` | `cherryPick` | `path`, `hash` | `void` |
 | `revert_commit` | `revertCommit` | `path`, `hash` | `void` |
 | `reset_branch` | `resetBranch` | `path`, `hash`, `mode` | `void` |
+| `squash_commits` | `squashCommits` | `path`, `oldestOid`, `message` | `string` |
+| `create_fixup_commit` | `createFixupCommit` | `path`, `targetOid` | `string` |
 | `delete_branch` | `deleteBranch` | `path`, `name`, `force`, `deleteRemote` | `void` |
 | `merge_branch` | `mergeBranch` | `path`, `name`, `noFastForward` | `void` |
 | `rebase_branch` | `rebaseBranch` | `path`, `onto` | `void` |
@@ -717,6 +768,8 @@ for the decision and rationale.
 | `rename_branch` | `renameBranch` | `path`, `oldName`, `newName` | `void` |
 | `continue_operation` | `continueOperation` | `path` | `void` |
 | `abort_operation` | `abortOperation` | `path` | `void` |
+| `get_conflict_file` | `getConflictFile` | `path`, `filePath` | `ConflictFileContent` |
+| `resolve_conflict_file` | `resolveConflictFile` | `path`, `filePath`, `resolution` | `void` |
 | `fetch_remote` | `fetchRemote` | `path` | `void` |
 | `pull_remote` | `pullRemote` | `path` | `void` |
 | `push_remote` | `pushRemote` | `path` | `void` |
@@ -800,6 +853,9 @@ impl GitRepo {
     pub fn cherry_pick(&self, hash: &str) -> Result<()>;            // git cherry-pick <oid>
     pub fn revert_commit(&self, hash: &str) -> Result<()>;          // git revert --no-edit <oid>
     pub fn reset_branch(&self, hash: &str, mode: ResetMode) -> Result<()>;
+    pub fn squash_commits(&self, oldest_oid: &str,
+                          message: &str) -> Result<String>;        // reset --soft + commit -F -
+    pub fn create_fixup_commit(&self, target_oid: &str) -> Result<String>; // commit --fixup=<oid>
 }
 
 #[derive(Serialize, Deserialize)]
@@ -809,10 +865,20 @@ pub enum ResetMode { Soft, Mixed, Hard }  // "soft" | "mixed" | "hard"
 
 `create_tag`'s `message` is sent explicitly (`null` for a lightweight tag) on
 all three surfaces. `reset_branch` takes a flat `mode` string, not a nested
-opts object. All five commands run via `blocking_with_clean` on both hosts,
+opts object. Those five commands run via `blocking_with_clean` on both hosts,
 return `void`, and are followed by exactly one scoped UI `refreshTab`; the
 destructive `checkout --detach` and `reset --hard` paths are confirmed in the
 UI before the command is invoked.
+
+GIT-85 adds `squash_commits` (`path`, `oldestOid`, `message`) and
+`create_fixup_commit` (`path`, `targetOid`). Their params are flat camelCase on
+all three surfaces and both return the new commit OID as a `string`. Both run
+via `blocking_with_clean` on both hosts. `squash_commits` refuses staged
+changes, merge commits inside `oldestOid..HEAD`, a root `oldestOid` and a
+non-ancestor/HEAD target before mutating; it feeds the message to
+`git commit -F -` through stdin and rolls HEAD back to the original commit if
+the commit fails. `create_fixup_commit` requires staged changes and runs
+`git commit --fixup=<oid>` with `GIT_EDITOR=true` / `GIT_TERMINAL_PROMPT=0`.
 
 ### Webview ↔ extension messages (GIT-55)
 
