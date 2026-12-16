@@ -591,6 +591,12 @@ Components (props fixed so owners stay independent):
   GIT-27 against real temporary repositories.
 - Worker G also writes `docs/adr/0001-tech-stack.md` (GIT-6) and `README.md`.
 
+## Force push and remote tag operations (GIT-89)
+
+GIT-89 extends the remote sync contract above with safe history rewriting and
+single-tag publish/delete. See the updated `git-core`, command and frontend
+blocks in this section for the exact signatures and camelCase keys.
+
 ## Remote sync additions (GIT-50)
 
 Backend support for Fetch / Pull / Push and their IPC surface. These extend the
@@ -600,16 +606,85 @@ contract above; all pre-existing commands and types are unchanged.
 
 ```rust
 impl GitRepo {
-    /// `git fetch --all --prune`; clear Network error when no remotes exist.
+    /// Legacy method form keeps its historical `--prune` behaviour: it
+    /// delegates to `fetch_repo(path, Some(true))`.
     pub fn fetch(&self) -> Result<()>;
     /// Plain `git pull` (honours pull.ff / pull.rebase); requires an upstream
     /// and a real branch. Conflicts map to `GitErrorKind::Conflict`.
     pub fn pull(&self) -> Result<()>;
     /// `git push` when an upstream exists, otherwise `git push -u <remote> <branch>`
     /// against `origin` or the sole remote. Detached/unborn HEAD is rejected.
+    /// Delegates to `push_repo(&PushOptions::default())`.
     pub fn push(&self) -> Result<()>;
+    /// Same rules as `push`, with explicit options: `force_with_lease` adds
+    /// `--force-with-lease` (never raw `--force`), `push_tags` adds `--tags`.
+    pub fn push_repo(&self, options: &PushOptions) -> Result<()>;
+    /// Publish one tag: `git push -- <remote> refs/tags/<name>`, returning
+    /// git's combined output.
+    pub fn push_tag(&self, remote: &str, tag_name: &str) -> Result<String>;
+    /// Delete one remote tag: `git push -- <remote> :refs/tags/<name>`.
+    pub fn delete_remote_tag(&self, remote: &str, tag_name: &str) -> Result<String>;
 }
+
+/// GIT-89: camelCase on the wire; absent fields keep historical defaults
+/// (setUpstream defaults to true, the other two to false).
+pub struct PushOptions {
+    pub force_with_lease: bool, // forceWithLease
+    pub set_upstream: bool,     // setUpstream
+    pub push_tags: bool,        // pushTags
+}
+
+// GIT-91: explicit pull strategy. `None` == Default (plain `git pull`).
+pub fn pull_repo(repo_path: &Path, strategy: Option<PullStrategy>) -> Result<OperationOutcome>;
+
+#[serde(rename_all = "kebab-case")]
+pub enum PullStrategy { Default, Merge, Rebase, FfOnly }
 ```
+
+`PullStrategy` is deserialized strictly from its four kebab-case wire values
+(`default` | `merge` | `rebase` | `ff-only`); user strings never become git
+flags. It maps to no flag / `--no-rebase` / `--rebase` / `--ff-only`
+respectively. Every pull runs with `GIT_TERMINAL_PROMPT=0` **and**
+`GIT_EDITOR=true`, so a `--no-rebase` merge commit can never block on an
+editor. A merge/rebase conflict is returned as
+`OperationOutcome::Conflicts` (`{ type: 'conflicts', message }`) with the
+operation state left in place for the existing Continue/Abort banner; other
+failures remain `GitError`s.
+
+## Remote management & fetch --prune (GIT-90)
+
+Adds full remote administration and an opt-in prune. All commands pass values
+as separate argv entries after `--` (never through a shell), inherit
+`GIT_TERMINAL_PROMPT=0`, and reject empty/control-character/leading-dash names
+and URLs. `user:pass@` is redacted from any returned error before a toast shows
+it. `git-core/src/remotes.rs` exposes free functions taking `repo_path`:
+
+```rust
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteInfo {
+    pub name: String,       // -> name
+    pub fetch_url: String,  // -> fetchUrl
+    pub push_url: String,   // -> pushUrl
+}
+
+pub fn list_remotes(repo_path: &Path) -> Result<Vec<RemoteInfo>>;
+pub fn add_remote(repo_path: &Path, name: &str, url: &str) -> Result<()>;
+pub fn set_remote_url(repo_path: &Path, name: &str, url: &str, push_url: Option<&str>) -> Result<()>;
+pub fn remove_remote(repo_path: &Path, name: &str) -> Result<()>;
+pub fn set_branch_upstream(repo_path: &Path, branch: &str, upstream: Option<&str>) -> Result<()>;
+pub fn fetch_repo(repo_path: &Path, prune: Option<bool>) -> Result<()>;
+```
+
+`git remote -v` prints a fetch and a push line per remote; `list_remotes` folds
+them into one `RemoteInfo` each. `--prune` is only passed when `prune` is
+`Some(true)`; plain fetch leaves stale remote-tracking refs in place.
+
+Both hosts wrap `fetch_repo`, `add_remote`, `set_remote_url`, `remove_remote`
+and `set_branch_upstream` in `blocking_with_clean` (listing is read-only and
+uses the plain blocking pool). The UI exposes a Remote Manager modal (list,
+add, edit URL, fetch & prune, confirmed remove), a Fetch split-button, branch
+upstream actions and command-palette entries.
 
 All git invocations inherit `GIT_TERMINAL_PROMPT=0` from the shared
 `git-core/src/util.rs` command builder, so credential prompts can never hang
@@ -622,23 +697,95 @@ actionable messages; pull merge/rebase conflicts map to
 ### Tauri commands (`src-tauri/src/commands.rs`, registered in `src-tauri/src/lib.rs`)
 
 ```rust
-async fn fetch_remote(path: String, state: State<_, WatcherState>) -> Result<()>;
-async fn pull_remote(path: String, state: State<_, WatcherState>) -> Result<()>;
-async fn push_remote(path: String, state: State<_, WatcherState>) -> Result<()>;
+async fn fetch_repo(path: String, prune: Option<bool>, state: State<_, WatcherState>) -> Result<()>;
+async fn pull_remote(
+    path: String,
+    strategy: Option<PullStrategy>,
+    state: State<_, WatcherState>,
+) -> Result<OperationOutcome>;
+async fn push_remote(
+    path: String,
+    options: Option<PushOptions>,
+    state: State<_, WatcherState>,
+) -> Result<()>;
+async fn push_tag(
+    path: String,
+    remote: String,
+    tag_name: String,
+    state: State<_, WatcherState>,
+) -> Result<String>;
+async fn delete_remote_tag(
+    path: String,
+    remote: String,
+    tag_name: String,
+    state: State<_, WatcherState>,
+) -> Result<String>;
+// GIT-90
+async fn list_remotes(path: String) -> Result<Vec<RemoteInfo>>;
+async fn add_remote(path: String, name: String, url: String, state: State<_, WatcherState>) -> Result<()>;
+async fn set_remote_url(path: String, name: String, url: String, push_url: Option<String>, state: State<_, WatcherState>) -> Result<()>;
+async fn remove_remote(path: String, name: String, state: State<_, WatcherState>) -> Result<()>;
+async fn set_branch_upstream(path: String, branch: String, upstream: Option<String>, state: State<_, WatcherState>) -> Result<()>;
 ```
 
-Each uses `blocking_with_clean`: the network I/O runs on the blocking pool and
-`WatcherState` is refreshed so the next external-change poll is not confused by
-our own sync. Each returns `void`; the UI then issues one scoped snapshot
-refresh (GIT-63).
+Fetch, push and tag commands use `blocking_with_clean`: the network I/O runs on the blocking
+pool and `WatcherState` is refreshed so the next external-change poll is not
+confused by our own sync. `push_remote` returns `void` and the UI issues one scoped
+snapshot refresh (GIT-63); the tag commands return git's output as a `string`. Pull uses
+`blocking_with_clean_result` (GIT-91) so a merge/rebase conflict still refreshes the
+baseline and returns an `OperationOutcome`; the UI refreshes the originating tab and
+shows the operation banner immediately.
+
+GIT-89 security rules: every mutating push command above (both hosts) validates
+the remote (non-empty, no leading `-`, present in `git remote`) and every tag
+name (`git check-ref-format refs/tags/<name>`, no leading `-`) before spawning
+`git`. Explicit refspecs (`refs/tags/<name>` / `:refs/tags/<name>`) mean a tag
+name shared with a branch can never delete a remote branch. All commands
+inherit `GIT_TERMINAL_PROMPT=0`; raw `--force` is never emitted.
 
 ### Frontend (`ui/src/api.ts`)
 
 ```ts
-fetchRemote(path: string): Promise<void>  // invoke('fetch_remote', { path })
-pullRemote(path: string): Promise<void>   // invoke('pull_remote', { path })
-pushRemote(path: string): Promise<void>   // invoke('push_remote', { path })
+fetchRepo(path: string, prune?: boolean): Promise<void> // invoke('fetch_repo', { path, prune })
+pullRemote(path: string, strategy?: PullStrategy | null): Promise<OperationOutcome>
+    // invoke('pull_remote', { path, strategy })
+pushRepo(path: string, options?: PushOptions): Promise<void> // invoke('push_remote', { path, options }); pushRemote is a legacy alias
+pushTag(path: string, remote: string, tagName: string): Promise<string>
+deleteRemoteTag(path: string, remote: string, tagName: string): Promise<string>
+// GIT-90
+listRemotes(path: string): Promise<RemoteInfo[]>        // invoke('list_remotes', { path })
+addRemote(path: string, name: string, url: string): Promise<void>
+setRemoteUrl(path: string, name: string, url: string, pushUrl: string | null): Promise<void>
+removeRemote(path: string, name: string): Promise<void>
+setBranchUpstream(path: string, branch: string, upstream: string | null): Promise<void>
 ```
+
+`PullStrategy` is a flat string parameter on all three surfaces (ui, Tauri and
+git-rpc), never nested inside an `opts` object. `strategy: null` or an omitted
+field means "Git config default".
+
+### Pull strategy selector (GIT-91)
+
+The TopBar Pull control is a split button. Its primary click invokes
+`pullRemote(path, config.defaultPullStrategy)` with a tooltip naming the active
+strategy (`Pull (Rebase)`); the caret menu offers `Pull (Merge)`,
+`Pull (Rebase)`, `Pull (Fast-Forward Only)`, `Pull (Git Config Default)` and a
+"Set as Default Strategy" item that persists the highlighted choice. Palette
+commands `Pull (Merge)`, `Pull (Rebase)` and `Pull (Fast-Forward Only)` call the
+same handler with an explicit strategy.
+
+`AppConfig.defaultPullStrategy` is persisted with the other preferences through
+`HostBridge.getStoredValue` / `setStoredValue` (`git.settings.config`) and is
+validated against the four allowed values on every load, host event and write.
+The VS Code extension contributes `gitClient.defaultPullStrategy`
+(`default | merge | rebase | ff-only`, default `default`) and pushes it into the
+webview's config event (`HostConfig.defaultPullStrategy`) on `ready` and on
+setting changes; the webview keeps it in `setState` storage when the user
+overrides the default in-app.
+
+A pull returning `{ type: 'conflicts' }` triggers exactly one scoped refresh of
+the originating tab, so `RepoSnapshot.operation` shows the in-progress
+Continue/Abort banner and the conflicted files appear without another click.
 
 ## Dual-host architecture and JSON-RPC wire contract (GIT-53 / GIT-52)
 
@@ -777,9 +924,16 @@ for the decision and rationale.
 | `abort_operation` | `abortOperation` | `path` | `void` |
 | `get_conflict_file` | `getConflictFile` | `path`, `filePath` | `ConflictFileContent` |
 | `resolve_conflict_file` | `resolveConflictFile` | `path`, `filePath`, `resolution` | `void` |
-| `fetch_remote` | `fetchRemote` | `path` | `void` |
-| `pull_remote` | `pullRemote` | `path` | `void` |
-| `push_remote` | `pushRemote` | `path` | `void` |
+| `fetch_repo` | `fetchRepo` | `path`, `prune` (optional) | `void` |
+| `pull_remote` | `pullRemote` | `path`, `strategy` | `OperationOutcome` |
+| `push_remote` | `pushRepo` | `path`, `options` (optional) | `void` |
+| `push_tag` | `pushTag` | `path`, `remote`, `tagName` | `string` |
+| `delete_remote_tag` | `deleteRemoteTag` | `path`, `remote`, `tagName` | `string` |
+| `list_remotes` | `listRemotes` | `path` | `RemoteInfo[]` |
+| `add_remote` | `addRemote` | `path`, `name`, `url` | `void` |
+| `set_remote_url` | `setRemoteUrl` | `path`, `name`, `url`, `pushUrl` (optional) | `void` |
+| `remove_remote` | `removeRemote` | `path`, `name` | `void` |
+| `set_branch_upstream` | `setBranchUpstream` | `path`, `branch`, `upstream` (optional) | `void` |
 | `stage_files` | `stageFiles` | `path`, `paths` | `WorkingTreeStatus` |
 | `unstage_files` | `unstageFiles` | `path`, `paths` | `WorkingTreeStatus` |
 | `discard_files` | `discardFiles` | `path`, `trackedPaths`, `untrackedPaths` | `WorkingTreeStatus` |

@@ -48,6 +48,10 @@ export interface SidebarProps {
   onLockWorktree(path: string): void;
   onUnlockWorktree(path: string): void;
   onRemoveWorktree(path: string): void;
+  /** GIT-90: remote manager and local-branch upstream tracking. */
+  onManageRemotes(): void;
+  onSetUpstream(branch: string): void;
+  onUnsetUpstream(branch: string): void;
   /** GIT-72: stash apply/pop are immediate; drop is confirmed in App. */
   onStashApply(reference: string): void;
   onStashPop(reference: string): void;
@@ -56,6 +60,12 @@ export interface SidebarProps {
   stashBusy?: boolean;
   /** GIT-100: clipboard feedback for copy-branch-name actions. */
   onToast?(kind: 'info' | 'error', message: string): void;
+  /** GIT-89: tag row actions open a confirmed dialog in App; the remote picker
+   * defaults to origin, so Sidebar only reports which tag was chosen. */
+  onPushTag?(tagName: string): void;
+  onDeleteRemoteTag?(tagName: string): void;
+  /** Disable tag row actions while a remote tag mutation is in flight. */
+  tagBusy?: boolean;
 }
 
 interface MenuState {
@@ -87,6 +97,9 @@ interface MenuState {
   compareLabel: string;
   /** GIT-100: full branch name to copy; set only for local/remote branch rows. */
   copyBranchName: string | null;
+  /** GIT-90: local branch whose upstream may be set / cleared. */
+  setUpstreamBranch: string | null;
+  unsetUpstreamBranch: string | null;
   stashReference: string | null;
 }
 
@@ -102,7 +115,7 @@ interface MenuActions {
 // items). Estimate its footprint so a right-click near an edge cannot push it
 // off-screen and clip the actions.
 const MENU_WIDTH = 240;
-const MENU_HEIGHT = 280;
+const MENU_HEIGHT = 340;
 
 function clampMenuPosition(x: number, y: number): { left: number; top: number } {
   if (typeof window === 'undefined') return { left: x, top: y };
@@ -122,11 +135,12 @@ function matches(filter: string, ...values: (string | null | undefined)[]): bool
 const REF_WINDOW = 100;
 const AUTO_COLLAPSE_ABOVE = 100;
 
-type SectionKey = 'local' | 'remote' | 'tags' | 'stashes' | 'worktrees';
+type SectionKey = 'remotes' | 'local' | 'remote' | 'tags' | 'stashes' | 'worktrees';
 type SectionState = Record<SectionKey, boolean>;
 type SectionLimits = Record<SectionKey, number>;
 
 const initialLimits = (): SectionLimits => ({
+  remotes: REF_WINDOW,
   local: REF_WINDOW,
   remote: REF_WINDOW,
   tags: REF_WINDOW,
@@ -136,6 +150,7 @@ const initialLimits = (): SectionLimits => ({
 
 function initialSections(snapshot: RepoSnapshot): SectionState {
   return {
+    remotes: true,
     local: true,
     remote: (snapshot.remoteBranches?.length ?? 0) <= AUTO_COLLAPSE_ABOVE,
     tags: (snapshot.tags?.length ?? 0) <= AUTO_COLLAPSE_ABOVE,
@@ -269,6 +284,10 @@ interface RefRowProps {
   onMenu(x: number, y: number): void;
   /** GIT-100: supplied only for local/remote branch rows. */
   onCopy?(): void;
+  /** GIT-89: supplied only for tag rows. */
+  onTagPush?(): void;
+  onTagDelete?(): void;
+  tagBusy?: boolean;
 }
 
 function RefRow({
@@ -290,6 +309,9 @@ function RefRow({
   onDelete,
   onMenu,
   onCopy,
+  onTagPush,
+  onTagDelete,
+  tagBusy = false,
 }: RefRowProps) {
   const rowTitle = title ?? label;
   return (
@@ -360,6 +382,36 @@ function RefRow({
                 strokeLinecap="round"
               />
             </svg>
+          </button>
+        )}
+        {onTagPush && (
+          <button
+            className="row-action"
+            type="button"
+            title="Push tag to remote…"
+            aria-label={`Push tag ${rowTitle} to remote`}
+            disabled={tagBusy}
+            onClick={(event) => {
+              event.stopPropagation();
+              onTagPush();
+            }}
+          >
+            ↑
+          </button>
+        )}
+        {onTagDelete && (
+          <button
+            className="row-action row-action--danger"
+            type="button"
+            title="Delete remote tag…"
+            aria-label={`Delete remote tag ${rowTitle}`}
+            disabled={tagBusy}
+            onClick={(event) => {
+              event.stopPropagation();
+              onTagDelete();
+            }}
+          >
+            ⌫
           </button>
         )}
         <button
@@ -568,11 +620,17 @@ export function Sidebar({
   onLockWorktree,
   onUnlockWorktree,
   onRemoveWorktree,
+  onManageRemotes,
+  onSetUpstream,
+  onUnsetUpstream,
   onStashApply,
   onStashPop,
   onStashDrop,
   stashBusy = false,
   onToast,
+  onPushTag,
+  onDeleteRemoteTag,
+  tagBusy = false,
 }: SidebarProps) {
   const [filter, setFilter] = useState('');
   // Typing in the filter stays responsive even with thousands of refs: the
@@ -634,6 +692,16 @@ export function Sidebar({
     ),
     [snapshot.remoteBranches, deferredFilter],
   );
+  // GIT-90: configured remote names are derivable from remote-tracking refs, so
+  // the Remotes header needs no extra IPC round trip on every snapshot.
+  const remoteNames = useMemo(
+    () => [...new Set((snapshot.remoteBranches ?? []).map((branch) => branch.remote))].sort(),
+    [snapshot.remoteBranches],
+  );
+  const filteredRemoteNames = useMemo(
+    () => remoteNames.filter((name) => matches(deferredFilter, name)),
+    [remoteNames, deferredFilter],
+  );
   const tags = useMemo(
     () => (snapshot.tags ?? []).filter((tag) => matches(deferredFilter, tag.name)),
     [snapshot.tags, deferredFilter],
@@ -652,7 +720,13 @@ export function Sidebar({
   const remoteTree = useMemo(() => buildRemoteBranchTree(remoteBranches), [remoteBranches]);
 
   const hasMatches =
-    localBranches.length + remoteBranches.length + tags.length + stashes.length + worktrees.length > 0;
+    localBranches.length +
+      remoteBranches.length +
+      filteredRemoteNames.length +
+      tags.length +
+      stashes.length +
+      worktrees.length >
+    0;
   // A filter should reveal matching refs even in sections that start collapsed
   // (big remote/tag lists). Derive the open state so the user's saved section
   // preferences are untouched and return when the filter is cleared.
@@ -701,6 +775,8 @@ export function Sidebar({
     actions: MenuActions,
     compareHash: string | null = null,
     compareLabel: string = label,
+    setUpstreamBranch: string | null = null,
+    unsetUpstreamBranch: string | null = null,
     tagName: string | null = null,
   ) =>
     setMenu({
@@ -723,6 +799,8 @@ export function Sidebar({
       wtMain: false,
       compareHash,
       compareLabel,
+      setUpstreamBranch,
+      unsetUpstreamBranch,
       stashReference: null,
     });
 
@@ -773,6 +851,8 @@ export function Sidebar({
       compareHash: null,
       compareLabel: '',
       copyBranchName: null,
+      setUpstreamBranch: null,
+      unsetUpstreamBranch: null,
       stashReference: null,
     });
   };
@@ -804,6 +884,8 @@ export function Sidebar({
       compareHash: null,
       compareLabel: '',
       copyBranchName: null,
+      setUpstreamBranch: null,
+      unsetUpstreamBranch: null,
       stashReference: stash.reference,
     });
 
@@ -891,6 +973,8 @@ export function Sidebar({
                         },
                         node.branch.isActive ? null : node.branch.tipHash,
                         node.branch.name,
+                        node.branch.name,
+                        node.branch.upstream ? node.branch.name : null,
                       )
                     }
                   />
@@ -902,6 +986,43 @@ export function Sidebar({
                   onClick={() => setLimits((prev) => ({ ...prev, local: prev.local + REF_WINDOW }))}
                 />
               )}
+            </Section>
+
+            <Section
+              title="Remotes"
+              count={filteredRemoteNames.length}
+              total={remoteNames.length}
+              open={sections.remotes || (hasFilter && filteredRemoteNames.length > 0)}
+              onToggle={() => toggle('remotes')}
+              actions={
+                <button
+                  className="section-action"
+                  type="button"
+                  aria-label="Manage remotes"
+                  title="Add, edit or remove remotes"
+                  onClick={onManageRemotes}
+                >
+                  <span aria-hidden="true">⚙</span> Manage
+                </button>
+              }
+            >
+              {remoteNames.length === 0 && !hasFilter && (
+                <div className="sidebar-empty">No remotes configured</div>
+              )}
+              {filteredRemoteNames
+                .slice(0, limits.remotes)
+                .map((name) => (
+                  <button
+                    className="ref-row remote-summary-row"
+                    type="button"
+                    key={name}
+                    title={`Remote ${name} — open the manager to edit its URLs`}
+                    onClick={onManageRemotes}
+                  >
+                    <span className="ref-icon" aria-hidden="true">⇄</span>
+                    <span className="ref-name">{name}</span>
+                  </button>
+                ))}
             </Section>
 
             <Section
@@ -994,6 +1115,9 @@ export function Sidebar({
                     onCheckout={() => undefined}
                     onNewBranch={onNewBranch}
                     onDelete={() => onDeleteTag(tag.name)}
+                    onTagPush={onPushTag ? () => onPushTag(tag.name) : undefined}
+                    onTagDelete={onDeleteRemoteTag ? () => onDeleteRemoteTag(tag.name) : undefined}
+                    tagBusy={tagBusy}
                     onMenu={(x, y) =>
                       openMenu(
                         { clientX: x, clientY: y },
@@ -1009,6 +1133,8 @@ export function Sidebar({
                         },
                         null,
                         tag.name,
+                        null,
+                        null,
                         tag.name,
                       )
                     }
@@ -1226,8 +1352,8 @@ export function Sidebar({
             </>
           ) : (
             <>
-              {/* GIT-92: tag rows get tag-specific actions; the generic branch
-                  Checkout/Delete items do not apply to tags. */}
+              {/* GIT-92 + GIT-89: tag rows get tag-specific actions; the generic
+                  branch Checkout/Delete items do not apply to tags. */}
               {menu.tagName && (
                 <>
                   <button
@@ -1242,6 +1368,20 @@ export function Sidebar({
                   >
                     Inspect tag details
                   </button>
+                  {onPushTag && (
+                    <button
+                      className="context-item"
+                      type="button"
+                      title="Publish this tag to a remote (origin by default)"
+                      disabled={tagBusy}
+                      onClick={() => {
+                        onPushTag(menu.tagName as string);
+                        setMenu(null);
+                      }}
+                    >
+                      Push Tag to Remote…
+                    </button>
+                  )}
                   <button
                     className="context-item context-item--danger"
                     type="button"
@@ -1252,6 +1392,20 @@ export function Sidebar({
                   >
                     Delete tag…
                   </button>
+                  {onDeleteRemoteTag && (
+                    <button
+                      className="context-item context-item--danger"
+                      type="button"
+                      title="Delete this tag from a remote (origin by default)"
+                      disabled={tagBusy}
+                      onClick={() => {
+                        onDeleteRemoteTag(menu.tagName as string);
+                        setMenu(null);
+                      }}
+                    >
+                      Delete Remote Tag…
+                    </button>
+                  )}
                 </>
               )}
               {menu.checkoutName && (
@@ -1315,6 +1469,32 @@ export function Sidebar({
                   }}
                 >
                   Compare with current branch
+                </button>
+              )}
+              {menu.setUpstreamBranch && (
+                <button
+                  className="context-item"
+                  type="button"
+                  title="Choose a remote branch to track"
+                  onClick={() => {
+                    onSetUpstream(menu.setUpstreamBranch as string);
+                    setMenu(null);
+                  }}
+                >
+                  Set Upstream…
+                </button>
+              )}
+              {menu.unsetUpstreamBranch && (
+                <button
+                  className="context-item"
+                  type="button"
+                  title="Stop tracking this branch's upstream"
+                  onClick={() => {
+                    onUnsetUpstream(menu.unsetUpstreamBranch as string);
+                    setMenu(null);
+                  }}
+                >
+                  Unset Upstream
                 </button>
               )}
               <button

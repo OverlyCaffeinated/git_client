@@ -98,6 +98,13 @@ export type HistoryScope = 'currentBranch' | 'allRefs';
 /** `git reset` mode for `resetBranch` (GIT-74); mirrors `git_core::ResetMode`. */
 export type ResetMode = 'soft' | 'mixed' | 'hard';
 
+/**
+ * GIT-91: wire values of `git_core::PullStrategy` (serde kebab-case). `default`
+ * honours the repository/global `pull.*` config; the other three map to
+ * `--no-rebase`, `--rebase` and `--ff-only` respectively.
+ */
+export type PullStrategy = 'default' | 'merge' | 'rebase' | 'ff-only';
+
 /** Options for one page of history. Omitted/null fields use defaults. */
 export interface HistoryOptions {
   /** Default 1000, clamped to 1..=5000. */
@@ -223,6 +230,16 @@ export interface WorkingTreeStatus {
 export interface DiscardOptions {
   trackedPaths: string[];
   untrackedPaths: string[];
+}
+
+/**
+ * One configured remote, folded from the two lines `git remote -v` prints
+ * (GIT-90). `pushUrl` may be empty when it matches the fetch URL.
+ */
+export interface RemoteInfo {
+  name: string;
+  fetchUrl: string;
+  pushUrl: string;
 }
 
 /** One entry from `git worktree list --porcelain` (GIT-68). */
@@ -558,6 +575,22 @@ export interface GitCommandLogEntry {
   isMutation: boolean;
 }
 
+// --- GIT-89: safe force push and remote tag operations -----------------------
+
+/** `git_core::PushOptions` (serde camelCase). All fields are optional so an
+ * empty object keeps the historical push behaviour; force always means lease. */
+export interface PushOptions {
+  forceWithLease?: boolean;
+  setUpstream?: boolean;
+  pushTags?: boolean;
+}
+
+/** Optional recovery action rendered as a button on an error toast. */
+export interface ToastAction {
+  label: string;
+  onClick(): void;
+}
+
 /** Notification shown by `ErrorToasts`. */
 export interface Toast {
   id: string;
@@ -566,4 +599,6 @@ export interface Toast {
   hint?: string;
   details?: string;
   friendly?: string;
+  /** e.g. retry a rejected push as a confirmed force-with-lease push. */
+  action?: ToastAction;
 }
