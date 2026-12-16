@@ -114,6 +114,8 @@ pub fn run() {
             commands::fetch_remote,
             commands::pull_remote,
             commands::push_remote,
+            commands::push_tag,
+            commands::delete_remote_tag,
             commands::stage_files,
             commands::unstage_files,
             commands::discard_files,

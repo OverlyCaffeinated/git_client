@@ -14,7 +14,7 @@ use common::{
 };
 use git_core::{
     graph, BranchOptions, CommitOptions, CommitSummary, Decoration, FileStatus, GitErrorKind,
-    GitRepo, HistoryOptions, HistoryScope, LineOrigin, RepoOperation, SnapshotOptions,
+    GitRepo, HistoryOptions, HistoryScope, LineOrigin, PushOptions, RepoOperation, SnapshotOptions,
 };
 
 /// `walk_history` must be topological, and every parent must be present in the
@@ -1200,6 +1200,154 @@ fn push_sets_upstream_on_first_push_and_rejects_bad_states() {
         err.message
     );
     assert_eq!(ff_remote.tip(&base.branch), peer_tip);
+}
+
+// ---------------------------------------------------------------------------
+// GIT-89 — safe force push and remote tag operations
+// ---------------------------------------------------------------------------
+
+/// Add a local edit and amend the published commit, without fetching.
+fn amend_head(root: &std::path::Path, file: &str, content: &str) {
+    write_text(root, file, content);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "--amend", "-m", "rewritten history"]);
+}
+
+#[test]
+fn force_with_lease_rewrites_an_amended_push_but_a_normal_push_fails() {
+    let (remote, local) = local_with_bare_remote("push-lease");
+    let root = local.path();
+    let branch = local.branch.clone();
+    let published = git_text(root, &["rev-parse", "HEAD"]);
+    assert_eq!(remote.tip(&branch), published);
+
+    amend_head(root, "base.txt", "amended locally\n");
+    let rewritten = git_text(root, &["rev-parse", "HEAD"]);
+    assert_ne!(rewritten, published);
+
+    // A plain push is rejected: the remote would lose the published commit.
+    let err = local.repo.push().expect_err("non-fast-forward push");
+    assert_eq!(err.kind, GitErrorKind::Network, "{err:?}");
+    assert_eq!(remote.tip(&branch), published, "remote must be untouched");
+
+    // The lease allows the rewrite because our tracking ref still matches the
+    // remote (nobody else published in the meantime).
+    local
+        .repo
+        .push_repo(&PushOptions {
+            force_with_lease: true,
+            ..PushOptions::default()
+        })
+        .expect("force-with-lease push");
+    assert_eq!(remote.tip(&branch), rewritten);
+}
+
+#[test]
+fn force_with_lease_refuses_to_overwrite_an_unseen_remote_commit() {
+    let (remote, local) = local_with_bare_remote("push-lease-unseen");
+    let root = local.path();
+    let branch = local.branch.clone();
+
+    // A teammate publishes a commit. The local clone deliberately does NOT
+    // fetch, so its tracking ref still points at the old remote tip.
+    let peer = clone_remote(&remote.url(), "push-lease-unseen-peer");
+    write_text(peer.path(), "peer.txt", "from the peer\n");
+    let peer_tip = commit_all(peer.path(), "peer commit");
+    git(peer.path(), &["push", "-q", "origin", &branch]);
+
+    amend_head(root, "base.txt", "local rewrite\n");
+
+    let err = local
+        .repo
+        .push_repo(&PushOptions {
+            force_with_lease: true,
+            ..PushOptions::default()
+        })
+        .expect_err("lease must protect the unseen commit");
+    assert_eq!(err.kind, GitErrorKind::Network, "{err:?}");
+    assert_eq!(
+        remote.tip(&branch),
+        peer_tip,
+        "unseen remote commit must survive"
+    );
+}
+
+#[test]
+fn push_tag_and_delete_remote_tag_only_touch_tag_refs() {
+    let (remote, local) = local_with_bare_remote("push-tag");
+    let root = local.path();
+    let branch = local.branch.clone();
+    let branch_tip = git_text(root, &["rev-parse", &format!("refs/heads/{branch}")]);
+    git(root, &["tag", "v1"]);
+
+    let output = local.repo.push_tag("origin", "v1").expect("publish tag");
+    assert!(
+        output.contains("v1") || output.is_empty(),
+        "push output should mention the tag: {output:?}"
+    );
+    assert!(
+        git_allow_fail(
+            Path::new(&remote.url()),
+            &["show-ref", "--verify", "--quiet", "refs/tags/v1"],
+        )
+        .status
+        .success(),
+        "tag must exist on the bare remote"
+    );
+
+    local
+        .repo
+        .delete_remote_tag("origin", "v1")
+        .expect("delete remote tag");
+    assert!(
+        !git_allow_fail(
+            Path::new(&remote.url()),
+            &["show-ref", "--verify", "--quiet", "refs/tags/v1"],
+        )
+        .status
+        .success(),
+        "remote tag must be gone"
+    );
+
+    // Neither operation touched local tags or local branches.
+    assert!(
+        git_allow_fail(root, &["show-ref", "--verify", "--quiet", "refs/tags/v1"])
+            .status
+            .success(),
+        "local tag must remain"
+    );
+    assert_eq!(
+        git_text(root, &["rev-parse", &format!("refs/heads/{branch}")]),
+        branch_tip,
+        "local branch must be untouched"
+    );
+    assert!(remote.has_branch(&branch), "remote branch must be untouched");
+
+    // Invalid inputs are rejected before any push happens.
+    assert_eq!(
+        local
+            .repo
+            .push_tag("origin", "--delete")
+            .expect_err("option-like tag")
+            .kind,
+        GitErrorKind::Other
+    );
+    assert_eq!(
+        local
+            .repo
+            .delete_remote_tag("--upload-pack=x", "v1")
+            .expect_err("option-like remote")
+            .kind,
+        GitErrorKind::Network
+    );
+    assert_eq!(
+        local
+            .repo
+            .push_tag("missing-remote", "v1")
+            .expect_err("unknown remote")
+            .kind,
+        GitErrorKind::Network
+    );
 }
 
 // ---------------------------------------------------------------------------

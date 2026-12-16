@@ -591,6 +591,12 @@ Components (props fixed so owners stay independent):
   GIT-27 against real temporary repositories.
 - Worker G also writes `docs/adr/0001-tech-stack.md` (GIT-6) and `README.md`.
 
+## Force push and remote tag operations (GIT-89)
+
+GIT-89 extends the remote sync contract above with safe history rewriting and
+single-tag publish/delete. See the updated `git-core`, command and frontend
+blocks in this section for the exact signatures and camelCase keys.
+
 ## Remote sync additions (GIT-50)
 
 Backend support for Fetch / Pull / Push and their IPC surface. These extend the
@@ -607,7 +613,24 @@ impl GitRepo {
     pub fn pull(&self) -> Result<()>;
     /// `git push` when an upstream exists, otherwise `git push -u <remote> <branch>`
     /// against `origin` or the sole remote. Detached/unborn HEAD is rejected.
+    /// Delegates to `push_repo(&PushOptions::default())`.
     pub fn push(&self) -> Result<()>;
+    /// Same rules as `push`, with explicit options: `force_with_lease` adds
+    /// `--force-with-lease` (never raw `--force`), `push_tags` adds `--tags`.
+    pub fn push_repo(&self, options: &PushOptions) -> Result<()>;
+    /// Publish one tag: `git push -- <remote> refs/tags/<name>`, returning
+    /// git's combined output.
+    pub fn push_tag(&self, remote: &str, tag_name: &str) -> Result<String>;
+    /// Delete one remote tag: `git push -- <remote> :refs/tags/<name>`.
+    pub fn delete_remote_tag(&self, remote: &str, tag_name: &str) -> Result<String>;
+}
+
+/// GIT-89: camelCase on the wire; absent fields keep historical defaults
+/// (setUpstream defaults to true, the other two to false).
+pub struct PushOptions {
+    pub force_with_lease: bool, // forceWithLease
+    pub set_upstream: bool,     // setUpstream
+    pub push_tags: bool,        // pushTags
 }
 ```
 
@@ -624,20 +647,45 @@ actionable messages; pull merge/rebase conflicts map to
 ```rust
 async fn fetch_remote(path: String, state: State<_, WatcherState>) -> Result<()>;
 async fn pull_remote(path: String, state: State<_, WatcherState>) -> Result<()>;
-async fn push_remote(path: String, state: State<_, WatcherState>) -> Result<()>;
+async fn push_remote(
+    path: String,
+    options: Option<PushOptions>,
+    state: State<_, WatcherState>,
+) -> Result<()>;
+async fn push_tag(
+    path: String,
+    remote: String,
+    tag_name: String,
+    state: State<_, WatcherState>,
+) -> Result<String>;
+async fn delete_remote_tag(
+    path: String,
+    remote: String,
+    tag_name: String,
+    state: State<_, WatcherState>,
+) -> Result<String>;
 ```
 
 Each uses `blocking_with_clean`: the network I/O runs on the blocking pool and
 `WatcherState` is refreshed so the next external-change poll is not confused by
-our own sync. Each returns `void`; the UI then issues one scoped snapshot
-refresh (GIT-63).
+our own sync. `push_remote` returns `void` and the UI issues one scoped snapshot
+refresh (GIT-63); the tag commands return git's output as a `string`.
+
+GIT-89 security rules: every mutating push command above (both hosts) validates
+the remote (non-empty, no leading `-`, present in `git remote`) and every tag
+name (`git check-ref-format refs/tags/<name>`, no leading `-`) before spawning
+`git`. Explicit refspecs (`refs/tags/<name>` / `:refs/tags/<name>`) mean a tag
+name shared with a branch can never delete a remote branch. All commands
+inherit `GIT_TERMINAL_PROMPT=0`; raw `--force` is never emitted.
 
 ### Frontend (`ui/src/api.ts`)
 
 ```ts
 fetchRemote(path: string): Promise<void>  // invoke('fetch_remote', { path })
 pullRemote(path: string): Promise<void>   // invoke('pull_remote', { path })
-pushRemote(path: string): Promise<void>   // invoke('push_remote', { path })
+pushRepo(path: string, options?: PushOptions): Promise<void> // invoke('push_remote', { path, options }); pushRemote is a legacy alias
+pushTag(path: string, remote: string, tagName: string): Promise<string>
+deleteRemoteTag(path: string, remote: string, tagName: string): Promise<string>
 ```
 
 ## Dual-host architecture and JSON-RPC wire contract (GIT-53 / GIT-52)
@@ -777,7 +825,9 @@ for the decision and rationale.
 | `resolve_conflict_file` | `resolveConflictFile` | `path`, `filePath`, `resolution` | `void` |
 | `fetch_remote` | `fetchRemote` | `path` | `void` |
 | `pull_remote` | `pullRemote` | `path` | `void` |
-| `push_remote` | `pushRemote` | `path` | `void` |
+| `push_remote` | `pushRepo` | `path`, `options` (optional) | `void` |
+| `push_tag` | `pushTag` | `path`, `remote`, `tagName` | `string` |
+| `delete_remote_tag` | `deleteRemoteTag` | `path`, `remote`, `tagName` | `string` |
 | `stage_files` | `stageFiles` | `path`, `paths` | `WorkingTreeStatus` |
 | `unstage_files` | `unstageFiles` | `path`, `paths` | `WorkingTreeStatus` |
 | `discard_files` | `discardFiles` | `path`, `trackedPaths`, `untrackedPaths` | `WorkingTreeStatus` |

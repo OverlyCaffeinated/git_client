@@ -24,10 +24,11 @@ import type {
   HistoryScope,
   RepoSnapshot,
   Toast,
+  ToastAction,
   WorkingTreeStatus,
 } from './types';
 
-export type { Toast } from './types';
+export type { Toast, ToastAction } from './types';
 
 export type DetailTab = 'inspector' | 'changes';
 
@@ -221,7 +222,7 @@ export interface AppState {
   closeTab(id: string): void;
   selectTab(id: string): void;
   setDetailTab(tab: DetailTab): void;
-  pushToast(kind: string, message: string, details?: string): void;
+  pushToast(kind: string, message: string, details?: string, action?: ToastAction): void;
   dismissToast(id: string): void;
   selectCommit(hash: string | null): void;
 }
@@ -236,13 +237,19 @@ interface ErrorLike {
 let toastSequence = 0;
 let tabSequence = 0;
 
-function makeToast(kind: string, message: string, details?: string): Toast {
+function makeToast(
+  kind: string,
+  message: string,
+  details?: string,
+  action?: ToastAction,
+): Toast {
   toastSequence += 1;
   return {
     id: `toast-${Date.now()}-${toastSequence}`,
     kind,
     message,
     details,
+    action,
   };
 }
 
@@ -523,9 +530,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const openHostSettings =
     typeof host.openSettings === 'function' ? hostOpenSettings : undefined;
 
-  const pushToast = useCallback((kind: string, message: string, details?: string) => {
-    setToasts((prev) => [...prev, makeToast(kind, message, details)].slice(-8));
-  }, []);
+  const pushToast = useCallback(
+    (kind: string, message: string, details?: string, action?: ToastAction) => {
+      setToasts((prev) => [...prev, makeToast(kind, message, details, action)].slice(-8));
+    },
+    [],
+  );
 
   const reportError = useCallback((error: unknown) => {
     setToasts((prev) => [...prev, toastFromError(error)].slice(-8));

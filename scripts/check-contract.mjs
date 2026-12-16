@@ -30,6 +30,7 @@ const sources = {
   lib: read('src-tauri/src/lib.rs'),
   rpc: read('git-rpc/src/main.rs'),
   types: read('ui/src/types.ts'),
+  remotes: read('git-core/src/remotes.rs'),
   model: read('git-core/src/model.rs'),
   diff: read('git-core/src/diff.rs'),
   conflicts: read('git-core/src/conflicts.rs'),
@@ -264,6 +265,13 @@ for (const [method, key] of [
   ['lock_worktree', 'reason'],
   ['unlock_worktree', 'worktreePath'],
   ['prune_worktrees', 'path'],
+  // GIT-89: push options and remote-tag refspec inputs use flat camelCase keys
+  // on all three surfaces; forceWithLease is the only exposed force mode.
+  ['push_remote', 'options'],
+  ['push_tag', 'remote'],
+  ['push_tag', 'tagName'],
+  ['delete_remote_tag', 'remote'],
+  ['delete_remote_tag', 'tagName'],
   // GIT-76: merge/rename use multi-word camelCase keys on all three surfaces.
   ['merge_branch', 'noFastForward'],
   ['rebase_branch', 'onto'],
@@ -1027,6 +1035,55 @@ for (const structName of ['FileHistoryEntry', 'FileHistoryPage']) {
 }
 if (!/Per-file history \(GIT-86\)/.test(sources.doc) || !/FileHistoryPage/.test(sources.doc)) {
   fail('docs/CONTRACT.md must document the GIT-86 per-file history contract');
+}
+
+// GIT-89: safe force push and remote tag operations cross all three hosts.
+requireFields(
+  sources.types,
+  'export interface PushOptions {',
+  ['forceWithLease', 'setUpstream', 'pushTags'],
+  'PushOptions (ui/src/types.ts)',
+);
+requireFields(
+  sources.remotes,
+  'pub struct PushOptions {',
+  ['pub force_with_lease', 'pub set_upstream', 'pub push_tags'],
+  'PushOptions (git-core/src/remotes.rs)',
+);
+if (!hasCamelCaseSerde(sources.remotes, 'PushOptions')) {
+  fail('PushOptions (git-core/src/remotes.rs) must use #[serde(rename_all = "camelCase")]');
+}
+// Look for a quoted argv literal, so prose in doc comments that contrasts the
+// two flags does not trip the guard.
+const remotesCode = sources.remotes.slice(0, sources.remotes.indexOf('#[cfg(test)]'));
+if (/"\s*--force\s*"/.test(remotesCode)) {
+  fail('git-core/src/remotes.rs must never invoke raw --force (use --force-with-lease)');
+}
+if (!/refs\/tags\//.test(sources.remotes) || !/:\{tag_ref\}/.test(sources.remotes)) {
+  fail('git-core/src/remotes.rs must use explicit refs/tags/ and :refs/tags/ refspecs');
+}
+if (!/Force push and remote tag operations \(GIT-89\)/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document the GIT-89 force-push/tag contract');
+}
+// Every mutating push/tag command must refresh WatcherState in BOTH hosts.
+for (const method of ['push_remote', 'push_tag', 'delete_remote_tag']) {
+  const tauriPos = sources.tauri.indexOf(`pub async fn ${method}(`);
+  if (
+    tauriPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.tauri.slice(tauriPos, tauriPos + 900))
+  ) {
+    fail(`${method}: Tauri command must use blocking_with_clean (GIT-89)`);
+  }
+  // push_tag shares a dispatch arm with delete_remote_tag, so accept either
+  // the trailing `"method" =>` form or the leading `"method" |` form.
+  let rpcPos = sources.rpc.indexOf(`"${method}" =>`);
+  if (rpcPos === -1) rpcPos = sources.rpc.indexOf(`"${method}" |`);
+  if (
+    rpcPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.rpc.slice(rpcPos, rpcPos + 900))
+  ) {
+    fail(`${method}: git-rpc arm must use blocking_with_clean (GIT-89)`);
+  }
 }
 
 if (problems.length > 0) {

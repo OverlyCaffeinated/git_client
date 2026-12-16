@@ -574,6 +574,47 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 .settings-row select { padding: 4px 6px; font-size: 11px; }
 .settings-popover .btn { justify-content: center; }
 
+/* Push split button (GIT-89): the primary action is unchanged; the caret opens
+   lease-protected force push and all-tags push, both confirmed in App. */
+.push-split { position: relative; display: inline-flex; align-items: center; }
+.push-split .push-split-main { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.push-split .push-split-caret {
+  padding: 6px 7px;
+  border-left: 0;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  font-size: 10px;
+}
+.push-split-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  min-width: 210px;
+  padding: 5px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-panel, #131b25);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+}
+.push-split-menu button {
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.push-split-menu button:hover,
+.push-split-menu button:focus-visible { background: var(--accent-soft); }
+.push-split-menu button[title*="force-with-lease"] { color: var(--amber, #d97706); }
+
 @media (max-width: 960px) {
   .topbar-git-actions { gap: 4px; }
   .topbar-git-actions .btn { padding: 5px 8px; }

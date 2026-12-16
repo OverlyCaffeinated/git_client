@@ -4,12 +4,50 @@
 //! shared `GIT_TERMINAL_PROMPT=0` guardrail: a desktop app can never hang on an
 //! interactive credential prompt. Failures are translated into the unified
 //! [`GitError`] model with actionable messages.
+//!
+//! GIT-89 adds safe history-rewriting pushes (`--force-with-lease`, never the
+//! destructive raw `--force`) and explicit single-tag publish/delete refspecs.
 
 use std::path::Path;
+use std::process::Output;
+
+use serde::{Deserialize, Serialize};
 
 use crate::error::{GitError, GitErrorKind, Result};
 use crate::util::{run_git, run_git_checked, run_git_text};
 use crate::GitRepo;
+
+/// Options for [`GitRepo::push_repo`]. All fields default so older callers that
+/// send only `path` (or an empty object) keep the original push behaviour:
+/// a first push sets up its upstream, and nothing is forced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushOptions {
+    /// Use `--force-with-lease`: rewrite remote history only when it still
+    /// matches the tracking ref we last saw. Never maps to raw `--force`.
+    #[serde(default)]
+    pub force_with_lease: bool,
+    /// Use `-u` on a first push so the branch tracks the chosen remote.
+    #[serde(default = "default_set_upstream")]
+    pub set_upstream: bool,
+    /// Pass `--tags` to publish all local tags alongside the branch.
+    #[serde(default)]
+    pub push_tags: bool,
+}
+
+fn default_set_upstream() -> bool {
+    true
+}
+
+impl Default for PushOptions {
+    fn default() -> Self {
+        Self {
+            force_with_lease: false,
+            set_upstream: default_set_upstream(),
+            push_tags: false,
+        }
+    }
+}
 
 /// Short name of the checked-out branch, or `None` for a detached/unborn HEAD.
 /// `--short` can return `heads/<name>` on a tag/branch name collision, which is
@@ -83,6 +121,82 @@ fn require_branch(repo: &GitRepo, action: &str) -> Result<String> {
     })
 }
 
+/// Validate a user-supplied remote name before it reaches argv. A leading `-`
+/// could otherwise be parsed as a `git push` option, and an unknown name would
+/// only fail late with a cryptic transport error.
+fn validate_remote(root: &Path, remote: &str) -> Result<()> {
+    if remote.is_empty() || remote.starts_with('-') {
+        return Err(GitError::new(
+            GitErrorKind::Network,
+            "Invalid remote name. Choose a configured remote from the list.",
+        ));
+    }
+    if !remote_names(root).iter().any(|name| name == remote) {
+        return Err(GitError::new(
+            GitErrorKind::Network,
+            format!("Remote '{remote}' is not configured for this repository."),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a tag name and return its fully qualified ref. `check-ref-format`
+/// rejects `..`, spaces, control characters and other malformed refs; the
+/// explicit leading-`-` check closes the option-injection hole even for names
+/// git itself would accept (e.g. `--foo`).
+fn validate_tag_ref(root: &Path, tag_name: &str) -> Result<String> {
+    if tag_name.is_empty() || tag_name.starts_with('-') {
+        return Err(GitError::new(
+            GitErrorKind::Other,
+            "Invalid tag name. Tag names cannot be empty or start with '-'.",
+        ));
+    }
+    let full = format!("refs/tags/{tag_name}");
+    let checked = run_git_checked(root, ["check-ref-format", full.as_str()])?;
+    if !checked.status.success() {
+        return Err(GitError::new(
+            GitErrorKind::Other,
+            format!("'{tag_name}' is not a valid tag name."),
+        ));
+    }
+    Ok(full)
+}
+
+/// Build the `git push` argv from options. `remote` is `None` when the branch
+/// already tracks an upstream, in which case plain `git push` honours it.
+/// Keeping this pure lets tests assert that no raw `--force` is ever emitted.
+fn push_args(options: &PushOptions, remote: Option<&str>, branch: &str) -> Vec<String> {
+    let mut args: Vec<String> = vec!["push".to_string()];
+    if options.force_with_lease {
+        args.push("--force-with-lease".to_string());
+    }
+    if options.push_tags {
+        args.push("--tags".to_string());
+    }
+    if let Some(remote) = remote {
+        if options.set_upstream {
+            args.push("-u".to_string());
+        }
+        args.push(remote.to_string());
+        args.push(branch.to_string());
+    }
+    args
+}
+
+/// Git writes push progress to stderr; return both streams so the UI can show
+/// what happened without losing the remote's diagnostics.
+fn push_output_text(output: &Output) -> String {
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.trim().is_empty() {
+        if !text.trim().is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&stderr);
+    }
+    text.trim().to_string()
+}
+
 impl GitRepo {
     /// Fetch all remotes and prune stale remote-tracking branches.
     ///
@@ -121,18 +235,30 @@ impl GitRepo {
         Ok(())
     }
 
-    /// Publish the current branch.
+    /// Publish the current branch using historical defaults (GIT-50).
     ///
-    /// An existing upstream is used as-is; otherwise the first push sets one up
-    /// against `origin` (or the sole configured remote) so a new local branch
-    /// needs only a single click. Non-fast-forward rejections are translated
-    /// into a network error by [`GitError::from_command`].
+    /// Kept as the backward-compatible entry point: an existing upstream is
+    /// used as-is; the first push sets one up against `origin` (or the sole
+    /// configured remote). Equivalent to `push_repo(&PushOptions::default())`.
     pub fn push(&self) -> Result<()> {
+        self.push_repo(&PushOptions::default())
+    }
+
+    /// Publish the current branch with explicit options (GIT-89).
+    ///
+    /// `force_with_lease` passes `--force-with-lease` — so a rewritten local
+    /// branch cannot silently overwrite commits that appeared on the remote
+    /// since our last fetch — and is never translated to raw `--force`.
+    /// `push_tags` passes `--tags`. An existing upstream is used as-is; the
+    /// first push chooses `origin` (or the sole remote) and records it when
+    /// `set_upstream` is enabled. Detached/unborn HEAD is rejected.
+    pub fn push_repo(&self, options: &PushOptions) -> Result<()> {
         let branch = require_branch(self, "push")?;
         let root = self.root();
 
         if upstream_of(root, &branch).is_some() {
-            run_git(root, ["push"])?;
+            let args = push_args(options, None, &branch);
+            run_git(root, &args)?;
             return Ok(());
         }
 
@@ -155,7 +281,98 @@ impl GitRepo {
             ));
         };
 
-        run_git(root, ["push", "-u", remote.as_str(), branch.as_str()])?;
+        let args = push_args(options, Some(&remote), &branch);
+        run_git(root, &args)?;
         Ok(())
+    }
+
+    /// Publish one local tag to `remote` using an explicit refspec (GIT-89).
+    ///
+    /// Both inputs are validated before argv construction, and `--` separates
+    /// options from the refspec so a tag name can never be read as a flag.
+    /// Returns git's combined output so the UI can report progress.
+    pub fn push_tag(&self, remote: &str, tag_name: &str) -> Result<String> {
+        let root = self.root();
+        validate_remote(root, remote)?;
+        let tag_ref = validate_tag_ref(root, tag_name)?;
+        let output = run_git(root, ["push", "--", remote, tag_ref.as_str()])?;
+        Ok(push_output_text(&output))
+    }
+
+    /// Delete one tag from `remote` without touching a same-named branch.
+    ///
+    /// The explicit `:refs/tags/<name>` refspec is essential: a leading colon
+    /// with a bare name could delete a remote branch when a branch and a tag
+    /// share the name. Returns git's combined output.
+    pub fn delete_remote_tag(&self, remote: &str, tag_name: &str) -> Result<String> {
+        let root = self.root();
+        validate_remote(root, remote)?;
+        let tag_ref = validate_tag_ref(root, tag_name)?;
+        let deletion = format!(":{tag_ref}");
+        let output = run_git(root, ["push", "--", remote, deletion.as_str()])?;
+        Ok(push_output_text(&output))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::git_call_log::Recorder;
+
+    #[test]
+    fn push_options_default_to_the_historical_behaviour() {
+        let options = PushOptions::default();
+        assert!(!options.force_with_lease);
+        assert!(options.set_upstream);
+        assert!(!options.push_tags);
+
+        let decoded: PushOptions = serde_json::from_str("{}").expect("empty options");
+        assert_eq!(decoded, options);
+        let decoded: PushOptions = serde_json::from_str(
+            r#"{"forceWithLease":true,"setUpstream":false,"pushTags":true}"#,
+        )
+        .expect("camelCase options");
+        assert!(decoded.force_with_lease);
+        assert!(!decoded.set_upstream);
+        assert!(decoded.push_tags);
+    }
+
+    /// The argv builder used by `push_repo` must use the safe lease flag and
+    /// never the destructive raw `--force`, with or without an explicit remote.
+    #[test]
+    fn force_with_lease_flag_is_never_raw_force() {
+        let options = PushOptions {
+            force_with_lease: true,
+            set_upstream: true,
+            push_tags: true,
+        };
+        let tracked = push_args(&options, None, "main");
+        assert_eq!(tracked, ["push", "--force-with-lease", "--tags"]);
+        let first = push_args(&options, Some("origin"), "main");
+        assert_eq!(
+            first,
+            ["push", "--force-with-lease", "--tags", "-u", "origin", "main"]
+        );
+        for args in [&tracked, &first] {
+            assert!(!args.iter().any(|arg| arg == "--force"));
+        }
+    }
+
+    /// A leading dash on a tag is rejected before any push argv is built.
+    #[test]
+    fn tag_validation_rejects_option_like_names() {
+        let recorder = Recorder::start();
+        let err = validate_tag_ref(Path::new("/nonexistent"), "--delete").unwrap_err();
+        assert_eq!(err.kind, GitErrorKind::Other);
+        assert!(
+            err.message.contains("'-'"),
+            "error should explain the leading-dash rule: {}",
+            err.message
+        );
+        assert!(
+            recorder.calls().is_empty(),
+            "validation must happen locally, before spawning git: {:?}",
+            recorder.calls()
+        );
     }
 }
