@@ -25,6 +25,7 @@ use serde_json::Value;
 use git_core::{
     root_and_fingerprint, BranchOptions, CommitOptions, ConflictResolution, CreateWorktreeOptions,
     DiffOptions, GitError, GitErrorKind, GitRepo, HistoryOptions, PatchTarget, PullStrategy,
+    PushOptions,
     RebasePlanEntry, RepoWatcher, ResetMode, Result, SnapshotOptions, WatcherState,
 };
 
@@ -816,15 +817,11 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             })?;
             to_value(oid)
         }
-        "fetch_remote" | "push_remote" => {
+        "fetch_remote" => {
             let path = param_string(params, "path")?;
             blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
-                match method {
-                    "fetch_remote" => repo.fetch()?,
-                    "push_remote" => repo.push()?,
-                    _ => unreachable!("matched by the outer arm"),
-                }
+                repo.fetch()?;
                 Ok((repo.root().to_path_buf(), ()))
             })?;
             to_value(())
@@ -842,6 +839,36 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
                 Ok((root, repo.pull_with_strategy(strategy)))
             })?;
             to_value(outcome)
+        }
+        // GIT-89: options are optional so a caller that only sends `path` keeps
+        // the historical fast-forward push behaviour. Force always means lease.
+        "push_remote" => {
+            let path = param_string(params, "path")?;
+            let options = param_opt_value::<PushOptions>(params, "options")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let options = options.unwrap_or_default();
+                repo.push_repo(&options)?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        // Explicit refspecs keep a tag name that matches a branch from ever
+        // deleting that remote branch (GIT-89).
+        "push_tag" | "delete_remote_tag" => {
+            let path = param_string(params, "path")?;
+            let remote = param_string(params, "remote")?;
+            let tag_name = param_string(params, "tagName")?;
+            let output = blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let output = if method == "push_tag" {
+                    repo.push_tag(&remote, &tag_name)?
+                } else {
+                    repo.delete_remote_tag(&remote, &tag_name)?
+                };
+                Ok((repo.root().to_path_buf(), output))
+            })?;
+            to_value(output)
         }
         // Staging changes only the index: return the new status, not a full
         // snapshot, so no commit history or ref list is re-walked.

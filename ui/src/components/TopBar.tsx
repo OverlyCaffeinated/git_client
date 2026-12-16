@@ -7,6 +7,7 @@ import {
   useApp,
 } from '../store';
 import { PULL_CHOICES, choiceFor, pullTooltip } from './pullStrategy';
+import { PushSplitButton } from './pushMenu';
 import type { PullStrategy, RepoSnapshot } from '../types';
 
 /** The remote operation currently in flight for the active tab. */
@@ -27,6 +28,10 @@ export interface TopBarProps {
   /** The primary button passes the persisted default; menu items pass theirs. */
   onPull?: (strategy?: PullStrategy) => void;
   onPush?: () => void;
+  /** GIT-89: confirmed, lease-protected force push (opens a dialog in App). */
+  onForcePush?: () => void;
+  /** GIT-89: confirmed push of all local tags. */
+  onPushTags?: () => void;
   /** Active sync operation for this tab, or null when idle. */
   syncing?: SyncOperation | null;
   /** Whether each workspace sidebar is currently visible (GIT-81). */
@@ -94,6 +99,8 @@ export function TopBar({
   onFetch,
   onPull,
   onPush,
+  onForcePush,
+  onPushTags,
   syncing = null,
   leftVisible = true,
   rightVisible = true,
@@ -371,25 +378,15 @@ export function TopBar({
               </div>
             )}
           </div>
-          <button
-            className="btn btn--ghost"
-            type="button"
-            onClick={onPush}
+          <PushSplitButton
+            onPush={() => onPush?.()}
+            onForcePush={() => onForcePush?.()}
+            onPushTags={() => onPushTags?.()}
             disabled={syncBusy || branchBlocked}
-            aria-busy={syncing === 'push'}
-            title={branchBlockTitle ?? 'Push local changes to remote'}
-          >
-            <span aria-hidden="true">↑</span>{' '}
-            {syncing === 'push' ? 'Pushing…' : 'Push'}
-            {snapshot.ahead > 0 && (
-              <span
-                className="sync-badge sync-badge--ahead"
-                title={`${snapshot.ahead} commit(s) ahead of upstream`}
-              >
-                {snapshot.ahead}
-              </span>
-            )}
-          </button>
+            busy={syncing === 'push'}
+            ahead={snapshot.ahead}
+            blockedTitle={branchBlockTitle}
+          />
         </div>
       ) : (
         <div className="topbar-path">

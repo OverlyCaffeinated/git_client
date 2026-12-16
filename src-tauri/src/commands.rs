@@ -13,9 +13,9 @@ use git_core::{
     root_and_fingerprint, BlameResult, BranchDeleteInfo, BranchOptions, CommitOptions,
     CommitSummary, ConflictFileContent, ConflictResolution, CreateWorktreeOptions, DiffOptions,
     FileBlobContent, FileDiff, FileDiffSummary, FileHistoryPage, GitError, GitErrorKind, GitRepo,
-    HistoryOptions, HistoryPage, OperationOutcome, PatchTarget, PullStrategy, RebasePlanEntry,
-    RebaseTodo, RepoSnapshot, RepoValidation, RepoWatcher, ResetMode, Result, SnapshotOptions,
-    TagDetails,
+    HistoryOptions, HistoryPage, OperationOutcome, PatchTarget, PullStrategy, PushOptions,
+    RebasePlanEntry, RebaseTodo, RepoSnapshot, RepoValidation, RepoWatcher, ResetMode, Result,
+    SnapshotOptions, TagDetails,
     WatcherState, WorkingTreeStatus,
 };
 
@@ -827,12 +827,55 @@ pub async fn pull_remote(
     .await
 }
 
+/// GIT-89: `options` is optional so older callers that only send `path` keep the
+/// historical fast-forward push behaviour. `--force-with-lease` is the only
+/// supported force mode; raw `--force` is never exposed.
 #[tauri::command]
-pub async fn push_remote(path: String, state: State<'_, WatcherState>) -> Result<()> {
+pub async fn push_remote(
+    path: String,
+    options: Option<PushOptions>,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
     blocking_with_clean(&state, move || {
         let r = repo(&path)?;
-        r.push()?;
+        let options = options.unwrap_or_default();
+        r.push_repo(&options)?;
         Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+/// GIT-89: publish one tag to a validated remote with an explicit
+/// `refs/tags/<name>` refspec. Both mutating tag commands refresh the watcher
+/// baseline just like the other remote operations.
+#[tauri::command]
+pub async fn push_tag(
+    path: String,
+    remote: String,
+    tag_name: String,
+    state: State<'_, WatcherState>,
+) -> Result<String> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        let output = r.push_tag(&remote, &tag_name)?;
+        Ok((r.root().to_path_buf(), output))
+    })
+    .await
+}
+
+/// GIT-89: delete one remote tag with the explicit `:refs/tags/<name>` refspec
+/// so a same-named branch can never be deleted by accident.
+#[tauri::command]
+pub async fn delete_remote_tag(
+    path: String,
+    remote: String,
+    tag_name: String,
+    state: State<'_, WatcherState>,
+) -> Result<String> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        let output = r.delete_remote_tag(&remote, &tag_name)?;
+        Ok((r.root().to_path_buf(), output))
     })
     .await
 }

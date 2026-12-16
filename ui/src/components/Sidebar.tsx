@@ -56,6 +56,12 @@ export interface SidebarProps {
   stashBusy?: boolean;
   /** GIT-100: clipboard feedback for copy-branch-name actions. */
   onToast?(kind: 'info' | 'error', message: string): void;
+  /** GIT-89: tag row actions open a confirmed dialog in App; the remote picker
+   * defaults to origin, so Sidebar only reports which tag was chosen. */
+  onPushTag?(tagName: string): void;
+  onDeleteRemoteTag?(tagName: string): void;
+  /** Disable tag row actions while a remote tag mutation is in flight. */
+  tagBusy?: boolean;
 }
 
 interface MenuState {
@@ -102,7 +108,7 @@ interface MenuActions {
 // items). Estimate its footprint so a right-click near an edge cannot push it
 // off-screen and clip the actions.
 const MENU_WIDTH = 240;
-const MENU_HEIGHT = 280;
+const MENU_HEIGHT = 340;
 
 function clampMenuPosition(x: number, y: number): { left: number; top: number } {
   if (typeof window === 'undefined') return { left: x, top: y };
@@ -269,6 +275,10 @@ interface RefRowProps {
   onMenu(x: number, y: number): void;
   /** GIT-100: supplied only for local/remote branch rows. */
   onCopy?(): void;
+  /** GIT-89: supplied only for tag rows. */
+  onTagPush?(): void;
+  onTagDelete?(): void;
+  tagBusy?: boolean;
 }
 
 function RefRow({
@@ -290,6 +300,9 @@ function RefRow({
   onDelete,
   onMenu,
   onCopy,
+  onTagPush,
+  onTagDelete,
+  tagBusy = false,
 }: RefRowProps) {
   const rowTitle = title ?? label;
   return (
@@ -360,6 +373,36 @@ function RefRow({
                 strokeLinecap="round"
               />
             </svg>
+          </button>
+        )}
+        {onTagPush && (
+          <button
+            className="row-action"
+            type="button"
+            title="Push tag to remote…"
+            aria-label={`Push tag ${rowTitle} to remote`}
+            disabled={tagBusy}
+            onClick={(event) => {
+              event.stopPropagation();
+              onTagPush();
+            }}
+          >
+            ↑
+          </button>
+        )}
+        {onTagDelete && (
+          <button
+            className="row-action row-action--danger"
+            type="button"
+            title="Delete remote tag…"
+            aria-label={`Delete remote tag ${rowTitle}`}
+            disabled={tagBusy}
+            onClick={(event) => {
+              event.stopPropagation();
+              onTagDelete();
+            }}
+          >
+            ⌫
           </button>
         )}
         <button
@@ -573,6 +616,9 @@ export function Sidebar({
   onStashDrop,
   stashBusy = false,
   onToast,
+  onPushTag,
+  onDeleteRemoteTag,
+  tagBusy = false,
 }: SidebarProps) {
   const [filter, setFilter] = useState('');
   // Typing in the filter stays responsive even with thousands of refs: the
@@ -994,6 +1040,9 @@ export function Sidebar({
                     onCheckout={() => undefined}
                     onNewBranch={onNewBranch}
                     onDelete={() => onDeleteTag(tag.name)}
+                    onTagPush={onPushTag ? () => onPushTag(tag.name) : undefined}
+                    onTagDelete={onDeleteRemoteTag ? () => onDeleteRemoteTag(tag.name) : undefined}
+                    tagBusy={tagBusy}
                     onMenu={(x, y) =>
                       openMenu(
                         { clientX: x, clientY: y },
@@ -1226,8 +1275,8 @@ export function Sidebar({
             </>
           ) : (
             <>
-              {/* GIT-92: tag rows get tag-specific actions; the generic branch
-                  Checkout/Delete items do not apply to tags. */}
+              {/* GIT-92 + GIT-89: tag rows get tag-specific actions; the generic
+                  branch Checkout/Delete items do not apply to tags. */}
               {menu.tagName && (
                 <>
                   <button
@@ -1242,6 +1291,20 @@ export function Sidebar({
                   >
                     Inspect tag details
                   </button>
+                  {onPushTag && (
+                    <button
+                      className="context-item"
+                      type="button"
+                      title="Publish this tag to a remote (origin by default)"
+                      disabled={tagBusy}
+                      onClick={() => {
+                        onPushTag(menu.tagName as string);
+                        setMenu(null);
+                      }}
+                    >
+                      Push Tag to Remote…
+                    </button>
+                  )}
                   <button
                     className="context-item context-item--danger"
                     type="button"
@@ -1252,6 +1315,20 @@ export function Sidebar({
                   >
                     Delete tag…
                   </button>
+                  {onDeleteRemoteTag && (
+                    <button
+                      className="context-item context-item--danger"
+                      type="button"
+                      title="Delete this tag from a remote (origin by default)"
+                      disabled={tagBusy}
+                      onClick={() => {
+                        onDeleteRemoteTag(menu.tagName as string);
+                        setMenu(null);
+                      }}
+                    >
+                      Delete Remote Tag…
+                    </button>
+                  )}
                 </>
               )}
               {menu.checkoutName && (

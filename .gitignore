@@ -41,6 +41,7 @@ ui/tests/.blameModal.test.cjs
 ui/tests/.tagManagement.test.cjs
 ui/tests/.pullStrategy.test.cjs
 ui/tests/.topBar.test.cjs
+ui/tests/.pushTags.test.cjs
 
 # VS Code extension build output (generated from ui/dist-vscode)
 vscode-ext/dist/

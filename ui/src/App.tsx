@@ -23,6 +23,7 @@ import type {
   PullStrategy,
   RepoSnapshot,
   ResetMode,
+  ToastAction,
   WorkingTreeStatus,
 } from './types';
 import { conflictCount, operationLabel } from './operation';
@@ -45,6 +46,13 @@ import {
 } from './paneLayout';
 
 import { TopBar, type SyncOperation } from './components/TopBar';
+import {
+  DEFAULT_REMOTE,
+  forcePushWarning,
+  isNonFastForward,
+  pushOptionsFor,
+  remoteChoices,
+} from './components/pushMenu';
 import { Sidebar } from './components/Sidebar';
 import { Timeline } from './components/Timeline';
 import { Inspector } from './components/Inspector';
@@ -347,6 +355,16 @@ export default function App() {
   const [stashBusy, setStashBusy] = useState(false);
   const stashBusyRef = useRef(false);
   const [deleteDialog, setDeleteDialog] = useState<DeleteDialogState | null>(null);
+  // GIT-89: every remote push that can rewrite history or affect tags is
+  // confirmed here. The tag dialog carries a remote picker defaulting to
+  // origin; only the tag name comes from the Sidebar action.
+  const [forcePushOpen, setForcePushOpen] = useState(false);
+  const [pushTagsOpen, setPushTagsOpen] = useState(false);
+  const [tagRemoteDialog, setTagRemoteDialog] = useState<{
+    tagName: string;
+    action: 'push' | 'delete';
+    remote: string;
+  } | null>(null);
   // Worktree lifecycle dialogs (GIT-77). A removal is always confirmed and
   // records whether force is needed; locking takes an optional reason.
   const [worktreeDialogOpen, setWorktreeDialogOpen] = useState(false);
@@ -465,6 +483,9 @@ export default function App() {
   const [syncingTabs, setSyncingTabs] = useState<Record<string, SyncOperation | null>>({});
   const syncInFlight = useRef<Record<string, boolean>>({});
   const syncing = syncingTabs[activeTabId] ?? null;
+  // GIT-89: tag buttons are busy only for this tab's in-flight remote op, so a
+  // slow push in another tab cannot lock them here.
+  const tagBusy = syncing !== null;
 
   // On-demand delete info must never land in a different tab/repo, and a
   // second click must not leave two confirmation steps stacked (GIT-62).
@@ -669,6 +690,11 @@ export default function App() {
     setStashDialogOpen(false);
     setStashDropReference(null);
     setDeleteDialog(null);
+    // GIT-89: force-push/tag confirmations are scoped to the tab/repo they
+    // were opened from; a stale dialog must never mutate repository B.
+    setForcePushOpen(false);
+    setPushTagsOpen(false);
+    setTagRemoteDialog(null);
     // Worktree dialogs belong to the tab they were opened from; never let a
     // confirmation for repository A pop over repository B after a tab switch.
     setWorktreeDialogOpen(false);
@@ -1327,6 +1353,7 @@ export default function App() {
       operation: SyncOperation,
       call: (path: string) => Promise<unknown>,
       success: string,
+      errorAction?: (message: string, details?: string) => ToastAction | undefined,
     ): Promise<void> => {
       const originTabId = activeTabId;
       const originPath = repoPath;
@@ -1351,7 +1378,9 @@ export default function App() {
       } catch (error) {
         // A host that still rejects with a conflict error must refresh too.
         if (isConflictError(error)) await refreshTab(originTabId);
-        pushToast('error', errorMessage(error), errorDetails(error));
+        const message = errorMessage(error);
+        const details = errorDetails(error);
+        pushToast('error', message, details, errorAction?.(message, details));
       } finally {
         syncInFlight.current[originTabId] = false;
         setSyncingTabs((prev) => ({ ...prev, [originTabId]: null }));
@@ -1377,8 +1406,108 @@ export default function App() {
   );
 
   const handlePush = useCallback(() => {
-    void runSync('push', api.pushRemote, 'Pushed changes to remote.');
+    // A rewritten remote branch is the one case where offering a safer retry
+    // is helpful; the retry still has to pass the confirmation dialog. Git
+    // translates the rejection into a friendly message that omits the
+    // "non-fast-forward" phrase, so the raw details must be checked too.
+    const originTabId = activeTabId;
+    void runSync('push', api.pushRepo, 'Pushed changes to remote.', (message, details) =>
+      isNonFastForward(details ?? '') || isNonFastForward(message)
+        ? {
+            label: 'Force Push (with lease)…',
+            // A toast can outlive its tab: never open the confirmation against
+            // a different repository after a tab switch.
+            onClick: () => {
+              if (activeTabIdRef.current !== originTabId) return;
+              setForcePushOpen(true);
+            },
+          }
+        : undefined,
+    );
+  }, [runSync, activeTabId]);
+
+  const handleForcePush = useCallback(() => setForcePushOpen(true), []);
+
+  const handleConfirmForcePush = useCallback(() => {
+    setForcePushOpen(false); // close first: a slow call must not leave a dialog up
+    void runSync(
+      'push',
+      (path) => api.pushRepo(path, pushOptionsFor('force')),
+      'Force-pushed with lease.',
+    );
   }, [runSync]);
+
+  const handlePushTags = useCallback(() => setPushTagsOpen(true), []);
+
+  const handleConfirmPushTags = useCallback(() => {
+    setPushTagsOpen(false);
+    void runSync(
+      'push',
+      (path) => api.pushRepo(path, pushOptionsFor('tags')),
+      'Pushed all tags.',
+    );
+  }, [runSync]);
+
+  const openTagRemoteDialog = useCallback(
+    (tagName: string, action: 'push' | 'delete') => {
+      const defaultRemote = remoteChoices(snapshot)[0] ?? DEFAULT_REMOTE;
+      setTagRemoteDialog({ tagName, action, remote: defaultRemote });
+    },
+    [snapshot],
+  );
+
+  const handlePushTag = useCallback(
+    (tagName: string) => openTagRemoteDialog(tagName, 'push'),
+    [openTagRemoteDialog],
+  );
+
+  const handleDeleteRemoteTag = useCallback(
+    (tagName: string) => openTagRemoteDialog(tagName, 'delete'),
+    [openTagRemoteDialog],
+  );
+
+  const runRemoteTagMutation = useCallback(
+    (action: 'push' | 'delete', tagName: string, remote: string) => {
+      const originTabId = activeTabId;
+      const originPath = repoPath;
+      if (!originPath || syncInFlight.current[originTabId]) return;
+      syncInFlight.current[originTabId] = true;
+      setSyncingTabs((prev) => ({ ...prev, [originTabId]: 'push' }));
+      void (async () => {
+        try {
+          const output =
+            action === 'push'
+              ? await api.pushTag(originPath, remote, tagName)
+              : await api.deleteRemoteTag(originPath, remote, tagName);
+          await refreshTab(originTabId);
+          pushToast(
+            'success',
+            action === 'push'
+              ? `Pushed tag ${tagName} to ${remote}.${output ? ` ${output.trim()}` : ''}`
+              : `Deleted tag ${tagName} from ${remote}.`,
+          );
+        } catch (error) {
+          pushToast('error', errorMessage(error), errorDetails(error));
+        } finally {
+          syncInFlight.current[originTabId] = false;
+          setSyncingTabs((prev) => ({ ...prev, [originTabId]: null }));
+        }
+      })();
+    },
+    [activeTabId, repoPath, refreshTab, pushToast],
+  );
+
+  const handleConfirmTagRemote = useCallback(() => {
+    const target = tagRemoteDialog;
+    setTagRemoteDialog(null);
+    if (!target || !target.remote.trim()) return;
+    const remote = target.remote.trim();
+    if (remote.startsWith('-')) {
+      pushToast('error', 'Remote names cannot start with "-".');
+      return;
+    }
+    runRemoteTagMutation(target.action, target.tagName, remote);
+  }, [tagRemoteDialog, pushToast, runRemoteTagMutation]);
 
   const handleCheckout = useCallback(
     (name: string) => {
@@ -2038,6 +2167,12 @@ export default function App() {
       setTagDeleteName(null);
     } else if (deleteDialog) {
       setDeleteDialog(null);
+    } else if (forcePushOpen) {
+      setForcePushOpen(false);
+    } else if (pushTagsOpen) {
+      setPushTagsOpen(false);
+    } else if (tagRemoteDialog) {
+      setTagRemoteDialog(null);
     } else if (worktreeDialogOpen) {
       setWorktreeDialogOpen(false);
     } else if (lockDialog) {
@@ -2074,6 +2209,9 @@ export default function App() {
     discardDialog,
     tagDeleteName,
     deleteDialog,
+    forcePushOpen,
+    pushTagsOpen,
+    tagRemoteDialog,
     worktreeDialogOpen,
     lockDialog,
     removeDialog,
@@ -2105,6 +2243,9 @@ export default function App() {
     lockDialog !== null ||
     removeDialog !== null ||
     deleteDialog !== null ||
+    forcePushOpen ||
+    pushTagsOpen ||
+    tagRemoteDialog !== null ||
     tagDeleteName !== null ||
     discardDialog !== null ||
     renameDialog !== null ||
@@ -2119,6 +2260,13 @@ export default function App() {
     checkoutCommitHash !== null ||
     resetDialogHash !== null ||
     squashOldestOid !== null;
+
+  // GIT-89: the warning names the exact branch and upstream that will move.
+  const forcePushInfo = forcePushWarning(
+    snapshot?.head.branch ?? 'current branch',
+    snapshot?.branches.find((branch) => branch.name === snapshot?.head.branch)?.upstream ?? null,
+  );
+  const tagRemoteOptions = remoteChoices(snapshot);
 
   const expandedStash =
     fullDiff?.kind === 'commit'
@@ -2218,6 +2366,8 @@ export default function App() {
         onFetch={handleFetch}
         onPull={handlePull}
         onPush={handlePush}
+        onForcePush={handleForcePush}
+        onPushTags={handlePushTags}
         syncing={syncing}
         leftVisible={leftVisible}
         rightVisible={rightVisible}
@@ -2322,6 +2472,9 @@ export default function App() {
               onStashDrop={handleStashDrop}
               stashBusy={stashBusy}
               onToast={pushToast}
+              onPushTag={handlePushTag}
+              onDeleteRemoteTag={handleDeleteRemoteTag}
+              tagBusy={tagBusy}
             />
           </aside>
 
@@ -2659,6 +2812,77 @@ export default function App() {
           <p>This cannot be undone.</p>
         </ConfirmDialog>
       )}
+      {forcePushOpen && (
+        <ConfirmDialog
+          open
+          danger
+          title={forcePushInfo.title}
+          confirmLabel="Force Push (with lease)"
+          onConfirm={handleConfirmForcePush}
+          onCancel={() => setForcePushOpen(false)}
+        >
+          <p>{forcePushInfo.message}</p>
+          <p>This rewrites remote history. Continue only if you intend to replace it.</p>
+        </ConfirmDialog>
+      )}
+
+      {pushTagsOpen && (
+        <ConfirmDialog
+          open
+          title="Push all tags?"
+          confirmLabel="Push All Tags"
+          onConfirm={handleConfirmPushTags}
+          onCancel={() => setPushTagsOpen(false)}
+        >
+          <p>
+            Push all local tags to the current branch&apos;s remote without force:
+            a remote tag that already points somewhere else is left untouched
+            rather than overwritten. No tags are deleted by this action.
+          </p>
+        </ConfirmDialog>
+      )}
+
+      {tagRemoteDialog && (
+        <ConfirmDialog
+          open
+          danger={tagRemoteDialog.action === 'delete'}
+          title={
+            tagRemoteDialog.action === 'push' ? 'Push tag to remote?' : 'Delete remote tag?'
+          }
+          confirmLabel={
+            tagRemoteDialog.action === 'push' ? 'Push Tag' : 'Delete Remote Tag'
+          }
+          onConfirm={handleConfirmTagRemote}
+          onCancel={() => setTagRemoteDialog(null)}
+        >
+          <p>
+            {tagRemoteDialog.action === 'push'
+              ? `Publish tag "${tagRemoteDialog.tagName}" to the selected remote.`
+              : `Delete tag "${tagRemoteDialog.tagName}" from the selected remote. The local tag and local branches are untouched.`}
+          </p>
+          <div className="modal-field">
+            <label htmlFor="tag-remote-picker">Remote</label>
+            <select
+              id="tag-remote-picker"
+              value={tagRemoteDialog.remote}
+              onChange={(event) =>
+                setTagRemoteDialog({ ...tagRemoteDialog, remote: event.target.value })
+              }
+            >
+              {tagRemoteOptions.map((remote) => (
+                <option key={remote} value={remote}>
+                  {remote}
+                </option>
+              ))}
+              {!tagRemoteOptions.includes(tagRemoteDialog.remote) && (
+                <option value={tagRemoteDialog.remote}>{tagRemoteDialog.remote}</option>
+              )}
+            </select>
+          </div>
+          {tagRemoteDialog.action === 'delete' && <p>This cannot be undone.</p>}
+        </ConfirmDialog>
+      )}
+
       {tagDialogHash && (
         <TagDialog
           key={tagDialogHash}

@@ -25,6 +25,7 @@ import type {
   OperationOutcome,
   PatchTarget,
   PullStrategy,
+  PushOptions,
   RebasePlanEntry,
   RebaseTodo,
   RepoSnapshot,
@@ -298,8 +299,24 @@ export const pullRemote = (
 ): Promise<OperationOutcome> =>
   host.invoke<OperationOutcome>('pull_remote', { path, strategy: strategy ?? null });
 
-export const pushRemote = (path: string): Promise<void> =>
-  host.invoke<void>('push_remote', { path });
+/** GIT-89: omitting options keeps the ordinary fast-forward push. Force always
+ * means `--force-with-lease`; raw `--force` is never exposed to the UI. */
+export const pushRepo = (path: string, options: PushOptions = {}): Promise<void> =>
+  host.invoke<void>('push_remote', { path, options });
+
+/** Backward-compatible alias for callers that used the old export name. */
+export const pushRemote = pushRepo;
+
+/** Publish one local tag with an explicit `refs/tags/<name>` refspec. */
+export const pushTag = (path: string, remote: string, tagName: string): Promise<string> =>
+  host.invoke<string>('push_tag', { path, remote, tagName });
+
+/** Delete one remote tag with an explicit `:refs/tags/<name>` refspec. */
+export const deleteRemoteTag = (
+  path: string,
+  remote: string,
+  tagName: string,
+): Promise<string> => host.invoke<string>('delete_remote_tag', { path, remote, tagName });
 
 /* Staging changes only the index: these return WorkingTreeStatus (GIT-63). */
 export const stageFiles = (path: string, paths: string[]): Promise<WorkingTreeStatus> =>
