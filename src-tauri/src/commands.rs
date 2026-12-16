@@ -14,9 +14,8 @@ use git_core::{
     CommitSummary, ConflictFileContent, ConflictResolution, CreateWorktreeOptions, DiffOptions,
     FileBlobContent, FileDiff, FileDiffSummary, FileHistoryPage, GitError, GitErrorKind, GitRepo,
     HistoryOptions, HistoryPage, OperationOutcome, PatchTarget, PullStrategy, PushOptions,
-    RebasePlanEntry, RebaseTodo, RemoteInfo, RepoSnapshot, RepoValidation, RepoWatcher, ResetMode,
-    Result, SnapshotOptions, TagDetails,
-    WatcherState, WorkingTreeStatus,
+    RebasePlanEntry, RebaseTodo, ReflogEntry, RemoteInfo, RepoSnapshot, RepoValidation, RepoWatcher,
+    ResetMode, Result, SnapshotOptions, TagDetails, WatcherState, WorkingTreeStatus,
 };
 
 fn repo(path: &str) -> Result<GitRepo> {
@@ -166,6 +165,13 @@ pub async fn get_history_page(path: String, opts: HistoryOptions) -> Result<Hist
 #[tauri::command]
 pub async fn get_commit_detail(path: String, hash: String) -> Result<Option<CommitSummary>> {
     blocking(move || repo(&path)?.commit_detail(&hash)).await
+}
+
+/// GIT-93: recent HEAD reflog entries for commit recovery. Pure read, so no
+/// watcher baseline is refreshed; the blocking work stays off the event loop.
+#[tauri::command]
+pub async fn get_reflog(path: String, max_count: Option<usize>) -> Result<Vec<ReflogEntry>> {
+    blocking(move || git_core::get_reflog(Path::new(&path), max_count)).await
 }
 
 /// On-demand delete confirmation details for a single local branch.

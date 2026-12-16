@@ -28,6 +28,7 @@ import type {
   PushOptions,
   RebasePlanEntry,
   RebaseTodo,
+  ReflogEntry,
   RemoteInfo,
   RepoSnapshot,
   RepoValidation,
@@ -176,6 +177,13 @@ export const getCommitDetail = (
   path: string,
   hash: string,
 ): Promise<CommitSummary | null> => host.invoke<CommitSummary | null>('get_commit_detail', { path, hash });
+
+/** GIT-93: recent HEAD reflog entries for commit recovery (read-only).
+  * `maxCount` is optional; the backend defaults to 100 and clamps to 1..=500. */
+export const getReflog = (
+  path: string,
+  maxCount?: number | null,
+): Promise<ReflogEntry[]> => host.invoke<ReflogEntry[]>('get_reflog', { path, maxCount });
 
 /** Delete-dialog details for one local branch, computed on demand. */
 export const getBranchDeleteInfo = (

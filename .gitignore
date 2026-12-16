@@ -39,6 +39,7 @@ ui/tests/.diffOptions.test.cjs
 ui/tests/.blameView.test.cjs
 ui/tests/.blameModal.test.cjs
 ui/tests/.tagManagement.test.cjs
+ui/tests/.reflog.test.cjs
 ui/tests/.pullStrategy.test.cjs
 ui/tests/.topBar.test.cjs
 ui/tests/.pushTags.test.cjs

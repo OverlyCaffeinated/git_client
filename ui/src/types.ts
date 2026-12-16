@@ -163,6 +163,20 @@ export interface FileHistoryPage {
   hasMore: boolean;
 }
 
+/** GIT-93: one HEAD reflog entry used for commit recovery. Mirrors the
+  * camelCase `ReflogEntry` model from `git-core`. */
+export interface ReflogEntry {
+  oid: string;
+  shortOid: string;
+  /** Reflog selector, e.g. `HEAD@{2026-01-02T03:04:05Z}`. */
+  selector: string;
+  /** Reflog action/subject, e.g. `reset: moving to HEAD~1`. */
+  action: string;
+  /** Committer date in ISO-8601 form (`--date=iso-strict`). */
+  timestamp: string;
+  commitSubject: string;
+}
+
 /** On-demand details for the delete-branch confirmation dialog. */
 export interface BranchDeleteInfo {
   name: string;

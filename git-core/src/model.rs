@@ -323,6 +323,23 @@ pub struct FileHistoryPage {
     pub has_more: bool,
 }
 
+/// One entry from `git reflog show` of HEAD (GIT-93).
+///
+/// `selector` is git's reflog selector (e.g. `HEAD@{0}`), `action` is the
+/// reflog subject (e.g. `reset: moving to HEAD~1`), and `timestamp` is the
+/// committer date in ISO-8601 form (`--date=iso-strict`). The fields are
+/// camelCase on the wire so the UI needs no mapping layer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReflogEntry {
+    pub oid: String,
+    pub short_oid: String,
+    pub selector: String,
+    pub action: String,
+    pub timestamp: String,
+    pub commit_subject: String,
+}
+
 /// On-demand information for the delete-branch confirmation dialog.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

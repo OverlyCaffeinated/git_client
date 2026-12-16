@@ -78,6 +78,7 @@ pub fn run() {
             commands::get_status,
             commands::get_history_page,
             commands::get_commit_detail,
+            commands::get_reflog,
             commands::get_branch_delete_info,
             commands::check_external_changes,
             commands::get_commit_diff,
