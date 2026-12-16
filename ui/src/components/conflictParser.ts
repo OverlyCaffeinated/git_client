@@ -249,8 +249,12 @@ export function acceptAll(parsed: ParsedConflict, choice: ResolutionChoice): str
   return parsed.hunks.map((hunk) => hunkContent(hunk, choice));
 }
 
-/** A file is safe to stage once no hunk is empty and no marker remains. */
+/**
+ * A file is safe to stage once every hunk has a value and no marker remains.
+ * An empty string is a legitimate resolution (a side with no lines) — only an
+ * unanswered slot (`undefined`) still contains the original marked-up hunk.
+ */
 export function isFullyResolved(text: string, contents: (string | undefined)[]): boolean {
-  return contents.every((value) => value !== undefined && value !== '' && !UNRESOLVED_MARKER.test(value))
+  return contents.every((value) => value !== undefined && !UNRESOLVED_MARKER.test(value))
     && !UNRESOLVED_MARKER.test(text);
 }

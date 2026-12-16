@@ -16,6 +16,7 @@ import {
   isFullyResolved,
   parseConflicts,
   renderResolved,
+  UNRESOLVED_MARKER,
   type ConflictHunk,
   type ParsedConflict,
   type ResolutionChoice,
@@ -57,15 +58,34 @@ const SIDE_ACTIONS: { choice: ResolutionChoice; label: string; title: string }[]
   { choice: 'bothTheirsOurs', label: 'Accept Both (Theirs then Ours)', title: 'Keep both sides, theirs first' },
 ];
 
-function sidePreview(label: string, value: string | null): ReactNode {
+interface SidePreviewState {
+  /** Whether this index stage exists at all (false = deleted on this side). */
+  present: boolean;
+  binary?: boolean;
+  truncated?: boolean;
+}
+
+function sidePreview(
+  label: string,
+  value: string | null,
+  state: SidePreviewState = { present: true },
+): ReactNode {
+  let body: ReactNode;
+  if (value !== null) {
+    body = <pre className="conflict-side-text">{value}</pre>;
+  } else if (!state.present) {
+    body = <span className="conflict-side-missing">deleted on this side</span>;
+  } else if (state.binary) {
+    body = <span className="conflict-side-missing">Binary file — preview unavailable</span>;
+  } else if (state.truncated) {
+    body = <span className="conflict-side-missing">File exceeds 2 MiB — preview unavailable</span>;
+  } else {
+    body = <span className="conflict-side-missing">preview unavailable</span>;
+  }
   return (
     <div className="conflict-side">
       <span className="conflict-side-label">{label}</span>
-      {value === null ? (
-        <span className="conflict-side-missing">deleted on this side</span>
-      ) : (
-        <pre className="conflict-side-text">{value}</pre>
-      )}
+      {body}
     </div>
   );
 }
@@ -105,12 +125,13 @@ export function ConflictResolverModal({
       if (event.key !== 'Escape') return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      if (confirmClose) setConfirmClose(false);
+      if (confirmUnresolved) setConfirmUnresolved(false);
+      else if (confirmClose) setConfirmClose(false);
       else requestClose();
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [confirmClose, requestClose]);
+  }, [confirmClose, confirmUnresolved, requestClose]);
 
   useEffect(() => {
     if (!activePath) return;
@@ -160,7 +181,8 @@ export function ConflictResolverModal({
   const total = isSummary ? (content ? 1 : 0) : parsed.hunks.length;
   const resolvedCount = isSummary
     ? (summaryChoice ? 1 : 0)
-    : contents.filter((value) => value !== null && value !== '').length;
+    // An empty hunk side (e.g. ours deleted the lines) is still resolved.
+    : contents.filter((value) => value !== null).length;
   const rendered = useMemo(
     () => finalOverride ?? renderResolved(parsed, contents.map((value) => value ?? undefined)),
     [finalOverride, parsed, contents],
@@ -196,7 +218,12 @@ export function ConflictResolverModal({
       resolution = summaryChoice === 'delete' ? { mode: 'delete' } : { mode: summaryChoice };
     } else {
       const finalText = finalOverride ?? rendered;
-      if (!force && !isFullyResolved(finalText, contents.map((value) => value ?? undefined))) {
+      // A direct edit of the result replaces the per-hunk slots entirely:
+      // judge the exact text the user typed, not the untouched hunk array.
+      const unresolved = finalOverride !== null
+        ? UNRESOLVED_MARKER.test(finalOverride)
+        : !isFullyResolved(finalText, contents.map((value) => value ?? undefined));
+      if (!force && unresolved) {
         setConfirmUnresolved(true);
         return;
       }
@@ -210,6 +237,9 @@ export function ConflictResolverModal({
       setResolvedFiles(nextResolved);
       onResolved(activePath);
       setConfirmUnresolved(false);
+      // The just-resolved file has no pending edits; closing the "all done"
+      // screen must not ask to discard this file's already-staged choices.
+      setDirty(false);
       const next = files.find((path) => path !== activePath && !nextResolved.has(path));
       if (next) setActivePath(next);
       else setActivePath(''); // reveal the "all resolved" continuation hint
@@ -360,15 +390,21 @@ export function ConflictResolverModal({
                   </p>
                 )}
                 <div className="conflict-sides">
-                  {sidePreview(content.oursLabel + ' (ours)', content.ours)}
-                  {sidePreview('base', content.base)}
-                  {sidePreview(content.theirsLabel + ' (theirs)', content.theirs)}
+                  {sidePreview(content.oursLabel + ' (ours)', content.ours, {
+                    present: content.hasOurs, binary: content.isBinary, truncated: content.truncated,
+                  })}
+                  {sidePreview('base', content.base, {
+                    present: content.hasBase, binary: content.isBinary, truncated: content.truncated,
+                  })}
+                  {sidePreview(content.theirsLabel + ' (theirs)', content.theirs, {
+                    present: content.hasTheirs, binary: content.isBinary, truncated: content.truncated,
+                  })}
                 </div>
                 <div className="conflict-summary-actions">
                   <button
                     type="button"
                     className={`btn ${summaryChoice === 'ours' ? 'btn--primary' : ''}`}
-                    disabled={content.ours === null || resolving}
+                    disabled={!content.hasOurs || resolving}
                     aria-pressed={summaryChoice === 'ours'}
                     onClick={() => { setSummaryChoice('ours'); setDirty(true); }}
                   >
@@ -377,7 +413,7 @@ export function ConflictResolverModal({
                   <button
                     type="button"
                     className={`btn ${summaryChoice === 'theirs' ? 'btn--primary' : ''}`}
-                    disabled={content.theirs === null || resolving}
+                    disabled={!content.hasTheirs || resolving}
                     aria-pressed={summaryChoice === 'theirs'}
                     onClick={() => { setSummaryChoice('theirs'); setDirty(true); }}
                   >

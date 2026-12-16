@@ -169,6 +169,35 @@ const multi = [
   assert.ok(UNRESOLVED_MARKER.test(missing), 'unanswered hunk must retain its markers');
 }
 
+// An empty side is a valid resolution: clearing a hunk (or accepting a side
+// with no lines) must not be reported as an unresolved conflict.
+{
+  const emptyOurs = [
+    'before',
+    '<<<<<<< HEAD',
+    '=======',
+    'theirs one',
+    '>>>>>>> incoming',
+    'after',
+    '',
+  ].join('\n');
+  const parsed = parseConflicts(emptyOurs);
+  assert.equal(parsed.hunks.length, 1);
+  assert.equal(parsed.hunks[0].ours, '');
+  assert.equal(parsed.hunks[0].theirs, 'theirs one\n');
+
+  const ours = hunkContent(parsed.hunks[0], 'ours');
+  assert.equal(ours, '');
+  const resolved = renderResolved(parsed, [ours]);
+  assert.equal(resolved, 'before\nafter\n');
+  assert.ok(!UNRESOLVED_MARKER.test(resolved));
+  assert.equal(isFullyResolved(resolved, [ours]), true);
+  // Direct manual edits that clear a hunk are equally valid.
+  assert.equal(isFullyResolved(resolved, ['']), true);
+  // An unanswered slot is still unresolved, however.
+  assert.equal(isFullyResolved(resolved, [undefined]), false);
+}
+
 // Text outside conflicts is byte-for-byte preserved.
 {
   const prefix = 'unrelated ======= line\nnot a marker\n';

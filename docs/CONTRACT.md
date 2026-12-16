@@ -263,8 +263,12 @@ path (no `..`, NUL, leading `-`, `.git` component or symlinked parent; the
 deepest existing part must canonicalize inside the repo root), then reads the
 unmerged index through `git ls-files --unmerged -z -- <path>` and the three
 sides through `git cat-file -p :1:<path>` / `:2:` / `:3:` plus the bounded
-working-tree bytes (2 MiB limit). All git calls use argv arrays and the shared
-`GIT_TERMINAL_PROMPT=0` guardrail; no shell is involved.
+working-tree bytes (2 MiB limit); stage blobs are sized with `git cat-file -s`
+first, and an oversized stage is omitted from the payload with `truncated: true`
+while `hasOurs` / `hasTheirs` still mark the side as present. The `ls-files`
+records are additionally filtered to the exact requested path, so a directory
+path cannot resolve the whole directory. All git calls use argv arrays and the
+shared `GIT_TERMINAL_PROMPT=0` guardrail; no shell is involved.
 
 `resolve_conflict_file(path, filePath, resolution)` accepts the internally
 tagged `ConflictResolution` (`{"mode":"ours" | "theirs" | "delete"}` or
@@ -283,6 +287,9 @@ interface ConflictFileContent {
   base: string | null;       // :1:
   ours: string | null;       // :2:
   theirs: string | null;     // :3:
+  hasBase: boolean;          // stage presence, even when the text is null
+  hasOurs: boolean;
+  hasTheirs: boolean;
   workingTree: string | null;
   oursLabel: string;
   theirsLabel: string;

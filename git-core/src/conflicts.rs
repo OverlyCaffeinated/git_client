@@ -45,6 +45,12 @@ pub struct ConflictFileContent {
     pub ours: Option<String>,
     /// Stage 3 (their side); absent when they deleted the file.
     pub theirs: Option<String>,
+    /// Whether each index stage exists, independent of whether its text can be
+    /// decoded. A binary or oversized side has `None` text but is still present,
+    /// so "Keep Ours" / "Keep Theirs" must use these flags, not the text fields.
+    pub has_base: bool,
+    pub has_ours: bool,
+    pub has_theirs: bool,
     /// Current work-tree bytes with conflict markers, when safely readable.
     pub working_tree: Option<String>,
     pub ours_label: String,
@@ -132,6 +138,16 @@ fn safe_conflict_path(root: &Path, path: &str) -> Result<(PathBuf, String)> {
         return Err(invalid("Refusing to resolve an empty path.".to_string()));
     }
 
+    // Git's porcelain output always uses '/', on every platform.
+    let display = display_parts.join("/");
+    // `./-name` normalizes to `-name`, which git would otherwise read as an
+    // option even though the raw input did not start with a dash.
+    if display.starts_with('-') {
+        return Err(invalid(format!(
+            "Refusing to resolve path '{path}': it starts with '-'."
+        )));
+    }
+
     // Never follow a symlinked directory on the way to the file.
     let mut walk = root.to_path_buf();
     let parts: Vec<_> = relative.components().collect();
@@ -162,8 +178,7 @@ fn safe_conflict_path(root: &Path, path: &str) -> Result<(PathBuf, String)> {
         )));
     }
 
-    // Git's porcelain output always uses '/', on every platform.
-    Ok((full, display_parts.join("/")))
+    Ok((full, display))
 }
 
 /// Parse `git ls-files --unmerged -z` records into their index stages.
@@ -185,9 +200,14 @@ fn unmerged_stages(root: &Path, display: &str) -> Result<Vec<Stage>> {
             continue;
         }
         let text = String::from_utf8_lossy(record);
-        let Some((meta, _path)) = text.split_once('\t') else {
+        let Some((meta, record_path)) = text.split_once('\t') else {
             continue;
         };
+        // A directory pathspec matches every conflicted file below it, but
+        // resolving a directory must never stand in for resolving one file.
+        if record_path != display {
+            continue;
+        }
         let mut fields = meta.split_whitespace();
         // `<mode> <oid> <stage>` — the oid is not needed for side selection.
         let number = fields
@@ -217,9 +237,17 @@ fn git_text_checked(root: &Path, args: &[&str]) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
-fn stage_blob(root: &Path, stage: u8, display: &str) -> Option<Vec<u8>> {
+/// Read one stage blob, checking its size first so an oversized blob is never
+/// materialized (or serialized to the webview) at all. Returns `(bytes, truncated)`.
+fn stage_blob(root: &Path, stage: u8, display: &str) -> (Option<Vec<u8>>, bool) {
     let spec = format!(":{stage}:{display}");
-    git_bytes_checked(root, &["cat-file", "-p", &spec])
+    let oversized = git_text_checked(root, &["cat-file", "-s", &spec])
+        .and_then(|size| size.parse::<usize>().ok())
+        .map_or(false, |size| size > MAX_WORKING_TREE_BYTES);
+    if oversized {
+        return (None, true);
+    }
+    (git_bytes_checked(root, &["cat-file", "-p", &spec]), false)
 }
 
 /// Git's own binary heuristic: a NUL in the first 8 KiB.
@@ -301,6 +329,7 @@ fn conflict_labels(root: &Path) -> (String, String) {
         .unwrap_or_else(|| "HEAD".to_string());
     let theirs = merge_source_label(root)
         .or_else(|| git_text_checked(root, &["rev-parse", "--short", "MERGE_HEAD"]))
+        .or_else(|| git_text_checked(root, &["rev-parse", "--short", "REBASE_HEAD"]))
         .or_else(|| git_text_checked(root, &["rev-parse", "--short", "CHERRY_PICK_HEAD"]))
         .or_else(|| git_text_checked(root, &["rev-parse", "--short", "REVERT_HEAD"]))
         .unwrap_or_else(|| "incoming change".to_string());
@@ -361,10 +390,16 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         counter += 1;
         temp = path.with_file_name(format!("{name}.git-resolver-{nanos}-{counter}.tmp"));
     }
+    // Preserve the original file's mode (notably the Unix executable bit) so
+    // resolving a conflict cannot silently turn a script into a plain file.
+    let permissions = fs::metadata(path).ok().map(|meta| meta.permissions());
     let result = (|| -> Result<()> {
         let mut file = File::create(&temp).map_err(GitError::io)?;
         file.write_all(bytes).map_err(GitError::io)?;
         file.sync_all().map_err(GitError::io)?;
+        if let Some(permissions) = permissions {
+            fs::set_permissions(&temp, permissions).map_err(GitError::io)?;
+        }
         fs::rename(&temp, path).map_err(GitError::io)?;
         Ok(())
     })();
@@ -387,24 +422,28 @@ impl GitRepo {
             ));
         }
         let has = |number: u8| stages.iter().any(|stage| stage.number == number);
-        let base = decode_side(if has(1) {
+        let (base_bytes, base_truncated) = if has(1) {
             stage_blob(&root, 1, &display)
         } else {
-            None
-        });
-        let ours = decode_side(if has(2) {
+            (None, false)
+        };
+        let (ours_bytes, ours_truncated) = if has(2) {
             stage_blob(&root, 2, &display)
         } else {
-            None
-        });
-        let theirs = decode_side(if has(3) {
+            (None, false)
+        };
+        let (theirs_bytes, theirs_truncated) = if has(3) {
             stage_blob(&root, 3, &display)
         } else {
-            None
-        });
+            (None, false)
+        };
+        let base = decode_side(base_bytes);
+        let ours = decode_side(ours_bytes);
+        let theirs = decode_side(theirs_bytes);
         let working = read_working_tree(&full)?;
         let (ours_label, theirs_label) = conflict_labels(&root);
         let is_binary = base.1 || ours.1 || theirs.1 || working.binary;
+        let stage_truncated = base_truncated || ours_truncated || theirs_truncated;
         let conflict_kind = if is_binary {
             ConflictKind::Binary
         } else if has(2) && has(3) {
@@ -429,10 +468,13 @@ impl GitRepo {
             base: base.0,
             ours: ours.0,
             theirs: theirs.0,
+            has_base: has(1),
+            has_ours: has(2),
+            has_theirs: has(3),
             working_tree: working.text,
             ours_label,
             theirs_label,
-            truncated: working.truncated,
+            truncated: working.truncated || stage_truncated,
         })
     }
 
@@ -495,9 +537,11 @@ impl GitRepo {
                 {
                     true
                 } else if has(2) {
-                    stage_blob(&root, 2, &display)
-                        .map(|bytes| bytes.windows(2).any(|w| w == b"\r\n"))
-                        .unwrap_or(false)
+                    let (bytes, truncated) = stage_blob(&root, 2, &display);
+                    !truncated
+                        && bytes
+                            .map(|bytes| bytes.windows(2).any(|w| w == b"\r\n"))
+                            .unwrap_or(false)
                 } else {
                     false
                 };

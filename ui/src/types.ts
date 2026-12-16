@@ -225,6 +225,12 @@ export interface ConflictFileContent {
   ours: string | null;
   /** Their side (`:3:`), absent when they deleted the file. */
   theirs: string | null;
+  /** Whether each index stage exists, independent of text availability.
+   * A binary or oversized side still exists even though its text is null, so
+   * these flags decide whether a side can be kept. */
+  hasBase: boolean;
+  hasOurs: boolean;
+  hasTheirs: boolean;
   /** Work-tree text with conflict markers; null for binary/oversized files. */
   workingTree: string | null;
   oursLabel: string;
