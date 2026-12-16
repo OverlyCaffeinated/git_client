@@ -454,7 +454,9 @@ export default function App() {
   const [remoteManager, setRemoteManager] = useState<{
     path: string;
     remotes: RemoteInfo[];
+    loading: boolean;
   } | null>(null);
+  const [remoteBusy, setRemoteBusy] = useState(false);
   const [upstreamDialog, setUpstreamDialog] = useState<string | null>(null);
 
   // On-demand delete info must never land in a different tab/repo, and a
@@ -469,6 +471,10 @@ export default function App() {
   tabsRef.current = tabs;
   const removeRequestRef = useRef(0);
   const deleteRequestRef = useRef(0);
+  // GIT-90: invalidate in-flight remote listings on tab/repo switches or a
+  // close/reopen, and serialize remote mutations against concurrent config writes.
+  const remoteRequestRef = useRef(0);
+  const remoteBusyRef = useRef(false);
 
   // Track the window so the panes can shrink (and later grow back) without
   // ever pushing the detail pane outside a narrow window.
@@ -695,6 +701,13 @@ export default function App() {
     // GIT-87: a blame modal is scoped to the tab/repo it was opened from.
     setBlame(null);
     setFileHistory(null);
+    // GIT-90: a remote manager / upstream picker belongs to the tab it was
+    // opened from. Never let its confirmation mutate the newly active repo.
+    setRemoteManager(null);
+    setUpstreamDialog(null);
+    remoteRequestRef.current += 1;
+    remoteBusyRef.current = false;
+    setRemoteBusy(false);
   }, [activeTabId, repoPath]);
 
   useEffect(() => {
@@ -1346,7 +1359,8 @@ export default function App() {
 
   /* GIT-90: remote management. Listing is read-only; each mutation uses the
    * same runMutation path as every other ref change, then reloads the list so
-   * the modal never shows a stale URL. */
+   * the modal never shows a stale URL. A request id invalidates results from a
+   * previous open after a rapid close/reopen or a tab switch. */
   const loadRemotes = useCallback(
     async (path: string): Promise<RemoteInfo[]> => {
       try {
@@ -1362,47 +1376,60 @@ export default function App() {
   const openRemoteManager = useCallback(() => {
     if (!repoPath) return;
     const path = repoPath;
-    setRemoteManager({ path, remotes: [] });
-    void loadRemotes(path).then((remotes) =>
-      setRemoteManager((current) => (current?.path === path ? { ...current, remotes } : current)),
-    );
+    const requestId = ++remoteRequestRef.current;
+    setRemoteManager({ path, remotes: [], loading: true });
+    void loadRemotes(path).then((remotes) => {
+      if (requestId !== remoteRequestRef.current) return;
+      setRemoteManager((current) =>
+        current?.path === path ? { ...current, remotes, loading: false } : current,
+      );
+    });
   }, [repoPath, loadRemotes]);
 
   const runRemoteMutation = useCallback(
-    async (action: (path: string) => Promise<unknown>, success: string) => {
+    async (action: (path: string) => Promise<unknown>, success: string): Promise<boolean> => {
       const originPath = remoteManager?.path;
-      const ok = await runMutation(action, success);
-      if (ok && originPath) {
-        const remotes = await loadRemotes(originPath);
-        setRemoteManager((current) =>
-          current?.path === originPath ? { ...current, remotes } : current,
-        );
+      if (!originPath || remoteBusyRef.current) return false;
+      remoteBusyRef.current = true;
+      setRemoteBusy(true);
+      try {
+        const ok = await runMutation(action, success);
+        if (ok) {
+          const requestId = ++remoteRequestRef.current;
+          const remotes = await loadRemotes(originPath);
+          if (requestId === remoteRequestRef.current) {
+            setRemoteManager((current) =>
+              current?.path === originPath ? { ...current, remotes, loading: false } : current,
+            );
+          }
+        }
+        return ok;
+      } finally {
+        remoteBusyRef.current = false;
+        setRemoteBusy(false);
       }
     },
     [remoteManager, runMutation, loadRemotes],
   );
 
   const handleAddRemote = useCallback(
-    (name: string, url: string) => {
-      void runRemoteMutation((path) => api.addRemote(path, name, url), `Added remote ${name}.`);
-    },
+    (name: string, url: string) =>
+      runRemoteMutation((path) => api.addRemote(path, name, url), `Added remote ${name}.`),
     [runRemoteMutation],
   );
 
   const handleEditRemote = useCallback(
-    (name: string, url: string, pushUrl: string | null) => {
-      void runRemoteMutation(
+    (name: string, url: string, pushUrl: string | null) =>
+      runRemoteMutation(
         (path) => api.setRemoteUrl(path, name, url, pushUrl),
         `Updated remote ${name}.`,
-      );
-    },
+      ),
     [runRemoteMutation],
   );
 
   const handleRemoveRemote = useCallback(
-    (name: string) => {
-      void runRemoteMutation((path) => api.removeRemote(path, name), `Removed remote ${name}.`);
-    },
+    (name: string) =>
+      runRemoteMutation((path) => api.removeRemote(path, name), `Removed remote ${name}.`),
     [runRemoteMutation],
   );
 
@@ -2986,7 +3013,8 @@ export default function App() {
         <RemoteManagerModal
           path={remoteManager.path}
           remotes={remoteManager.remotes}
-          loading={false}
+          loading={remoteManager.loading}
+          busy={remoteBusy || syncing !== null}
           onClose={() => setRemoteManager(null)}
           onAdd={handleAddRemote}
           onEdit={handleEditRemote}

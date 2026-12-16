@@ -10,12 +10,14 @@
  * they can be tested in Node without a DOM (this workspace has no DOM runner).
  */
 import {
+  useEffect,
   useReducer,
   useState,
   type FormEvent,
   type MouseEvent as ReactMouseEvent,
 } from 'react';
 import { ConfirmDialog } from './ConfirmDialog';
+import { redactCredentials } from '../redact';
 import type { RemoteInfo } from '../types';
 
 export interface RemoteManagerProps {
@@ -24,8 +26,9 @@ export interface RemoteManagerProps {
   loading?: boolean;
   busy?: boolean;
   onClose(): void;
-  onAdd(name: string, url: string): void;
-  onEdit(name: string, url: string, pushUrl: string | null): void;
+  /** Resolve true only after the IPC call succeeds, so inputs survive an error. */
+  onAdd(name: string, url: string): boolean | Promise<boolean>;
+  onEdit(name: string, url: string, pushUrl: string | null): boolean | Promise<boolean>;
   onFetchPrune(): void;
   onRemove(name: string): void;
   /** Test/SSR hooks: render a sub-view without needing to simulate a click. */
@@ -123,6 +126,20 @@ export function RemoteManagerModal({
   const [editPushUrl, setEditPushUrl] = useState('');
   const [error, setError] = useState<string | null>(null);
 
+  // Escape with the nested Remove confirmation open cancels only that
+  // confirmation. A window-level capture listener runs before App's global
+  // shortcut handler, so the manager itself stays open.
+  useEffect(() => {
+    if (state.confirmName === null) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.stopPropagation();
+      dispatch({ type: 'cancelRemove' });
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [state.confirmName]);
+
   const startEdit = (remote: RemoteInfo) => {
     setEditUrl(remote.fetchUrl);
     setEditPushUrl(hasDistinctPushUrl(remote) ? remote.pushUrl : '');
@@ -134,19 +151,23 @@ export function RemoteManagerModal({
     if (event.target === event.currentTarget) onClose();
   };
 
-  const handleAdd = (event: FormEvent) => {
+  const handleAdd = async (event: FormEvent) => {
     event.preventDefault();
     const nameError = validateRemoteName(newName);
     if (nameError) return setError(nameError);
     const urlError = validateRemoteUrl(newUrl);
     if (urlError) return setError(urlError);
     setError(null);
-    onAdd(newName, newUrl);
-    setNewName('');
-    setNewUrl('');
+    // Keep the input until the mutation resolves: an error must not silently
+    // discard what the user typed.
+    const ok = await onAdd(newName, newUrl);
+    if (ok) {
+      setNewName('');
+      setNewUrl('');
+    }
   };
 
-  const handleSaveEdit = (event: FormEvent) => {
+  const handleSaveEdit = async (event: FormEvent) => {
     event.preventDefault();
     const urlError = validateRemoteUrl(editUrl);
     if (urlError) return setError(urlError);
@@ -157,8 +178,8 @@ export function RemoteManagerModal({
     }
     const name = state.editing;
     setError(null);
-    onEdit(name as string, editUrl, trimmedPush || null);
-    dispatch({ type: 'saved' });
+    const ok = await onEdit(name as string, editUrl, trimmedPush || null);
+    if (ok) dispatch({ type: 'saved' });
   };
 
   return (
@@ -193,12 +214,12 @@ export function RemoteManagerModal({
                 <li className="remote-row" key={remote.name} data-remote={remote.name}>
                   <div className="remote-row-info">
                     <span className="remote-name" title={remote.name}>{remote.name}</span>
-                    <span className="remote-url" title={remote.fetchUrl}>
-                      <span className="remote-url-label">Fetch</span> {remote.fetchUrl}
+                    <span className="remote-url" title={redactCredentials(remote.fetchUrl)}>
+                      <span className="remote-url-label">Fetch</span> {redactCredentials(remote.fetchUrl)}
                     </span>
                     {hasDistinctPushUrl(remote) && (
-                      <span className="remote-url" title={remote.pushUrl}>
-                        <span className="remote-url-label">Push</span> {remote.pushUrl}
+                      <span className="remote-url" title={redactCredentials(remote.pushUrl)}>
+                        <span className="remote-url-label">Push</span> {redactCredentials(remote.pushUrl)}
                       </span>
                     )}
                   </div>
@@ -304,8 +325,8 @@ export function RemoteManagerModal({
               Add Remote
             </button>
           </div>
-          {error && <div className="remote-form-error" role="alert">{error}</div>}
         </form>
+        {error && <div className="remote-form-error" role="alert">{error}</div>}
         <div className="remote-manager-path" title={path}>{path}</div>
       </div>
 
@@ -323,7 +344,8 @@ export function RemoteManagerModal({
       >
         <p>
           Remove remote <strong>{state.confirmName}</strong>? Its remote-tracking
-          branches will remain in this repository.
+          branches and configuration will be removed from this repository. Local
+          branches are not affected.
         </p>
       </ConfirmDialog>
     </div>

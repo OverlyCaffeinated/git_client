@@ -17,7 +17,9 @@ export interface SetUpstreamDialogProps {
 export function pickDefaultUpstream(branch: string, candidates: readonly string[]): string {
   return (
     candidates.find((candidate) => candidate === `origin/${branch}`) ??
-    candidates.find((candidate) => candidate.endsWith(`/${branch}`)) ??
+    // Compare the branch after the FIRST '/', so a nested name such as
+    // `origin/foo/main` is not mistaken for the default of branch `main`.
+    candidates.find((candidate) => candidate.slice(candidate.indexOf('/') + 1) === branch) ??
     candidates[0] ??
     ''
   );

@@ -58,6 +58,8 @@ state = remoteManagerReducer(state, { type: 'saved' });
 assert.equal(state.editing, null);
 
 assert.equal(redactCredentials('https://alice:secret@example.com/r'), 'https://***@example.com/r');
+// An '@' inside the password must not leak the trailing part of it.
+assert.equal(redactCredentials('https://alice:p@ss@example.com/r'), 'https://***@example.com/r');
 assert.equal(redactCredentials('git@github.com:team/r.git'), 'git@github.com:team/r.git');
 assert.equal(pickDefaultUpstream('main', ['upstream/main', 'origin/main']), 'origin/main');
 assert.equal(pickDefaultUpstream('main', ['upstream/main', 'origin/dev']), 'upstream/main');
@@ -99,6 +101,29 @@ assert.match(html, /aria-label="New remote name"/);
 assert.match(html, /aria-label="New remote URL"/);
 assert.match(html, /Add Remote/);
 
+// Displayed URLs (text and title) are redacted, including '@' in a password.
+const credentialHtml = renderToStaticMarkup(
+  <RemoteManagerModal
+    path="/repo"
+    remotes={[
+      {
+        name: 'origin',
+        fetchUrl: 'https://alice:p@ss@example.com/r.git',
+        pushUrl: 'https://alice:p@ss@push.example.com/r.git',
+      },
+    ]}
+    onClose={noop}
+    onAdd={noop}
+    onEdit={noop}
+    onFetchPrune={noop}
+    onRemove={noop}
+  />,
+);
+assert.doesNotMatch(credentialHtml, /p@ss/);
+assert.match(credentialHtml, /title="https:\/\/\*\*\*@example\.com\/r\.git"/);
+assert.match(credentialHtml, /<span class="remote-url-label">Fetch<\/span> https:\/\/\*\*\*@example\.com\/r\.git/);
+assert.match(credentialHtml, /<span class="remote-url-label">Push<\/span> https:\/\/\*\*\*@push\.example\.com\/r\.git/);
+
 const editHtml = renderToStaticMarkup(
   <RemoteManagerModal
     path="/repo"
@@ -129,7 +154,8 @@ const confirmHtml = renderToStaticMarkup(
 );
 assert.match(confirmHtml, /Remove remote\?/);
 assert.match(confirmHtml, /Remove<\/button>/);
-assert.match(confirmHtml, /Its remote-tracking/);
+assert.match(confirmHtml, /remote-tracking branches and configuration will be removed/);
+assert.doesNotMatch(confirmHtml, /branches will remain/);
 
 // --- Command palette ---------------------------------------------------------
 

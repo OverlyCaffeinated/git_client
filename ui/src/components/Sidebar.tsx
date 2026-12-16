@@ -623,6 +623,10 @@ export function Sidebar({
     () => [...new Set((snapshot.remoteBranches ?? []).map((branch) => branch.remote))].sort(),
     [snapshot.remoteBranches],
   );
+  const filteredRemoteNames = useMemo(
+    () => remoteNames.filter((name) => matches(deferredFilter, name)),
+    [remoteNames, deferredFilter],
+  );
   const tags = useMemo(
     () => (snapshot.tags ?? []).filter((tag) => matches(deferredFilter, tag.name)),
     [snapshot.tags, deferredFilter],
@@ -641,7 +645,13 @@ export function Sidebar({
   const remoteTree = useMemo(() => buildRemoteBranchTree(remoteBranches), [remoteBranches]);
 
   const hasMatches =
-    localBranches.length + remoteBranches.length + tags.length + stashes.length + worktrees.length > 0;
+    localBranches.length +
+      remoteBranches.length +
+      filteredRemoteNames.length +
+      tags.length +
+      stashes.length +
+      worktrees.length >
+    0;
   // A filter should reveal matching refs even in sections that start collapsed
   // (big remote/tag lists). Derive the open state so the user's saved section
   // preferences are untouched and return when the filter is cleared.
@@ -712,7 +722,6 @@ export function Sidebar({
       wtMain: false,
       compareHash,
       compareLabel,
-      copyBranchName: actions.copyBranchName,
       setUpstreamBranch,
       unsetUpstreamBranch,
       stashReference: null,
@@ -902,9 +911,9 @@ export function Sidebar({
 
             <Section
               title="Remotes"
-              count={remoteNames.length}
+              count={filteredRemoteNames.length}
               total={remoteNames.length}
-              open={sections.remotes || (hasFilter && remoteNames.some((name) => matches(deferredFilter, name)))}
+              open={sections.remotes || (hasFilter && filteredRemoteNames.length > 0)}
               onToggle={() => toggle('remotes')}
               actions={
                 <button
@@ -921,8 +930,7 @@ export function Sidebar({
               {remoteNames.length === 0 && !hasFilter && (
                 <div className="sidebar-empty">No remotes configured</div>
               )}
-              {remoteNames
-                .filter((name) => matches(deferredFilter, name))
+              {filteredRemoteNames
                 .slice(0, limits.remotes)
                 .map((name) => (
                   <button

@@ -74,6 +74,11 @@ pub struct RemoteInfo {
     pub push_url: String,
 }
 
+/// Characters that terminate a `scheme://user:pass@host` authority segment.
+fn is_authority_terminator(c: char) -> bool {
+    c == '/' || c == '"' || c == '\'' || c == '(' || c == ')' || c == ',' || c.is_whitespace()
+}
+
 /// Remove `user:pass@` from a string before it is shown to the user.
 ///
 /// Credential helpers can put an authenticated URL in git's stderr (e.g. a
@@ -81,16 +86,45 @@ pub struct RemoteInfo {
 /// is deliberately a small scanner rather than a regex dependency: it redacts
 /// the userinfo segment of any `scheme://user:pass@host` (or bare
 /// `user:pass@host`) while leaving SSH `git@host` and plain emails untouched.
+///
+/// Within an authority the *last* `@` separates userinfo from the host, so a
+/// password may itself contain `@` (e.g. `https://alice:p@ss@example.com/repo`).
+/// Redacting at the first `@` would leak the rest of the password.
 pub fn redact_credentials(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut copied = 0usize;
-    for (at, _) in input.match_indices('@') {
-        let prefix = &input[copied..at];
-        let segment_start = prefix
-            .rfind(|c: char| c == '/' || c.is_whitespace() || c == '"' || c == '\'' || c == '(' || c == ',')
-            .map(|index| copied + index + 1)
+    let ats: Vec<usize> = input.match_indices('@').map(|(index, _)| index).collect();
+    for at in ats {
+        if at < copied {
+            continue; // folded into an earlier redaction
+        }
+        // The authority starts after the last terminator before this '@' ...
+        let segment_start = input[copied..at]
+            .char_indices()
+            .rev()
+            .find(|(_, c)| is_authority_terminator(*c))
+            .map(|(index, c)| copied + index + c.len_utf8())
             .unwrap_or(copied);
-        let candidate = &input[segment_start..at];
+        // ... and ends at the first terminator after it.
+        let segment_end = input[at..]
+            .char_indices()
+            .find(|(_, c)| is_authority_terminator(*c))
+            .map(|(index, _)| at + index)
+            .unwrap_or(input.len());
+        // Only the last '@' in that span is the userinfo/host separator;
+        // earlier ones belong to the password and must be redacted along with it.
+        let Some(last_at) = input[segment_start..segment_end]
+            .char_indices()
+            .rev()
+            .find(|(_, c)| *c == '@')
+            .map(|(index, _)| segment_start + index)
+        else {
+            continue;
+        };
+        if last_at != at {
+            continue;
+        }
+        let candidate = &input[segment_start..last_at];
         // A credential has both a user and a password and contains no control
         // characters (which keeps error frames intact).
         if let Some((user, password)) = candidate.split_once(':') {
@@ -100,7 +134,7 @@ pub fn redact_credentials(input: &str) -> String {
             {
                 out.push_str(&input[copied..segment_start]);
                 out.push_str("***@");
-                copied = at + 1;
+                copied = last_at + 1;
             }
         }
     }
@@ -147,13 +181,22 @@ fn validate_remote_name(root: &Path, name: &str) -> Result<()> {
 }
 
 /// Validate a URL passed to `git remote`: non-empty, trimmed, no control chars,
-/// no leading dash. The value is always passed after `--`, never through a shell.
+/// no leading dash, and not an arbitrary-command transport helper. The value is
+/// always passed after `--`, never through a shell.
 fn validate_url(url: &str, label: &str) -> Result<()> {
-    if url.trim().is_empty() || url.trim() != url || has_unsafe_input(url) {
-        return Err(GitError::new(
+    let invalid = || {
+        GitError::new(
             GitErrorKind::Other,
             format!("Invalid {label}. Enter a non-empty URL without leading dashes or control characters."),
-        ));
+        )
+    };
+    if url.trim().is_empty() || url.trim() != url || has_unsafe_input(url) {
+        return Err(invalid());
+    }
+    // `ext::` and `fd::` tell git to execute a helper program, which would turn
+    // a stored URL into arbitrary code execution on a later fetch.
+    if url.starts_with("ext::") || url.starts_with("fd::") {
+        return Err(invalid());
     }
     Ok(())
 }
@@ -274,6 +317,19 @@ pub fn set_remote_url(
     if let Some(push) = push_url {
         run_git(repo_path, ["remote", "set-url", "--push", "--", name, push])
             .map_err(redact_error)?;
+    } else {
+        // `git remote set-url` updates remote.<name>.url but leaves an existing
+        // remote.<name>.pushurl behind. Clearing the Push URL field must remove
+        // that override so fetch and push share the same URL again. `git config
+        // --unset-all` exits 5 when the key is absent — treat that as success.
+        let key = format!("remote.{name}.pushurl");
+        let output = run_git_checked(repo_path, ["config", "--unset-all", key.as_str()])?;
+        if !output.status.success() && output.status.code() != Some(5) {
+            return Err(GitError::from_command(
+                &["config", "--unset-all", key.as_str()],
+                &output,
+            ));
+        }
     }
     Ok(())
 }
@@ -382,7 +438,7 @@ impl GitRepo {
                 ),
             ));
         }
-        run_git(root, ["pull"])?;
+        run_git(root, ["pull"]).map_err(redact_error)?;
         Ok(())
     }
 
@@ -397,7 +453,7 @@ impl GitRepo {
         let root = self.root();
 
         if upstream_of(root, &branch).is_some() {
-            run_git(root, ["push"])?;
+            run_git(root, ["push"]).map_err(redact_error)?;
             return Ok(());
         }
 
@@ -420,7 +476,7 @@ impl GitRepo {
             ));
         };
 
-        run_git(root, ["push", "-u", remote.as_str(), branch.as_str()])?;
+        run_git(root, ["push", "-u", remote.as_str(), branch.as_str()]).map_err(redact_error)?;
         Ok(())
     }
 }
@@ -552,6 +608,36 @@ mod tests {
     }
 
     #[test]
+    fn clearing_push_url_unsets_remote_pushurl() {
+        let repo = TempRepo::new();
+        repo.init();
+        let url = repo.bare.to_string_lossy().to_string();
+
+        add_remote(&repo.work, "origin", &url).expect("add remote");
+        set_remote_url(&repo.work, "origin", &url, Some("/tmp/push.git"))
+            .expect("set distinct push URL");
+        let remotes = list_remotes(&repo.work).expect("list with push URL");
+        assert_eq!(remotes[0].push_url, "/tmp/push.git");
+        assert_eq!(
+            repo.git(false, &["config", "remote.origin.pushurl"]),
+            "/tmp/push.git"
+        );
+
+        // A null push URL from the Edit form must remove the override entirely.
+        set_remote_url(&repo.work, "origin", &url, None).expect("clear push URL");
+        assert!(
+            !repo.succeeds(false, &["config", "remote.origin.pushurl"]),
+            "remote.origin.pushurl must be unset"
+        );
+        let remotes = list_remotes(&repo.work).expect("list after clearing");
+        assert_eq!(remotes[0].fetch_url, url);
+        assert_eq!(remotes[0].push_url, url, "push URL now follows fetch URL");
+
+        // A second clear is a no-op (git config exits 5 when the key is absent).
+        set_remote_url(&repo.work, "origin", &url, None).expect("clear again");
+    }
+
+    #[test]
     fn fetch_repo_prune_deletes_stale_remote_tracking_branch() {
         let repo = TempRepo::new();
         repo.init();
@@ -606,7 +692,14 @@ mod tests {
                 "remote name {name:?} must be rejected"
             );
         }
-        for url in ["", "-danger", "has\ncontrol", " spaced"] {
+        for url in [
+            "",
+            "-danger",
+            "has\ncontrol",
+            " spaced",
+            "ext::sh -c 'touch /tmp/pwned'",
+            "fd::0",
+        ] {
             assert!(
                 add_remote(&repo.work, "origin", url).is_err(),
                 "url {url:?} must be rejected"
@@ -623,6 +716,11 @@ mod tests {
     fn credentials_are_redacted_from_errors_and_urls() {
         assert_eq!(
             redact_credentials("fatal: auth failed for https://alice:secret@example.com/repo"),
+            "fatal: auth failed for https://***@example.com/repo"
+        );
+        // An '@' inside the password must not leak the trailing part of it.
+        assert_eq!(
+            redact_credentials("fatal: auth failed for https://alice:p@ss@example.com/repo"),
             "fatal: auth failed for https://***@example.com/repo"
         );
         assert_eq!(redact_credentials("git@github.com:team/repo.git"), "git@github.com:team/repo.git");

@@ -202,6 +202,11 @@ export function TopBar({
   // Any in-flight sync (or a reload) for this tab disables the whole group;
   // the active operation alone decides which button shows its busy label.
   const syncBusy = !!syncing || loading;
+  // A sync starting while the Fetch dropdown is open must dismiss it: its menu
+  // items would otherwise stay clickable behind a busy toolbar.
+  useEffect(() => {
+    if (syncBusy) setFetchMenuOpen(false);
+  }, [syncBusy]);
   // Fetch is safe on any HEAD; Pull and Push need a real branch to update.
   const branchBlocked = !head || head.detached || head.unborn;
   const branchBlockTitle = !head
