@@ -755,6 +755,7 @@ for the decision and rationale.
 | `get_working_file_diff` | `getWorkingFileDiff` | `path`, `staged`, `filePath`, `oldPath`, `options` (optional) | `FileDiff \| null` |
 | `get_history_page` | `getHistoryPage` | `path`, `opts` | `HistoryPage` |
 | `get_commit_detail` | `getCommitDetail` | `path`, `hash` | `CommitSummary \| null` |
+| `get_reflog` | `getReflog` | `path`, `maxCount` (optional) | `ReflogEntry[]` |
 | `get_branch_delete_info` | `getBranchDeleteInfo` | `path`, `name` | `BranchDeleteInfo` |
 | `checkout_branch` | `checkoutBranch` | `path`, `name` | `void` |
 | `create_branch` | `createBranch` | `path`, `opts` | `void` |
@@ -1053,6 +1054,44 @@ performs one scoped refresh after success. `get_tag_details` is read-only and
 uses the plain blocking pool. Deletion is confirmed in the UI with the explicit
 warning that the tag is **not** removed from remotes. Both methods are exported
 from `git-core/src/lib.rs` via `pub mod commit` / `pub use model::*`.
+
+### Reflog viewer & commit recovery (GIT-93)
+
+`get_reflog(path, maxCount?)` is a read-only command on all three surfaces
+(Tauri `#[tauri::command]`, `git-rpc` dispatch and the shared UI `api.ts`). It
+takes a flat camelCase `path` plus an optional `maxCount` (`absent`/`null` means
+the backend default of 100, clamped to `1..=500`) and returns `ReflogEntry[]`.
+The implementation lives in `git-core/src/reflog.rs` as a free function
+re-exported from `lib.rs`; the camelCase `ReflogEntry` model lives in
+`git-core/src/model.rs` and is mirrored in `ui/src/types.ts`.
+
+The command runs a fixed argv — never a shell:
+`git reflog show --date=iso-strict -n <limit> --format=%H%x00%h%x00%gd%x00%gs%x00%cd%x00%s HEAD`.
+Six NUL-delimited fields (`oid`, `shortOid`, `selector`, `action`, `timestamp`,
+`commitSubject`) keep commit subjects and reflog actions containing pipes, tabs
+or other punctuation parseable. `--date=iso-strict` makes `timestamp` an ISO
+8601 string and `%gd` the reflog selector (`HEAD@{...}`). An unborn HEAD (empty
+repository) returns `Ok(vec![])`; a missing/invalid path returns a typed
+`GitError`. No watcher baseline is refreshed because the read cannot mutate refs.
+
+```ts
+interface ReflogEntry {
+  oid: string;          // full commit OID (recovery target)
+  shortOid: string;     // git's %h abbreviation, copyable in the UI
+  selector: string;     // HEAD@{...}
+  action: string;       // e.g. `reset: moving to HEAD~1`, `commit: ...`
+  timestamp: string;    // ISO-8601
+  commitSubject: string;
+}
+```
+
+The UI opens the modal from the Command Palette ("Open Reflog (Recover Commits)")
+and a TopBar utility button. Rows are filterable by selector, action, short SHA
+or commit subject. Recovery reuses existing validated commands so watcher
+refreshes and confirmation guardrails apply: **Create Branch Here** opens the
+`BranchNameDialog` with `startPoint = entry.oid`, **Cherry-Pick** calls
+`cherryPick(path, entry.oid)`, and **Reset Here…** opens `ResetDialog` with
+`hash = entry.oid` (Soft/Mixed/Hard confirmation).
 
 GIT-85 adds `squash_commits` (`path`, `oldestOid`, `message`) and
 `create_fixup_commit` (`path`, `targetOid`). Their params are flat camelCase on

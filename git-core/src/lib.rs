@@ -16,6 +16,7 @@ pub mod graph;
 pub mod history;
 pub mod model;
 pub mod operations;
+pub mod reflog;
 pub mod remotes;
 pub mod repository;
 pub mod staging;
@@ -33,6 +34,9 @@ pub use error::{GitError, GitErrorKind, Result};
 // GIT-86: per-file history commands (free-function form, like conflict reading).
 pub use history::{get_file_diff_at_commit, get_file_history};
 pub use model::*;
+// GIT-93: reflog reading is a free function (like file history/blame); the
+// camelCase `ReflogEntry` model is exported by `pub use model::*` above.
+pub use reflog::get_reflog;
 // GIT-92: `TagDetails` is a camelCase model in `model.rs` (covered by the
 // glob above); the `GitRepo::delete_tag` / `GitRepo::get_tag_details` methods
 // live beside `create_tag` in `commit.rs` and are exposed by `pub mod commit`.

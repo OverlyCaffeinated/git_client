@@ -19,6 +19,8 @@ export interface TopBarProps {
   onShortcuts: () => void;
   /** Opens the command palette (also bound to Cmd/Ctrl+K). */
   onPalette?: () => void;
+  /** Opens the reflog viewer / commit-recovery dialog (GIT-93). */
+  onReflog?: () => void;
   /** Optional shortcut to jump the selection to HEAD. */
   onJumpHead?: () => void;
   /** Optional remote sync handlers; rendered only while a repo is open. */
@@ -88,6 +90,7 @@ export function TopBar({
   onOpen,
   onShortcuts,
   onPalette,
+  onReflog,
   onJumpHead,
   onFetch,
   onPull,
@@ -342,6 +345,17 @@ export function TopBar({
             title="Command palette (Cmd/Ctrl+K; in VS Code use Alt+K or this button)"
           >
             ⌕
+          </button>
+        )}
+        {onReflog && (
+          <button
+            className="btn btn--ghost"
+            type="button"
+            onClick={onReflog}
+            disabled={!snapshot}
+            title="Browse recent HEAD movements and recover lost commits"
+          >
+            Reflog
           </button>
         )}
         {onJumpHead && head?.commitHash && (

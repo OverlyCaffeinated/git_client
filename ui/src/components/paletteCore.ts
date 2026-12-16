@@ -49,6 +49,7 @@ export type PaletteAction =
         | 'showChanges'
         | 'showInspector'
         | 'openFullDiff'
+        | 'openReflog'
         | 'toggleLeftSidebar'
         | 'toggleRightSidebar';
     }
@@ -498,6 +499,15 @@ export function buildCommands(input: PaletteBuildInput): PaletteCommand[] {
     keywords: ['view', 'changes', 'working tree'],
     disabled: !hasRepo || !state.hasChanges,
     action: { type: 'openFullDiff' },
+  });
+  push({
+    id: 'action:openReflog',
+    category: 'action',
+    label: 'Open Reflog (Recover Commits)',
+    detail: 'Browse HEAD movements and recover lost commits',
+    keywords: ['history', 'recover', 'reset', 'rebase', 'amend', 'lost', 'reflog'],
+    disabled: !hasRepo,
+    action: { type: 'openReflog' },
   });
   push({
     id: 'action:openRepo',

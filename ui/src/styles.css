@@ -1918,6 +1918,157 @@ body.is-resizing * {
 .file-history-diff .diff-view { height: 100%; }
 
 /* ============================================================
+   GIT-93 — Reflog viewer & commit recovery
+   ============================================================ */
+.reflog-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2160;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(3, 6, 10, 0.78);
+  backdrop-filter: blur(3px);
+}
+.reflog-modal {
+  display: flex;
+  flex-direction: column;
+  width: 94vw;
+  height: 86vh;
+  max-width: 1180px;
+  max-height: 86vh;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--bg-panel);
+  box-shadow: var(--shadow);
+}
+.reflog-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 0 0 auto;
+  min-height: 54px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+.reflog-heading { flex: 1 1 auto; min-width: 0; }
+.reflog-title { font-size: 14px; font-weight: 650; color: var(--text); }
+.reflog-subtitle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: var(--text-dim);
+}
+.reflog-search-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 0 0 auto;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.reflog-search {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+}
+.reflog-search::placeholder { color: var(--text-muted); }
+.reflog-count {
+  flex: 0 0 auto;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.reflog-body { flex: 1 1 auto; min-height: 0; overflow: hidden; display: flex; }
+.reflog-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 6px; }
+.reflog-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 1.3fr) auto auto minmax(160px, 3fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 3px;
+  padding: 7px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: var(--bg-row);
+}
+.reflog-row:hover { background: var(--bg-row-hover); border-color: var(--border); }
+.reflog-selector {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-dim);
+}
+.reflog-sha {
+  flex: 0 0 auto;
+  padding: 2px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--bg);
+  cursor: pointer;
+}
+.reflog-sha:hover { border-color: var(--accent); }
+.reflog-sha code { font-family: var(--mono); font-size: 11px; color: var(--accent); }
+.reflog-action {
+  flex: 0 0 auto;
+  min-width: 58px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  text-align: center;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+}
+.reflog-action--reset { background: rgba(248, 81, 73, 0.18); color: #ff9b95; }
+.reflog-action--rebase { background: rgba(163, 113, 247, 0.18); color: #d2a8ff; }
+.reflog-action--commit { background: rgba(63, 185, 80, 0.18); color: #7ee787; }
+.reflog-action--checkout { background: rgba(88, 166, 255, 0.18); color: #79c0ff; }
+.reflog-action--amend { background: rgba(210, 153, 34, 0.18); color: #e3b341; }
+.reflog-action--other { background: var(--bg); color: var(--text-dim); }
+.reflog-subject {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text);
+}
+.reflog-time {
+  flex: 0 0 auto;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.reflog-actions { display: flex; gap: 4px; flex: 0 0 auto; }
+.reflog-empty { padding: 16px 10px; color: var(--text-muted); font-size: 12px; }
+.reflog-loading { padding: 10px 16px; color: var(--text-muted); font-size: 12px; }
+.reflog-error {
+  margin: 6px 16px;
+  padding: 6px 8px;
+  border: 1px solid rgba(248, 81, 73, 0.4);
+  border-radius: 5px;
+  color: var(--red, #ff7b72);
+  font-size: 11px;
+}
+.reflog-footer {
+  flex: 0 0 auto;
+  padding: 8px 16px;
+  border-top: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
+/* ============================================================
    GIT-80 — Command palette
    ============================================================ */
 .palette-backdrop {
