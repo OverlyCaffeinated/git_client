@@ -1,5 +1,7 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { RepoSnapshot, StashEntry, WorktreeInfo } from '../types';
+import { copyTextToClipboard } from '../clipboard';
+import { localBranchCopyName, remoteBranchCopyName } from './branchCopy';
 import {
   buildLocalBranchTree,
   buildRemoteBranchTree,
@@ -48,6 +50,8 @@ export interface SidebarProps {
   onStashDrop(reference: string): void;
   /** Disable stash row actions while a mutation is in flight. */
   stashBusy?: boolean;
+  /** GIT-100: clipboard feedback for copy-branch-name actions. */
+  onToast?(kind: 'info' | 'error', message: string): void;
 }
 
 interface MenuState {
@@ -75,6 +79,8 @@ interface MenuState {
   /** GIT-75: branch tip to compare against HEAD, with its display label. */
   compareHash: string | null;
   compareLabel: string;
+  /** GIT-100: full branch name to copy; set only for local/remote branch rows. */
+  copyBranchName: string | null;
   stashReference: string | null;
 }
 
@@ -82,13 +88,15 @@ interface MenuActions {
   mergeName: string | null;
   rebaseName: string | null;
   renameName: string | null;
+  /** GIT-100: null for tags (and any non-branch ref). */
+  copyBranchName: string | null;
 }
 
 // The menu is position:fixed and sized by its content (title + up to six
 // items). Estimate its footprint so a right-click near an edge cannot push it
 // off-screen and clip the actions.
 const MENU_WIDTH = 240;
-const MENU_HEIGHT = 240;
+const MENU_HEIGHT = 280;
 
 function clampMenuPosition(x: number, y: number): { left: number; top: number } {
   if (typeof window === 'undefined') return { left: x, top: y };
@@ -235,6 +243,8 @@ interface RefRowProps {
   onNewBranch(startPoint: string): void;
   onDelete(): void;
   onMenu(x: number, y: number): void;
+  /** GIT-100: supplied only for local/remote branch rows. */
+  onCopy?(): void;
 }
 
 function RefRow({
@@ -253,6 +263,7 @@ function RefRow({
   onNewBranch,
   onDelete,
   onMenu,
+  onCopy,
 }: RefRowProps) {
   const rowTitle = title ?? label;
   return (
@@ -285,6 +296,44 @@ function RefRow({
             }}
           >
             ⤴
+          </button>
+        )}
+        {onCopy && (
+          <button
+            className="row-action"
+            type="button"
+            title="Copy branch name"
+            aria-label={`Copy branch name ${rowTitle}`}
+            onClick={(event) => {
+              event.stopPropagation();
+              onCopy();
+            }}
+          >
+            <svg
+              viewBox="0 0 16 16"
+              width="13"
+              height="13"
+              aria-hidden="true"
+              focusable="false"
+            >
+              <rect
+                x="5.5"
+                y="5.5"
+                width="9"
+                height="9"
+                rx="1.5"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.3"
+              />
+              <path
+                d="M10.5 5.5V3.2c0-.66-.54-1.2-1.2-1.2H3.2C2.54 2 2 2.54 2 3.2v6.1c0 .66.54 1.2 1.2 1.2h2.3"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.3"
+                strokeLinecap="round"
+              />
+            </svg>
           </button>
         )}
         <button
@@ -494,6 +543,7 @@ export function Sidebar({
   onStashPop,
   onStashDrop,
   stashBusy = false,
+  onToast,
 }: SidebarProps) {
   const [filter, setFilter] = useState('');
   // Typing in the filter stays responsive even with thousands of refs: the
@@ -604,6 +654,15 @@ export function Sidebar({
       return next;
     });
 
+  // GIT-100: one feedback path for both the row hover action and the context
+  // menu. The helper handles the webview fallback; toast reports the outcome.
+  const handleCopyBranchName = (name: string): void => {
+    void copyTextToClipboard(name).then((copied) => {
+      if (copied) onToast?.('info', `Copied "${name}" to clipboard`);
+      else onToast?.('error', 'Could not copy branch name to clipboard');
+    });
+  };
+
   const openMenu = (
     event: { clientX: number; clientY: number },
     label: string,
@@ -681,6 +740,7 @@ export function Sidebar({
       wtMain: worktree.isMain,
       compareHash: null,
       compareLabel: '',
+      copyBranchName: null,
       stashReference: null,
     });
   };
@@ -710,6 +770,7 @@ export function Sidebar({
       wtMain: false,
       compareHash: null,
       compareLabel: '',
+      copyBranchName: null,
       stashReference: stash.reference,
     });
 
@@ -779,6 +840,7 @@ export function Sidebar({
                     onCheckout={() => onCheckout(node.branch.name)}
                     onNewBranch={onNewBranch}
                     onDelete={() => onDelete(node.branch.name)}
+                    onCopy={() => handleCopyBranchName(localBranchCopyName(node.branch))}
                     onMenu={(x, y) =>
                       openMenu(
                         { clientX: x, clientY: y },
@@ -792,6 +854,7 @@ export function Sidebar({
                           rebaseName:
                             canIntegrate && !node.branch.isActive ? node.branch.name : null,
                           renameName: node.branch.name,
+                          copyBranchName: localBranchCopyName(node.branch),
                         },
                         node.branch.isActive ? null : node.branch.tipHash,
                         node.branch.name,
@@ -842,6 +905,7 @@ export function Sidebar({
                     onCheckout={() => onCheckout(node.branch.fullName)}
                     onNewBranch={onNewBranch}
                     onDelete={() => undefined}
+                    onCopy={() => handleCopyBranchName(remoteBranchCopyName(node.branch))}
                     onMenu={(x, y) =>
                       openMenu(
                         { clientX: x, clientY: y },
@@ -853,6 +917,7 @@ export function Sidebar({
                           mergeName: canIntegrate ? node.branch.fullName : null,
                           rebaseName: canIntegrate ? node.branch.fullName : null,
                           renameName: null,
+                          copyBranchName: remoteBranchCopyName(node.branch),
                         },
                         node.branch.tipHash,
                         node.branch.fullName,
@@ -897,6 +962,7 @@ export function Sidebar({
                         mergeName: null,
                         rebaseName: null,
                         renameName: null,
+                        copyBranchName: null,
                       })
                     }
                   />
@@ -1123,6 +1189,19 @@ export function Sidebar({
                   }}
                 >
                   Checkout…
+                </button>
+              )}
+              {menu.copyBranchName && (
+                <button
+                  className="context-item"
+                  type="button"
+                  onClick={() => {
+                    const name = menu.copyBranchName as string;
+                    setMenu(null);
+                    handleCopyBranchName(name);
+                  }}
+                >
+                  Copy branch name
                 </button>
               )}
               {menu.mergeName && (

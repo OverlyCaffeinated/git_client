@@ -2162,6 +2162,7 @@ export default function App() {
               onStashPop={handleStashPop}
               onStashDrop={handleStashDrop}
               stashBusy={stashBusy}
+              onToast={pushToast}
             />
           </aside>
 
