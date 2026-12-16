@@ -515,7 +515,7 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
                 <button
                   type="button"
                   className="full-diff-file-history"
-                  title="Show this file's commit history (GIT-86)"
+                  title="Show this file's commit history"
                   onClick={() => onFileHistory(selectedPath)}
                 >
                   File History

@@ -256,6 +256,12 @@ fn safe_file_path(file_path: &str) -> Result<String> {
     if parts.is_empty() {
         return Err(invalid("Enter a file path to inspect its history.".to_string()));
     }
+    // `./-foo.txt` normalizes to the same pathspec as `-foo.txt`; reject both.
+    if parts[0].starts_with('-') {
+        return Err(invalid(format!(
+            "Refusing path '{file_path}' because it starts with '-'."
+        )));
+    }
     Ok(parts.join("/"))
 }
 
@@ -291,8 +297,14 @@ fn parse_file_history(stdout: &[u8]) -> Vec<FileHistoryEntry> {
             .get(index)
             .map(|field| field.trim_start_matches(['\n', '\r']).trim())
             .unwrap_or("");
+        // A commit with no name-status block (e.g. a merge without `-m`) is
+        // followed immediately by the next commit's header. Leave `index` on
+        // that header so the next loop parses it instead of swallowing it.
+        if status_field.starts_with(RECORD_SEP) {
+            continue;
+        }
         index += 1;
-        if status_field.is_empty() || status_field.starts_with(RECORD_SEP) {
+        if status_field.is_empty() {
             continue;
         }
         let status = status_field.chars().next().unwrap_or('M').to_string();
@@ -426,7 +438,11 @@ impl GitRepo {
     /// The patch for `file_path` at one historical commit. The OID is verified
     /// first and the path is validated + passed after `--` as a literal
     /// pathspec. `--root` makes a root commit's added file show up too, and
-    /// `-M` follows a rename when git can pair the two paths.
+    /// `-M` follows a rename when git can pair the two paths. `-m` together
+    /// with `--first-parent` yields a regular two-parent diff for merge
+    /// commits, which `parse_unified_diff` can read; the fixed prefixes undo
+    /// `diff.noprefix` / `diff.mnemonicPrefix` from the user's config so the
+    /// shared header parser always sees `a/` and `b/` paths.
     pub fn get_file_diff_at_commit(&self, oid: &str, file_path: &str) -> Result<FileDiff> {
         let path = safe_file_path(file_path)?;
         let oid = resolve_history_oid(self.root(), oid)?;
@@ -440,6 +456,11 @@ impl GitRepo {
             "--patch",
             "-M",
             "--root",
+            "-m",
+            "--first-parent",
+            "--full-index",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "--no-color",
             "--no-ext-diff",
             oid.as_str(),
@@ -1953,7 +1974,16 @@ mod tests {
     fn file_history_rejects_paths_outside_the_repository() {
         let repo = init("file-unsafe");
         write_and_commit(&repo.path, "ok.txt", "ok\n", "ok");
-        for path in ["../outside.txt", "ok/../outside.txt", "-dash.txt", "/tmp/x", ".git/config", "", "   "] {
+        for path in [
+            "../outside.txt",
+            "ok/../outside.txt",
+            "-dash.txt",
+            "./-dash.txt",
+            "/tmp/x",
+            ".git/config",
+            "",
+            "   ",
+        ] {
             assert!(
                 get_file_history(&repo.path, path, None, None).is_err(),
                 "path {path:?} must be rejected"
@@ -1961,5 +1991,85 @@ mod tests {
         }
         let page = get_file_history(&repo.path, "ok.txt", None, None).expect("safe path");
         assert_eq!(page.entries.len(), 1);
+    }
+
+    /// A commit with no name-status block is followed directly by the next
+    /// commit's header. Consuming that header as a status field used to drop
+    /// the commit entirely (the `continue` ran after `index += 1`).
+    #[test]
+    fn file_history_parse_keeps_commit_after_missing_name_status() {
+        let header = |oid: &str, subject: &str, time: &str| {
+            format!(
+                "\x1e{oid}\x1fTest Author\x1fauthor@example.com\x1f{time}\x1f{subject}\x1e"
+            )
+        };
+        let skipped = header(&"a".repeat(40), "merge with no name status", "1700000000");
+        let kept = header(&"b".repeat(40), "real change", "1700000001");
+        let stdout = format!("{skipped}\0{kept}\0M\0tracked.txt\0");
+
+        let entries = parse_file_history(stdout.as_bytes());
+        assert_eq!(entries.len(), 1, "next commit was swallowed: {entries:?}");
+        assert_eq!(entries[0].oid, "b".repeat(40));
+        assert_eq!(entries[0].summary, "real change");
+        assert_eq!(entries[0].status, "M");
+        assert_eq!(entries[0].path_at_commit, "tracked.txt");
+    }
+
+    #[test]
+    fn file_history_diff_neutralizes_user_prefix_config() {
+        let repo = init("file-diff-prefix");
+        let hash = write_and_commit(&repo.path, "tracked.txt", "one\n", "add tracked.txt");
+        git_ok(&repo.path, &["config", "diff.noprefix", "true"]);
+        git_ok(&repo.path, &["config", "diff.mnemonicPrefix", "true"]);
+
+        let recorder = crate::util::git_call_log::Recorder::start();
+        let diff = get_file_diff_at_commit(&repo.path, &hash, "tracked.txt").expect("file diff");
+        let calls = recorder.calls();
+        drop(recorder);
+
+        let show = calls
+            .iter()
+            .find(|argv| argv.iter().any(|arg| arg == "show"))
+            .expect("git show must be called");
+        for flag in [
+            "-m",
+            "--first-parent",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--full-index",
+        ] {
+            assert!(show.iter().any(|arg| arg == flag), "missing {flag}: {show:?}");
+        }
+        assert_eq!(diff.notice, None, "the patch must be parsed: {diff:?}");
+        assert!(
+            diff.hunks
+                .iter()
+                .any(|hunk| hunk.lines.iter().any(|line| line.content == "one")),
+            "no parsed hunk: {diff:?}"
+        );
+    }
+
+    #[test]
+    fn file_history_diff_of_merge_commit_uses_first_parent() {
+        let repo = init("file-diff-merge");
+        write_and_commit(&repo.path, "base.txt", "base\n", "base");
+        git_ok(&repo.path, &["checkout", "-q", "-b", "feature"]);
+        write_and_commit(&repo.path, "merged.txt", "from feature\n", "feature adds file");
+        git_ok(&repo.path, &["checkout", "-q", "main"]);
+        write_and_commit(&repo.path, "main.txt", "main\n", "main work");
+        git_ok(
+            &repo.path,
+            &["merge", "--no-ff", "-q", "-m", "merge feature", "feature"],
+        );
+        let merge = git_ok(&repo.path, &["rev-parse", "HEAD"]);
+
+        let diff = get_file_diff_at_commit(&repo.path, &merge, "merged.txt").expect("merge diff");
+        assert_eq!(diff.notice, None, "merge patch must be parsed: {diff:?}");
+        assert!(
+            diff.hunks
+                .iter()
+                .any(|hunk| hunk.lines.iter().any(|line| line.content == "from feature")),
+            "merge diff missing added file: {diff:?}"
+        );
     }
 }

@@ -611,7 +611,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
                       type="button"
                       className="inspector-file-history"
                       aria-label={`File history for ${file.path}`}
-                      title="Show this file's commit history (GIT-86)"
+                      title="Show this file's commit history"
                       onClick={() => onFileHistory(file.path)}
                       style={{
                         flex: '0 0 auto',

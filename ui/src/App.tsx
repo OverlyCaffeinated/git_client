@@ -1723,10 +1723,13 @@ export default function App() {
   /** Selecting a historical commit closes the modal and reveals it in the Timeline. */
   const jumpToFileHistoryCommit = useCallback(
     (oid: string) => {
+      // FileHistoryModal can be opened from FullDiffModal; close both so the
+      // Timeline and Inspector are not left covered by the full-diff overlay.
+      closeFullDiff();
       setFileHistory(null);
       handleSelect(oid);
     },
-    [handleSelect],
+    [closeFullDiff, handleSelect],
   );
 
   const moveSelection = useCallback(

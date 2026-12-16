@@ -40,6 +40,25 @@ function safePage(value: FileHistoryPage | null | undefined): FileHistoryPage {
   };
 }
 
+interface ErrorLike {
+  message?: unknown;
+  hint?: unknown;
+  friendly?: unknown;
+}
+
+/** Tauri/RPC reject with serialized GitError objects, not always Error instances. */
+function formatError(reason: unknown): string {
+  const text = (value: unknown): string | undefined =>
+    typeof value === 'string' && value.trim() ? value.trim() : undefined;
+  if (reason instanceof Error) return text(reason.message) ?? String(reason);
+  if (typeof reason === 'string') return text(reason) ?? 'Unknown error';
+  if (reason && typeof reason === 'object') {
+    const err = reason as ErrorLike;
+    return text(err.friendly) ?? text(err.message) ?? text(err.hint) ?? 'Unknown error';
+  }
+  return 'Unknown error';
+}
+
 /** Fetch one page with explicit skip/count; absent values become safe pages. */
 export async function fetchHistoryPage(
   loader: FileHistoryLoader,
@@ -110,6 +129,8 @@ export interface FileHistoryListProps {
   selectedOid: string | null;
   hasMore: boolean;
   loadingMore?: boolean;
+  /** Hide the empty placeholder while the initial load/error banner is shown. */
+  suppressEmpty?: boolean;
   onSelect(entry: FileHistoryEntry): void;
   onLoadMore(): void;
 }
@@ -120,6 +141,7 @@ export function FileHistoryList({
   selectedOid,
   hasMore,
   loadingMore = false,
+  suppressEmpty = false,
   onSelect,
   onLoadMore,
 }: FileHistoryListProps): React.ReactElement {
@@ -152,7 +174,7 @@ export function FileHistoryList({
           </button>
         );
       })}
-      {entries.length === 0 && !loadingMore && (
+      {entries.length === 0 && !loadingMore && !suppressEmpty && (
         <div className="file-history-empty">No commit history for this file yet</div>
       )}
       {hasMore && (
@@ -241,7 +263,7 @@ export function FileHistoryModal(props: FileHistoryModalProps): React.ReactEleme
       .catch((reason: unknown) => {
         if (requestId !== historyRequestRef.current) return;
         setPage({ entries: [], hasMore: false });
-        setError(reason instanceof Error ? reason.message : String(reason));
+        setError(formatError(reason));
       })
       .finally(() => {
         if (requestId === historyRequestRef.current) setLoading(false);
@@ -271,7 +293,7 @@ export function FileHistoryModal(props: FileHistoryModalProps): React.ReactEleme
       .catch((reason: unknown) => {
         if (requestId !== diffRequestRef.current) return;
         setDiff(null);
-        setDiffError(reason instanceof Error ? reason.message : String(reason));
+        setDiffError(formatError(reason));
       })
       .finally(() => {
         if (requestId === diffRequestRef.current) setDiffLoading(false);
@@ -292,7 +314,7 @@ export function FileHistoryModal(props: FileHistoryModalProps): React.ReactEleme
       })
       .catch((reason: unknown) => {
         if (requestId !== historyRequestRef.current) return;
-        setError(reason instanceof Error ? reason.message : String(reason));
+        setError(formatError(reason));
       })
       .finally(() => {
         if (requestId === historyRequestRef.current) setLoadingMore(false);
@@ -362,6 +384,7 @@ export function FileHistoryModal(props: FileHistoryModalProps): React.ReactEleme
               selectedOid={selected?.oid ?? null}
               hasMore={page.hasMore}
               loadingMore={loadingMore}
+              suppressEmpty={loading || error !== null}
               onSelect={(entry) => {
                 const index = entries.findIndex((candidate) => candidate.oid === entry.oid);
                 setSelectedIndex(index < 0 ? 0 : index);
