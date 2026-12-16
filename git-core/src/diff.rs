@@ -388,9 +388,20 @@ impl GitRepo {
                 )
             })?;
 
-        // `cat-file blob` streams the whole object; only the first 2 MiB are
-        // retained for the UI. Oversized blobs report their true size but no
-        // text, so an accidental 1 GB blob cannot flood the IPC bridge.
+        // Never stream an oversized blob: `cat-file blob` would buffer the
+        // whole object before we could discard it, so an accidental 1 GB file
+        // could exhaust memory. Report its true size with no text instead.
+        if size > MAX_FILE_BLOB_BYTES as u64 {
+            return Ok(FileBlobContent {
+                path,
+                rev: rev.to_string(),
+                content: None,
+                is_binary: false,
+                truncated: true,
+                size_bytes: size,
+            });
+        }
+
         let output = run_git(self.root(), ["cat-file", "blob", spec.as_str()])?;
         let bytes = &output.stdout;
         let shown = if bytes.len() > MAX_FILE_BLOB_BYTES {
@@ -438,8 +449,12 @@ fn safe_blob_path(path: &str) -> Result<String> {
     if path.as_bytes().contains(&0) {
         return Err(invalid("Refusing a path containing a NUL byte."));
     }
-    let raw = Path::new(path);
-    if raw.is_absolute() || path.starts_with('-') {
+    // Git's object expression uses forward slashes on every platform. Treat a
+    // backslash as a separator too, so a Windows-style path validates the same
+    // way here as it does on Windows (Unix would see it as a literal filename).
+    let normalized = path.replace('\\', "/");
+    let raw = Path::new(&normalized);
+    if raw.is_absolute() || normalized.starts_with('-') {
         return Err(invalid("Refusing an absolute path or one starting with '-'."));
     }
     let mut parts: Vec<String> = Vec::new();
@@ -2470,5 +2485,38 @@ mod tests {
         // The free-function form used by hosts agrees with the method.
         let via_free = get_file_content_at_rev(&t.dir, &old, "note.txt").expect("free function");
         assert_eq!(via_free, blob);
+    }
+
+    #[test]
+    fn file_content_at_rev_does_not_buffer_oversized_blob() {
+        let t = TestRepo::new();
+        let size = MAX_FILE_BLOB_BYTES + 4096;
+        t.write("big.txt", &vec![b'x'; size]);
+        let head = t.commit("big").hash;
+
+        let blob = t
+            .repo
+            .get_file_content_at_rev(&head, "big.txt")
+            .expect("oversized blob");
+        assert!(blob.truncated, "oversized blob must be marked truncated");
+        assert!(blob.content.is_none(), "oversized blob must not be buffered");
+        assert!(!blob.is_binary);
+        assert_eq!(blob.size_bytes, size as u64);
+        assert_eq!(blob.path, "big.txt");
+        assert_eq!(blob.rev, head);
+    }
+
+    #[test]
+    fn file_content_at_rev_normalizes_backslash_paths() {
+        let t = TestRepo::new();
+        t.write("dir/note.txt", b"hello\n");
+        let head = t.commit("base").hash;
+
+        let blob = t
+            .repo
+            .get_file_content_at_rev(&head, "dir\\note.txt")
+            .expect("Windows-style path");
+        assert_eq!(blob.path, "dir/note.txt");
+        assert_eq!(blob.content.as_deref(), Some("hello\n"));
     }
 }

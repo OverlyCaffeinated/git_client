@@ -347,17 +347,23 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
     try {
       const all =
         source.kind === 'commit'
-          ? await getCommitDiff(source.repoPath, source.hash)
+          ? await getCommitDiff(source.repoPath, source.hash, options)
           : source.kind === 'compare'
-            ? await getCompareDiff(source.repoPath, source.base, source.target, source.threeDot)
-            : await getWorkingDiff(source.repoPath, source.staged);
+            ? await getCompareDiff(
+                source.repoPath,
+                source.base,
+                source.target,
+                source.threeDot,
+                options,
+              )
+            : await getWorkingDiff(source.repoPath, source.staged, options);
       if (requestId === allRequestRef.current) setAllPatches(all ?? []);
     } catch (reason) {
       if (requestId === allRequestRef.current) setAllError(formatError(reason));
     } finally {
       if (requestId === allRequestRef.current) setAllLoading(false);
     }
-  }, [source, allPatches, allLoading]);
+  }, [source, allPatches, allLoading, options]);
   const loadAllRef = React.useRef<(force?: boolean) => Promise<void>>(loadAll);
   loadAllRef.current = loadAll;
 
@@ -370,8 +376,15 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
       firstOptionsRef.current = false;
       return;
     }
-    if (!open) return;
-    const { selectedPath: selected, safeFiles: summaries, allPatches: hadAll } = latestRef.current;
+    // Read `open` from the latest ref: re-opening the modal must not run this
+    // effect and clear the freshly computed initialPath selection.
+    const {
+      open: isOpen,
+      selectedPath: selected,
+      safeFiles: summaries,
+      allPatches: hadAll,
+    } = latestRef.current;
+    if (!isOpen) return;
     pathRequestRef.current.clear();
     allRequestRef.current += 1;
     setPatches({});
@@ -389,7 +402,7 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
       summaries.find((candidate) => candidate.path === selected) ?? summaries[0] ?? null;
     setSelectedPath(summary?.path ?? null);
     if (summary) void loadPatchRef.current(summary, true);
-  }, [options, open]);
+  }, [options]);
 
   // Switching comparison direction or mode invalidates every cached patch:
   // the same path can have a completely different diff on the new side.
@@ -495,6 +508,11 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
       .finally(() => {
         if (requestId === fullRequestRef.current) setFullLoading(false);
       });
+    // Invalidate an in-flight blob read when the selection/revision changes or
+    // the modal closes, so a stale response cannot overwrite the new one.
+    return () => {
+      fullRequestRef.current += 1;
+    };
   }, [open, showFullFile, fullFileRev, selectedPath, repoPath]);
 
   // Scroll the right pane to the file selected in the left pane.
@@ -512,7 +530,7 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
     if (event.key !== 'Tab' || !modalRef.current) return;
     const focusable = Array.from(
       modalRef.current.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+        'button:not([disabled]), input:not([disabled]), select:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
       ),
     ).filter((element) => element.offsetParent !== null);
     if (focusable.length === 0) return;

@@ -238,7 +238,7 @@ function LoadingSkeleton(): React.ReactElement {
   );
 }
 
-function EmptyState(): React.ReactElement {
+function EmptyState({ toolbar }: { toolbar?: React.ReactNode }): React.ReactElement {
   return (
     <div
       className="diff-view diff-view-empty"
@@ -253,11 +253,24 @@ function EmptyState(): React.ReactElement {
         fontSize: 13,
       }}
     >
-      <span style={{ fontSize: 22, opacity: 0.6 }}>▤</span>
-      <span>No file changes to display</span>
-      <span style={{ fontSize: 11, opacity: 0.8 }}>
-        Select a commit or stage changes to see a diff here.
-      </span>
+      {/* Keep the options toolbar above the empty state: enabling `-w` can
+          empty a whitespace-only diff, and the toggle must stay reachable. */}
+      {toolbar}
+      <div
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: 6,
+        }}
+      >
+        <span style={{ fontSize: 22, opacity: 0.6 }}>▤</span>
+        <span>No file changes to display</span>
+        <span style={{ fontSize: 11, opacity: 0.8 }}>
+          Select a commit or stage changes to see a diff here.
+        </span>
+      </div>
     </div>
   );
 }
@@ -534,15 +547,18 @@ function HunkView({
       >
         {staged ? 'Unstage hunk' : 'Stage hunk'}
       </button>
-      <button
-        type="button"
-        className="diff-hunk-action diff-hunk-action--danger"
-        style={DANGER_STYLE}
-        disabled
-        title={disabledReason}
-      >
-        Discard hunk
-      </button>
+      {/* A staged hunk is unstaged, not discarded: no discard action exists. */}
+      {!staged && (
+        <button
+          type="button"
+          className="diff-hunk-action diff-hunk-action--danger"
+          style={DANGER_STYLE}
+          disabled
+          title={disabledReason}
+        >
+          Discard hunk
+        </button>
+      )}
       <span style={{ color: 'var(--text-faint, #6e7681)', fontSize: 10 }}>{disabledReason}</span>
     </div>
   ) : canMutate && onApplyPatch && (
@@ -801,30 +817,35 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
     [onApplyPatch],
   );
 
+  // Built once so the toolbar survives an empty diff: `-w` can legitimately
+  // remove every hunk, and the user must still be able to switch it back off.
+  const toolbar =
+    showViewToggle || showOptionsToolbar ? (
+      <div className="diff-view-toolbar" style={{ alignSelf: 'stretch' }}>
+        {showViewToggle && <DiffViewModeToggle mode={mode} onChange={handleModeChange} />}
+        {showOptionsToolbar && (
+          <DiffOptionsToolbar
+            ignoreWhitespace={prefs.ignoreWhitespace}
+            contextLines={prefs.contextLines}
+            onIgnoreWhitespaceChange={(ignoreWhitespace) => handlePrefsChange({ ignoreWhitespace })}
+            onContextLinesChange={(contextLines) => handlePrefsChange({ contextLines })}
+            showViewFullFile={showViewFullFile}
+            viewFullFile={viewFullFile}
+            viewFullFileDisabled={fullFileDisabled}
+            onViewFullFileChange={onViewFullFileChange}
+          />
+        )}
+      </div>
+    ) : null;
+
   if (loading) return <LoadingSkeleton />;
 
   const safeFiles: FileDiff[] = Array.isArray(files) ? files : [];
-  if (safeFiles.length === 0) return <EmptyState />;
+  if (safeFiles.length === 0) return <EmptyState toolbar={toolbar} />;
 
   return (
     <div className="diff-view" style={{ overflow: 'auto', height: '100%' }}>
-      {(showViewToggle || showOptionsToolbar) && (
-        <div className="diff-view-toolbar">
-          {showViewToggle && <DiffViewModeToggle mode={mode} onChange={handleModeChange} />}
-          {showOptionsToolbar && (
-            <DiffOptionsToolbar
-              ignoreWhitespace={prefs.ignoreWhitespace}
-              contextLines={prefs.contextLines}
-              onIgnoreWhitespaceChange={(ignoreWhitespace) => handlePrefsChange({ ignoreWhitespace })}
-              onContextLinesChange={(contextLines) => handlePrefsChange({ contextLines })}
-              showViewFullFile={showViewFullFile}
-              viewFullFile={viewFullFile}
-              viewFullFileDisabled={fullFileDisabled}
-              onViewFullFileChange={onViewFullFileChange}
-            />
-          )}
-        </div>
-      )}
+      {toolbar}
       {safeFiles.map((file, fileIndex) => {
         const key = `${file.path}:${fileIndex}`;
         const badge = statusBadge(file.status);
@@ -943,7 +964,10 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
                 // toggle is turned off (GIT-88).
                 const patchable = canMutateFile(file);
                 const disabledReason =
-                  mutationMode === 'working' && prefs.ignoreWhitespace && patchable
+                  mutationMode === 'working' &&
+                  Boolean(onApplyPatch) &&
+                  prefs.ignoreWhitespace &&
+                  patchable
                     ? IGNORE_WHITESPACE_STAGE_TIP
                     : undefined;
                 const canMutate =
