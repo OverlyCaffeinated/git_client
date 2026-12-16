@@ -2,9 +2,10 @@
 
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::time::Instant;
 
 use crate::error::{GitError, Result};
 
@@ -150,6 +151,78 @@ where
     command
 }
 
+/// Render argv for the activity log (GIT-94). `-C <repo>` is added by
+/// [`git_command`] itself and is deliberately not recorded.
+fn command_args<S: AsRef<OsStr>>(args: &[S]) -> Vec<String> {
+    args.iter()
+        .map(|arg| arg.as_ref().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Buffer one finished invocation in the activity log (GIT-94). Called only
+/// after `output()` / `wait_with_output()` returned, so the log mutex is never
+/// held while a child is spawning or running. Redaction and preview truncation
+/// happen inside [`crate::activity::record`], before anything is stored.
+fn record_invocation(repo: &Path, args: &[String], start: Instant, output: &Output) {
+    crate::activity::record(
+        repo,
+        args,
+        output.status.code().unwrap_or(-1),
+        start.elapsed().as_millis() as u64,
+        &output.stdout,
+        &output.stderr,
+    );
+}
+
+/// Run a child, then record either its finished output or (when spawning or
+/// waiting failed) the IO error with exit code `-1`. The log mutex is only
+/// touched after the child is gone.
+fn output_or_record<F>(
+    repo: &Path,
+    args: &[String],
+    start: Instant,
+    run: F,
+) -> Result<Output>
+where
+    F: FnOnce() -> io::Result<Output>,
+{
+    match run() {
+        Ok(output) => {
+            record_invocation(repo, args, start, &output);
+            Ok(output)
+        }
+        Err(error) => {
+            crate::activity::record_io_failure(
+                repo,
+                args,
+                start.elapsed().as_millis() as u64,
+                &error,
+            );
+            Err(GitError::io(error))
+        }
+    }
+}
+
+/// Run a git command built by [`git_command_with_env`] and record its finished
+/// invocation (GIT-94). The interactive-rebase driver uses this so its editor
+/// overrides do not bypass the command log.
+pub(crate) fn run_git_with_env<I, S>(
+    repo: &Path,
+    args: I,
+    envs: &[(&str, OsString)],
+) -> Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let args: Vec<S> = args.into_iter().collect();
+    let arg_strings = command_args(&args);
+    let start = Instant::now();
+    output_or_record(repo, &arg_strings, start, || {
+        git_command_with_env(repo, &args, envs).output()
+    })
+}
+
 /// Run git in `repo` and fail with a translated [`GitError`] on non-zero exit.
 pub fn run_git<I, S>(repo: &Path, args: I) -> Result<Output>
 where
@@ -157,7 +230,9 @@ where
     S: AsRef<OsStr>,
 {
     let args: Vec<S> = args.into_iter().collect();
-    let output = git_command(repo, &args).output().map_err(GitError::io)?;
+    let arg_strings = command_args(&args);
+    let start = Instant::now();
+    let output = output_or_record(repo, &arg_strings, start, || git_command(repo, &args).output())?;
 
     if !output.status.success() {
         let strs: Vec<&str> = args
@@ -195,7 +270,11 @@ where
     S: AsRef<OsStr>,
 {
     let args: Vec<S> = args.into_iter().collect();
-    let output = git_command_no_editor(repo, &args).output().map_err(GitError::io)?;
+    let arg_strings = command_args(&args);
+    let start = Instant::now();
+    let output = output_or_record(repo, &arg_strings, start, || {
+        git_command_no_editor(repo, &args).output()
+    })?;
 
     if !output.status.success() {
         let strs: Vec<&str> = args
@@ -216,18 +295,21 @@ where
     S: AsRef<OsStr>,
 {
     let args: Vec<S> = args.into_iter().collect();
-    let mut child = git_command(repo, &args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(GitError::io)?;
-    if let Some(mut stdin) = child.stdin.take() {
-        // Git may reject the patch header before consuming every byte; keep
-        // reading its output so the failure carries the real diagnostic.
-        let _ = stdin.write_all(input);
-    }
-    let output = child.wait_with_output().map_err(GitError::io)?;
+    let arg_strings = command_args(&args);
+    let start = Instant::now();
+    let output = output_or_record(repo, &arg_strings, start, || {
+        let mut child = git_command(repo, &args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            // Git may reject the patch header before consuming every byte;
+            // keep reading its output so the failure carries the diagnostic.
+            let _ = stdin.write_all(input);
+        }
+        child.wait_with_output()
+    })?;
     if !output.status.success() {
         let strs: Vec<&str> = args
             .iter()
@@ -267,7 +349,10 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    git_command(repo, args).output().map_err(GitError::io)
+    let args: Vec<S> = args.into_iter().collect();
+    let arg_strings = command_args(&args);
+    let start = Instant::now();
+    output_or_record(repo, &arg_strings, start, || git_command(repo, &args).output())
 }
 
 /// True when `git -C repo rev-parse --git-dir` succeeds.
@@ -447,6 +532,51 @@ mod tests {
         let output = cmd.output().expect("run shell");
         assert!(output.status.success());
         assert_eq!(String::from_utf8_lossy(&output.stdout), "unset|C|C");
+    }
+
+    /// GIT-94: every central runner records its finished invocation with the
+    /// real argv, exit code and wall-clock duration (a non-zero exit is still
+    /// logged when the caller uses `run_git_checked`).
+    #[test]
+    fn git_invocations_populate_the_activity_log() {
+        // The buffer is process-global and other tests spawn git concurrently.
+        // This test only inspects its own unique tempdir, so it neither clears
+        // the global log nor asserts anything about entries from other repos.
+        let dir = tempfile::tempdir().expect("create temp repo");
+        let repo = dir.path();
+        assert!(Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .current_dir(repo)
+            .status()
+            .expect("git init")
+            .success());
+
+        assert_eq!(
+            run_git_text(repo, ["rev-parse", "--is-inside-work-tree"]).expect("rev-parse"),
+            "true"
+        );
+        let failed = run_git_checked(repo, ["cat-file", "-e", "no-such-object"])
+            .expect("checked command must not error");
+        assert!(!failed.status.success());
+
+        let path = repo.to_string_lossy().into_owned();
+        let entries = crate::activity::get_command_log(Some(path), None).expect("read log");
+        let ok = entries
+            .iter()
+            .find(|entry| entry.args.first().map(String::as_str) == Some("rev-parse"))
+            .expect("successful invocation logged");
+        assert_eq!(ok.args, ["rev-parse", "--is-inside-work-tree"]);
+        assert_eq!(ok.exit_code, 0);
+        assert!(!ok.is_mutation);
+        assert!(ok.duration_ms < 60_000, "duration must be wall-clock ms");
+
+        let bad = entries
+            .iter()
+            .find(|entry| entry.args.first().map(String::as_str) == Some("cat-file"))
+            .expect("failed invocation logged");
+        assert_ne!(bad.exit_code, 0);
+        assert!(!bad.stderr_preview.is_empty(), "stderr preview is captured");
     }
 
     #[test]

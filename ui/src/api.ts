@@ -20,6 +20,7 @@ import type {
   FileDiff,
   FileDiffSummary,
   FileHistoryPage,
+  GitCommandLogEntry,
   HistoryOptions,
   HistoryPage,
   OperationOutcome,
@@ -430,3 +431,14 @@ export const stashDrop = (path: string, reference: string): Promise<void> =>
 
 export const headLabel = (path: string): Promise<string> =>
   host.invoke<string>('head_label', { path });
+
+/* GIT-94: in-memory activity console. Both params are flat camelCase keys;
+ * the core clamps `limit` to 200 and `repoPath: null` means all tabs. */
+export const getCommandLog = (
+  repoPath?: string | null,
+  limit?: number | null,
+): Promise<GitCommandLogEntry[]> =>
+  host.invoke<GitCommandLogEntry[]>('get_command_log', { repoPath, limit });
+
+export const clearCommandLog = (): Promise<void> =>
+  host.invoke<void>('clear_command_log', {});

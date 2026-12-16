@@ -16,6 +16,7 @@ import type {
   DiscardOptions,
   FileDiff,
   FileDiffSummary,
+  GitCommandLogEntry,
   GraphConnection,
   GraphLayout,
   GraphRow,
@@ -81,6 +82,8 @@ import { FullDiffModal, type FullDiffSource } from './components/FullDiffModal';
 import { FileHistoryModal } from './components/FileHistoryModal';
 import { ReflogModal } from './components/ReflogModal';
 import { CommandPalette } from './components/CommandPalette';
+import { CommandLogDrawer } from './components/CommandLogDrawer';
+import { MAX_COMMAND_LOG_ENTRIES, performClearCommandLog } from './components/commandLog';
 import { InteractiveRebaseModal } from './components/InteractiveRebaseModal';
 import { RemoteManagerModal } from './components/RemoteManagerModal';
 import { SetUpstreamDialog } from './components/SetUpstreamDialog';
@@ -348,6 +351,15 @@ export default function App() {
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  // GIT-94: the command log console is closed by default so it adds no visual
+  // clutter. Filters and fetched entries survive opening/closing the drawer.
+  const [commandLogOpen, setCommandLogOpen] = useState(false);
+  const [commandLogEntries, setCommandLogEntries] = useState<GitCommandLogEntry[]>([]);
+  const [commandLogLoading, setCommandLogLoading] = useState(false);
+  const [commandLogMutationsOnly, setCommandLogMutationsOnly] = useState(true);
+  const [commandLogCurrentRepoOnly, setCommandLogCurrentRepoOnly] = useState(true);
+  const commandLogOpenRef = useRef(false);
+  commandLogOpenRef.current = commandLogOpen;
   /** Focus target for the commit-search shortcut (GIT-73). */
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const [focusCommitSummary, setFocusCommitSummary] = useState(false);
@@ -865,6 +877,49 @@ export default function App() {
     diffOptions,
   ]);
 
+  /* ---------- Git command log console (GIT-94) ---------- */
+  // A sequence id keeps a slower, older fetch from overwriting the results of
+  // a newer one (the log auto-refreshes after every repo action).
+  const commandLogRequestRef = useRef(0);
+  const refreshCommandLog = useCallback(async () => {
+    const requestId = ++commandLogRequestRef.current;
+    setCommandLogLoading(true);
+    try {
+      const entries = await api.getCommandLog(
+        commandLogCurrentRepoOnly ? repoPath : null,
+        MAX_COMMAND_LOG_ENTRIES,
+      );
+      if (requestId !== commandLogRequestRef.current) return;
+      setCommandLogEntries(entries);
+    } catch {
+      // The console is diagnostic only: it must never break a repo action.
+    } finally {
+      if (requestId === commandLogRequestRef.current) setCommandLogLoading(false);
+    }
+  }, [repoPath, commandLogCurrentRepoOnly]);
+
+  // Fetch on open and whenever the repo scope / active tab changes while open.
+  useEffect(() => {
+    if (commandLogOpen) void refreshCommandLog();
+  }, [commandLogOpen, refreshCommandLog]);
+
+  // A ref keeps the "refresh after repo action" callback stable: the drawer
+  // can be toggled without re-creating every mutation handler in this file.
+  const refreshCommandLogIfOpen = useCallback(() => {
+    if (commandLogOpenRef.current) void refreshCommandLog();
+  }, [refreshCommandLog]);
+
+  const toggleCommandLog = useCallback(() => setCommandLogOpen((open) => !open), []);
+
+  const clearCommandLog = useCallback(async () => {
+    try {
+      await performClearCommandLog(api.clearCommandLog);
+      await refreshCommandLog();
+    } catch (error) {
+      pushToast('error', errorMessage(error), errorDetails(error));
+    }
+  }, [refreshCommandLog, pushToast]);
+
   const runMutation = useCallback(
     async (action: (path: string) => Promise<unknown>, success?: string): Promise<boolean> => {
       if (!repoPath) return false;
@@ -897,14 +952,20 @@ export default function App() {
         if (isConflictError(error)) await refreshTab(originTabId);
         pushToast('error', errorMessage(error), errorDetails(error));
         return false;
+      } finally {
+        // GIT-94: auto-refresh while open after every repo action, successful
+        // or failed — a failed git command is exactly what the console is for.
+        refreshCommandLogIfOpen();
       }
     },
-    [repoPath, activeTabId, applyStatus, applySnapshot, refreshTab, pushToast],
+    [repoPath, activeTabId, applyStatus, applySnapshot, refreshTab, pushToast, refreshCommandLogIfOpen],
   );
 
   const handleRefresh = useCallback(() => {
-    void refresh();
-  }, [refresh]);
+    // Fetch the log after the snapshot refresh settles, so entries produced by
+    // that refresh are visible instead of being missed by a parallel fetch.
+    void refresh().finally(refreshCommandLogIfOpen);
+  }, [refresh, refreshCommandLogIfOpen]);
 
   /** GIT-84: the Timeline menu passes an ancestor OID; the palette falls back
    *  to the currently selected commit or HEAD's first parent. */
@@ -926,9 +987,12 @@ export default function App() {
         await refreshTab(originTabId);
         if (outcome.type === 'completed') pushToast('success', outcome.message);
         else pushToast('warning', outcome.message);
+        // GIT-94: the rebase ran in the backend before this callback, so
+        // refresh the open log once the scoped tab refresh has settled.
+        refreshCommandLogIfOpen();
       })();
     },
-    [activeTabId, refreshTab, pushToast],
+    [activeTabId, refreshTab, pushToast, refreshCommandLogIfOpen],
   );
 
   const handleLoadMore = useCallback(() => {
@@ -2253,6 +2317,9 @@ export default function App() {
         case 'toggleRightSidebar':
           toggleRightSidebar();
           break;
+        case 'toggleCommandLog':
+          toggleCommandLog();
+          break;
         case 'openFullDiff':
           openWorkingDiff();
           break;
@@ -2323,6 +2390,7 @@ export default function App() {
       repoPath,
       toggleLeftSidebar,
       toggleRightSidebar,
+      toggleCommandLog,
     ],
   );
 
@@ -2391,8 +2459,13 @@ export default function App() {
       setRebaseDialog(null);
     } else if (abortDialog) {
       setAbortDialog(false);
-    } else {
+    } else if (shortcutsOpen) {
+      // ShortcutsOverlay sits above the log drawer (z-index 2000 vs 900), so
+      // its modal must be dismissed before the drawer behind it.
       setShortcutsOpen(false);
+    } else if (commandLogOpen) {
+      // The drawer is not a modal: Escape closes it without blocking shortcuts.
+      setCommandLogOpen(false);
     }
   }, [
     blame,
@@ -2429,6 +2502,8 @@ export default function App() {
     checkoutCommitHash,
     stashDropReference,
     stashDialogOpen,
+    commandLogOpen,
+    shortcutsOpen,
   ]);
 
   // Background shortcuts must not fire behind an open modal or shortcuts overlay.
@@ -2542,6 +2617,7 @@ export default function App() {
       onToggleShortcuts: () => setShortcutsOpen((open) => !open),
       onToggleLeftSidebar: toggleLeftSidebar,
       onToggleRightSidebar: toggleRightSidebar,
+      onToggleCommandLog: toggleCommandLog,
       onEscape: handleEscape,
       onNavigate: moveSelection,
     },
@@ -2581,6 +2657,8 @@ export default function App() {
         rightVisible={rightVisible}
         onToggleLeftSidebar={toggleLeftSidebar}
         onToggleRightSidebar={toggleRightSidebar}
+        onToggleCommandLog={toggleCommandLog}
+        commandLogOpen={commandLogOpen}
       />
 
       {snapshot?.operation && (
@@ -2879,6 +2957,19 @@ export default function App() {
       )}
 
       <ErrorToasts toasts={toasts} onDismiss={dismissToast} />
+      <CommandLogDrawer
+        open={commandLogOpen}
+        entries={commandLogEntries}
+        loading={commandLogLoading}
+        currentRepoPath={repoPath}
+        mutationsOnly={commandLogMutationsOnly}
+        currentRepoOnly={commandLogCurrentRepoOnly}
+        onMutationsOnlyChange={setCommandLogMutationsOnly}
+        onCurrentRepoOnlyChange={setCommandLogCurrentRepoOnly}
+        onRefresh={() => void refreshCommandLog()}
+        onClear={() => void clearCommandLog()}
+        onClose={() => setCommandLogOpen(false)}
+      />
       <CommandPalette
         open={paletteOpen}
         onClose={closePalette}

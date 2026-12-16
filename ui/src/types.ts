@@ -571,6 +571,26 @@ export type OperationOutcome =
   | { type: 'stoppedForEdit'; message: string }
   | { type: 'conflicts'; message: string };
 
+/** GIT-94: one finished git invocation from the in-memory activity log. */
+export interface GitCommandLogEntry {
+  id: number;
+  /** Wall-clock timestamp in Unix milliseconds. */
+  timestampMs: number;
+  repoPath: string;
+  /** Arguments after `git -C <repo>`. */
+  args: string[];
+  exitCode: number;
+  durationMs: number;
+  /** Redacted stdout, truncated to 4 KiB by the backend. */
+  stdoutPreview: string;
+  /** Redacted stderr, truncated to 4 KiB by the backend. */
+  stderrPreview: string;
+  /** True for commands that can change the worktree, index, refs or remotes. */
+  isMutation: boolean;
+  /** Present only when the child could not be started (exitCode is -1). */
+  ioError?: string;
+}
+
 // --- GIT-89: safe force push and remote tag operations -----------------------
 
 /** `git_core::PushOptions` (serde camelCase). All fields are optional so an

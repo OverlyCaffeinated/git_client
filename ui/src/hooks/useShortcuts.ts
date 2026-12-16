@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import {
   detectMacPlatform,
+  isCommandLogShortcut,
   isPaletteShortcut,
   isPaneToggleShortcut,
   isShortcutEnabled,
@@ -21,6 +22,8 @@ export interface ShortcutHandlers {
   /** Mod+[ / Mod+] show or hide the workspace sidebars (GIT-81). */
   onToggleLeftSidebar?: () => void;
   onToggleRightSidebar?: () => void;
+  /** Ctrl/Cmd+Shift+L toggles the Git command log drawer (GIT-94). */
+  onToggleCommandLog?: () => void;
   /** Focus the commit search field (Mod+F or `/`, GIT-73). */
   onSearch?: () => void;
   onEscape?: () => void;
@@ -119,6 +122,14 @@ export function useShortcuts(
         event.preventDefault();
         if (paneToggle === 'toggleLeftSidebar') current.onToggleLeftSidebar?.();
         else current.onToggleRightSidebar?.();
+        return;
+      }
+
+      // Ctrl/Cmd+Shift+L toggles the activity console (GIT-94). Checked before
+      // the single-key switch because it deliberately carries Shift.
+      if (isCommandLogShortcut(event, host, isMac)) {
+        event.preventDefault();
+        current.onToggleCommandLog?.();
         return;
       }
 

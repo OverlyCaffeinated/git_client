@@ -44,6 +44,10 @@ export interface TopBarProps {
   rightVisible?: boolean;
   onToggleLeftSidebar?: () => void;
   onToggleRightSidebar?: () => void;
+  /** GIT-94: toggles the collapsible git command log console. */
+  onToggleCommandLog?: () => void;
+  /** Whether the command log drawer is currently visible. */
+  commandLogOpen?: boolean;
 }
 
 /**
@@ -114,6 +118,8 @@ export function TopBar({
   rightVisible = true,
   onToggleLeftSidebar,
   onToggleRightSidebar,
+  onToggleCommandLog,
+  commandLogOpen = false,
 }: TopBarProps) {
   const {
     repoPath,
@@ -233,6 +239,9 @@ export function TopBar({
   const chord = (key: string) => (mod === '⌘' ? `${mod}${key}` : `${mod}+${key}`);
   const leftToggleTitle = `${leftVisible ? 'Hide' : 'Show'} left sidebar (${chord('[')})`;
   const rightToggleTitle = `${rightVisible ? 'Hide' : 'Show'} right sidebar (${chord(']')})`;
+  // VS Code reserves Ctrl/Cmd+Shift+L (select all occurrences), so do not
+  // advertise a chord that is disabled there (GIT-94).
+  const commandLogHint = host.kind === 'vscode' ? '' : ' (Ctrl/Cmd+Shift+L)';
 
   // Any in-flight sync (or a reload) for this tab disables the whole group;
   // the active operation alone decides which button shows its busy label.
@@ -505,6 +514,19 @@ export function TopBar({
       )}
 
       <div className="topbar-actions">
+        {onToggleCommandLog && (
+          <button
+            className={`btn btn--ghost btn--small git-log-toggle${
+              commandLogOpen ? ' git-log-toggle--active' : ''
+            }`}
+            type="button"
+            onClick={onToggleCommandLog}
+            aria-pressed={commandLogOpen}
+            title={`Toggle Git command log${commandLogHint}`}
+          >
+            Git Log
+          </button>
+        )}
         {onPalette && (
           <button
             className="btn btn--icon palette-trigger"

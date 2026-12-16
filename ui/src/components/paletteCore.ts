@@ -55,7 +55,8 @@ export type PaletteAction =
         | 'openFullDiff'
         | 'openReflog'
         | 'toggleLeftSidebar'
-        | 'toggleRightSidebar';
+        | 'toggleRightSidebar'
+        | 'toggleCommandLog';
     }
   | { type: 'setScope'; scope: HistoryScope }
   /** GIT-91: pull with an explicit strategy, bypassing the persisted default. */
@@ -528,6 +529,15 @@ export function buildCommands(input: PaletteBuildInput): PaletteCommand[] {
     keywords: ['panel', 'pane', 'sidebar', 'branches', 'inspector', 'changes', 'layout'],
     disabled: !hasRepo,
     action: { type: 'toggleRightSidebar' },
+  });
+  push({
+    id: 'action:toggleCommandLog',
+    category: 'action',
+    label: 'Toggle Git Command Log',
+    detail: 'Show the in-memory git activity console',
+    shortcut: hint('toggleCommandLog', ['Shift', 'L'], hostKind, mod),
+    keywords: ['activity', 'console', 'command', 'log', 'history', 'debug', 'commands'],
+    action: { type: 'toggleCommandLog' },
   });
   push({
     id: 'action:openFullDiff',

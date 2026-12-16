@@ -2829,6 +2829,137 @@ body.is-resizing * {
 }
 .full-file-line-content { white-space: pre; padding-right: 16px; }
 
+/* ---------- Git command log console (GIT-94) ---------- */
+/* A compact bottom drawer: below modals/toasts (z 2000+), above the workspace. */
+.command-log-drawer {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 900;
+  display: flex;
+  flex-direction: column;
+  max-height: 46vh;
+  background: var(--bg-panel, #0f141b);
+  border-top: 1px solid var(--border-strong, #324054);
+  box-shadow: 0 -12px 36px rgba(0, 0, 0, 0.45);
+}
+.command-log-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 0 0 auto;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border, #232c38);
+  background: var(--bg-elevated, #141b24);
+}
+.command-log-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.command-log-count {
+  color: var(--text-muted, #9aa8b8);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.command-log-filters { display: flex; align-items: center; gap: 10px; }
+.command-log-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.git-log-toggle--active {
+  color: var(--accent, #58a6ff);
+  background: var(--accent-soft, rgba(88, 166, 255, 0.13));
+}
+.command-log-list {
+  overflow-y: auto;
+  min-height: 0;
+  padding: 4px 0 8px;
+}
+.command-log-empty { padding: 18px 14px; color: var(--text-muted, #9aa8b8); font-size: 12px; }
+.command-log-entry {
+  border-bottom: 1px solid var(--border, #232c38);
+  font-size: 12px;
+}
+.command-log-entry--expanded { background: var(--bg-row, #151c25); }
+.command-log-entry-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 12px;
+  min-height: 28px;
+}
+.command-log-toggle {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.command-log-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.command-log-dot--ok { background: var(--green, #3fb950); }
+.command-log-dot--fail { background: var(--red, #f85149); }
+.command-log-time {
+  flex: 0 0 auto;
+  color: var(--text-muted, #9aa8b8);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.command-log-command {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text, #e6edf3);
+  cursor: pointer;
+}
+.command-log-command:focus-visible {
+  outline: 1px solid var(--accent, #58a6ff);
+  outline-offset: 1px;
+}
+.command-log-mutation {
+  flex: 0 0 auto;
+  color: var(--amber, #d29922);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.command-log-duration {
+  flex: 0 0 auto;
+  min-width: 62px;
+  text-align: right;
+  color: var(--cyan, #39c5cf);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.command-log-output { padding: 4px 14px 12px 34px; }
+.command-log-output-meta {
+  display: flex;
+  gap: 18px;
+  color: var(--text-muted, #9aa8b8);
+  font-size: 11px;
+  margin-bottom: 6px;
+}
+.command-log-stdout,
+.command-log-stderr {
+  margin: 0 0 6px;
+  padding: 6px 8px;
+  max-height: 90px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  border: 1px solid var(--border, #232c38);
+  border-radius: 6px;
+  background: var(--bg-input, #090d12);
+  color: var(--text, #e6edf3);
+  font-size: 11px;
+}
+.command-log-stderr { color: var(--red, #f85149); }
 /* GIT-90: Fetch split-button (primary fetch + prune / manager dropdown). */
 .fetch-split { position: relative; display: inline-flex; }
 .fetch-split-main { border-top-right-radius: 0; border-bottom-right-radius: 0; }
