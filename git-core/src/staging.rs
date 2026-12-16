@@ -4,7 +4,9 @@ use std::fs;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
-use crate::diff::{cap_total_lines, parse_unified_diff, MAX_COMMIT_DIFF_LINES, MAX_DIFF_LINES};
+use crate::diff::{
+    cap_total_lines, parse_unified_diff, DiffOptions, MAX_COMMIT_DIFF_LINES, MAX_DIFF_LINES,
+};
 use crate::error::{GitError, GitErrorKind, Result};
 use crate::model::{DiffHunk, DiffLine, FileDiff, FileStatus, LineOrigin, PatchTarget};
 use crate::util::{run_git, run_git_stdin};
@@ -314,22 +316,32 @@ impl GitRepo {
     /// `index -> work tree`. Untracked files get a synthetic content preview
     /// because Git does not include them in a normal `git diff`.
     pub fn working_diff(&self, staged: bool) -> Result<Vec<FileDiff>> {
-        let mut args: Vec<&str> = vec![
+        self.working_diff_with_options(staged, &DiffOptions::default())
+    }
+
+    /// GIT-88: working-tree diff with whitespace/context knobs.
+    pub fn working_diff_with_options(
+        &self,
+        staged: bool,
+        options: &DiffOptions,
+    ) -> Result<Vec<FileDiff>> {
+        let mut args: Vec<String> = vec![
             // Keep paths and prefixes predictable regardless of the user's
             // diff.mnemonicPrefix / diff.noprefix / core.quotePath settings.
-            "-c",
-            "core.quotePath=false",
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--find-renames",
-            "--full-index",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
+            "-c".into(),
+            "core.quotePath=false".into(),
+            "diff".into(),
+            "--no-color".into(),
+            "--no-ext-diff".into(),
+            "--find-renames".into(),
+            "--full-index".into(),
+            "--src-prefix=a/".into(),
+            "--dst-prefix=b/".into(),
         ];
         if staged {
-            args.push("--cached");
+            args.push("--cached".into());
         }
+        options.apply_to(&mut args);
         let output = run_git(self.root(), args)?;
         let text = String::from_utf8_lossy(&output.stdout);
         let mut files = parse_unified_diff(self, &text)?;
@@ -349,6 +361,17 @@ impl GitRepo {
         staged: bool,
         file_path: &str,
         old_path: Option<&str>,
+    ) -> Result<Option<FileDiff>> {
+        self.working_file_diff_with_options(staged, file_path, old_path, &DiffOptions::default())
+    }
+
+    /// GIT-88: one file's working-tree patch with whitespace/context knobs.
+    pub fn working_file_diff_with_options(
+        &self,
+        staged: bool,
+        file_path: &str,
+        old_path: Option<&str>,
+        options: &DiffOptions,
     ) -> Result<Option<FileDiff>> {
         if file_path.is_empty() {
             return Ok(None);
@@ -373,6 +396,7 @@ impl GitRepo {
         if staged {
             args.push("--cached".into());
         }
+        options.apply_to(&mut args);
         args.push("--".into());
         if let Some(old) = old_path {
             // `Some("")` after `--` would diff the entire repository.
