@@ -88,6 +88,7 @@ import { InteractiveRebaseModal } from './components/InteractiveRebaseModal';
 import { RemoteManagerModal } from './components/RemoteManagerModal';
 import { SetUpstreamDialog } from './components/SetUpstreamDialog';
 import { buildCommands, type PaletteAction } from './components/paletteCore';
+import { setThemePreference } from './theme';
 import { stashMessage } from './components/stashes';
 import type { PatchRequest } from './components/patchBuilder';
 import { useShortcuts } from './hooks/useShortcuts';
@@ -600,6 +601,9 @@ export default function App() {
           leftVisible,
           rightVisible,
         },
+        // GIT-99: desktop-only theme commands; the VS Code webview follows
+        // the editor theme and never sees them.
+        optional: { themeSwitcher: host.supportsThemeSwitcher },
       });
     },
     [
@@ -2288,6 +2292,9 @@ export default function App() {
           break;
         case 'setScope':
           void setHistoryScope(action.scope);
+          break;
+        case 'setTheme':
+          setThemePreference(action.preference);
           break;
         case 'interactiveRebase': {
           // Prefer the selected ancestor; otherwise rebase the range starting
