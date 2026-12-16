@@ -83,6 +83,8 @@ pub fn run() {
             commands::get_commit_diff,
             commands::get_commit_files,
             commands::get_commit_file_diff,
+            commands::get_file_history,
+            commands::get_file_diff_at_commit,
             commands::get_compare_files,
             commands::get_compare_file_diff,
             commands::get_compare_diff,

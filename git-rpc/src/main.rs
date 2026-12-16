@@ -491,6 +491,30 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             let old_path = param_opt_value::<String>(params, "oldPath")?;
             to_value(GitRepo::open(&path)?.commit_file_diff(&hash, &file_path, old_path.as_deref())?)
         }
+        // GIT-86: per-file history is a pure read, so it needs no watcher refresh.
+        // `maxCount`/`skip` are optional: absent or null means "use defaults".
+        "get_file_history" => {
+            let path = param_string(params, "path")?;
+            let file_path = param_string(params, "filePath")?;
+            let max_count = param_opt_value::<usize>(params, "maxCount")?;
+            let skip = param_opt_value::<usize>(params, "skip")?;
+            to_value(git_core::get_file_history(
+                Path::new(&path),
+                &file_path,
+                max_count,
+                skip,
+            )?)
+        }
+        "get_file_diff_at_commit" => {
+            let path = param_string(params, "path")?;
+            let oid = param_string(params, "oid")?;
+            let file_path = param_string(params, "filePath")?;
+            to_value(git_core::get_file_diff_at_commit(
+                Path::new(&path),
+                &oid,
+                &file_path,
+            )?)
+        }
         "get_compare_files" => {
             let path = param_string(params, "path")?;
             let base = param_string(params, "base")?;

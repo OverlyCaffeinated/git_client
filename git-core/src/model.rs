@@ -276,6 +276,36 @@ pub struct HistoryPage {
     pub anchor: Option<String>,
 }
 
+/// One commit that touched a file in the GIT-86 file-history walk.
+///
+/// `path_at_commit` is the path the file had *at this commit*, so a rename can
+/// be followed both forwards (new path) and backwards (old path). `status` is
+/// git's single-letter name-status code (`A`/`M`/`D`/`R`/`C`/`T`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileHistoryEntry {
+    pub oid: String,
+    pub short_oid: String,
+    /// Commit subject (first line of the message).
+    pub summary: String,
+    pub author_name: String,
+    pub author_email: String,
+    /// Unix timestamp in milliseconds.
+    pub timestamp: i64,
+    pub status: String,
+    pub path_at_commit: String,
+    /// Old path for a rename/copy (`status == "R"`/`"C"`), else `None`.
+    pub previous_path: Option<String>,
+}
+
+/// One page of `git log --follow` results for a single file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileHistoryPage {
+    pub entries: Vec<FileHistoryEntry>,
+    pub has_more: bool,
+}
+
 /// On-demand information for the delete-branch confirmation dialog.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

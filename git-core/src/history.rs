@@ -9,8 +9,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::error::Result;
-use crate::model::{CommitSummary, Decoration, HistoryOptions, HistoryPage, HistoryScope};
+use crate::diff::parse_unified_diff;
+use crate::error::{GitError, GitErrorKind, Result};
+use crate::model::{
+    CommitSummary, Decoration, FileDiff, FileHistoryEntry, FileHistoryPage, FileStatus,
+    HistoryOptions, HistoryPage, HistoryScope,
+};
 use crate::util::{parse_git_timestamp, run_git, run_git_checked, short_hash};
 use crate::GitRepo;
 
@@ -188,6 +192,285 @@ fn parse_log_records(stdout: &[u8]) -> Vec<CommitSummary> {
     }
 
     commits
+}
+
+// --- GIT-86: per-file history (`git log --follow`) ---------------------------
+
+/// Metadata recorded once per commit in the file-history walk. `%x1e` brackets
+/// the record and `%x1f` separates its fields, so a subject containing tabs or
+/// separator-like text cannot shift the following name-status fields. The
+/// name-status block itself is NUL-delimited (`-z`), which is what keeps
+/// filenames with spaces, tabs, quotes or glob characters intact.
+const FILE_HISTORY_FORMAT: &str = "--format=%x1e%H%x1f%an%x1f%ae%x1f%at%x1f%s%x1e";
+const DEFAULT_FILE_HISTORY_LIMIT: usize = 50;
+const MAX_FILE_HISTORY_LIMIT: usize = 5000;
+
+/// Normalize a UI-supplied repository-relative file path and reject anything
+/// that could escape the work tree or be read as a git option. Windows-style
+/// backslashes are folded to `/` because git pathspecs always use forward
+/// slashes, even on Windows.
+fn safe_file_path(file_path: &str) -> Result<String> {
+    let invalid = |message: String| GitError::new(GitErrorKind::InvalidPath, message);
+    if file_path.is_empty() || file_path.trim().is_empty() {
+        return Err(invalid("Enter a file path to inspect its history.".to_string()));
+    }
+    if file_path.as_bytes().contains(&0) {
+        return Err(invalid("Refusing a path containing a NUL byte.".to_string()));
+    }
+    if file_path.starts_with('-') {
+        return Err(invalid(format!(
+            "Refusing path '{file_path}' because it starts with '-'."
+        )));
+    }
+    if file_path.starts_with('/') {
+        return Err(invalid(format!(
+            "Refusing absolute path '{file_path}'. Use a path relative to the repository."
+        )));
+    }
+
+    let normalized = file_path.replace('\\', "/");
+    let mut parts: Vec<String> = Vec::new();
+    for component in Path::new(&normalized).components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(invalid(format!(
+                    "Refusing path '{file_path}' because it contains '..'."
+                )));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(invalid(format!(
+                    "Refusing absolute path '{file_path}'. Use a path relative to the repository."
+                )));
+            }
+            Component::Normal(part) => {
+                if part.eq_ignore_ascii_case(".git") {
+                    return Err(invalid(format!(
+                        "Refusing a path inside '.git': '{file_path}'."
+                    )));
+                }
+                parts.push(part.to_string_lossy().into_owned());
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(invalid("Enter a file path to inspect its history.".to_string()));
+    }
+    Ok(parts.join("/"))
+}
+
+/// Parse `git log --follow -z --name-status` output. Each NUL-delimited field is
+/// either a commit header (`\x1e ... \x1e`) or a name-status token: the status
+/// code, then one path for `A`/`M`/`D`, or two paths (old then new) for `R`/`C`.
+fn parse_file_history(stdout: &[u8]) -> Vec<FileHistoryEntry> {
+    let text = String::from_utf8_lossy(stdout);
+    let fields: Vec<&str> = text.split('\0').collect();
+    let mut entries = Vec::new();
+    let mut index = 0;
+
+    while index < fields.len() {
+        let header = fields[index].trim_start_matches(['\n', '\r']);
+        index += 1;
+        if !header.starts_with(RECORD_SEP) {
+            continue;
+        }
+        let Some((metadata, _)) = header[RECORD_SEP.len_utf8()..].split_once(RECORD_SEP) else {
+            continue;
+        };
+        // `splitn` keeps any separator-like byte inside the subject itself.
+        let parts: Vec<&str> = metadata.splitn(5, FIELD_SEP).collect();
+        if parts.len() != 5 {
+            continue;
+        }
+        let oid = parts[0].trim();
+        if !looks_like_hash(oid) {
+            continue;
+        }
+
+        let status_field = fields
+            .get(index)
+            .map(|field| field.trim_start_matches(['\n', '\r']).trim())
+            .unwrap_or("");
+        index += 1;
+        if status_field.is_empty() || status_field.starts_with(RECORD_SEP) {
+            continue;
+        }
+        let status = status_field.chars().next().unwrap_or('M').to_string();
+        let paired = matches!(status.as_str(), "R" | "C");
+
+        let Some(first_path) = fields.get(index) else {
+            break;
+        };
+        let first_path = first_path.trim_start_matches('\n');
+        index += 1;
+        let (path_at_commit, previous_path) = if paired {
+            let Some(new_path) = fields.get(index) else {
+                break;
+            };
+            let new_path = new_path.trim_start_matches('\n');
+            index += 1;
+            (new_path.to_string(), Some(first_path.to_string()))
+        } else {
+            (first_path.to_string(), None)
+        };
+
+        entries.push(FileHistoryEntry {
+            oid: oid.to_string(),
+            short_oid: short_hash(oid),
+            summary: parts[4].to_string(),
+            author_name: parts[1].to_string(),
+            author_email: parts[2].to_string(),
+            timestamp: parse_git_timestamp(parts[3]),
+            status,
+            path_at_commit,
+            previous_path,
+        });
+    }
+    entries
+}
+
+/// Free-function form of the command, taking an explicit repository path.
+pub fn get_file_history(
+    repo_path: &Path,
+    file_path: &str,
+    max_count: Option<usize>,
+    skip: Option<usize>,
+) -> Result<FileHistoryPage> {
+    GitRepo::open(repo_path)?.get_file_history(file_path, max_count, skip)
+}
+
+/// Free-function form of the command, taking an explicit repository path.
+pub fn get_file_diff_at_commit(repo_path: &Path, oid: &str, file_path: &str) -> Result<FileDiff> {
+    GitRepo::open(repo_path)?.get_file_diff_at_commit(oid, file_path)
+}
+
+/// Verify a user-supplied OID without letting it become a git option or an
+/// ambiguous ref/path. Only a full commit OID ever reaches `git show`.
+fn resolve_history_oid(root: &Path, oid: &str) -> Result<String> {
+    let trimmed = oid.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.as_bytes().contains(&0) {
+        return Err(GitError::new(
+            GitErrorKind::Other,
+            "Enter a commit that does not start with a dash.",
+        ));
+    }
+    let spec = format!("{trimmed}^{{commit}}");
+    let output = run_git_checked(
+        root,
+        ["rev-parse", "--verify", "--end-of-options", spec.as_str()],
+    )?;
+    if !output.status.success() {
+        return Err(GitError::new(
+            GitErrorKind::BranchNotFound,
+            "This commit is no longer available in the repository.",
+        ));
+    }
+    let hash = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !looks_like_hash(&hash) {
+        return Err(GitError::new(
+            GitErrorKind::BranchNotFound,
+            "This commit is no longer available in the repository.",
+        ));
+    }
+    Ok(hash)
+}
+
+impl GitRepo {
+    /// One page of `git log --follow` for a single file, including the commits
+    /// before a rename. `max_count` is the page size; `skip` offsets the walk.
+    /// Fetching `limit + 1` records answers `has_more` without a second walk.
+    pub fn get_file_history(
+        &self,
+        file_path: &str,
+        max_count: Option<usize>,
+        skip: Option<usize>,
+    ) -> Result<FileHistoryPage> {
+        let path = safe_file_path(file_path)?;
+        let limit = max_count
+            .unwrap_or(DEFAULT_FILE_HISTORY_LIMIT)
+            .clamp(1, MAX_FILE_HISTORY_LIMIT);
+        let skip = skip.unwrap_or(0);
+        // An unborn HEAD has no file history at all; treat it as an empty page.
+        let head = run_git_checked(self.root(), ["rev-parse", "--verify", "HEAD"])?;
+        if !head.status.success() || !looks_like_hash(String::from_utf8_lossy(&head.stdout).trim()) {
+            return Ok(FileHistoryPage {
+                entries: Vec::new(),
+                has_more: false,
+            });
+        }
+
+        let fetch = (limit.saturating_add(1)).to_string();
+        let skip_arg = format!("--skip={skip}");
+        // `--literal-pathspecs` is a global option: it has to precede `log`.
+        // The file comes after `--`, so leading dashes and glob characters in
+        // intermediate directories cannot turn into options or pathspec magic.
+        let args = [
+            "--literal-pathspecs",
+            "log",
+            "--follow",
+            "--name-status",
+            "-z",
+            &format!("--max-count={fetch}"),
+            &skip_arg,
+            FILE_HISTORY_FORMAT,
+            "--",
+            &path,
+        ];
+        let output = run_git(self.root(), args)?;
+        let mut entries = parse_file_history(&output.stdout);
+        let has_more = entries.len() > limit;
+        entries.truncate(limit);
+        Ok(FileHistoryPage { entries, has_more })
+    }
+
+    /// The patch for `file_path` at one historical commit. The OID is verified
+    /// first and the path is validated + passed after `--` as a literal
+    /// pathspec. `--root` makes a root commit's added file show up too, and
+    /// `-M` follows a rename when git can pair the two paths.
+    pub fn get_file_diff_at_commit(&self, oid: &str, file_path: &str) -> Result<FileDiff> {
+        let path = safe_file_path(file_path)?;
+        let oid = resolve_history_oid(self.root(), oid)?;
+        let args = [
+            "-c",
+            "core.quotePath=false",
+            // Global option before `show`: a filename with `*`/`?`/`[` is literal.
+            "--literal-pathspecs",
+            "show",
+            "--format=",
+            "--patch",
+            "-M",
+            "--root",
+            "--no-color",
+            "--no-ext-diff",
+            oid.as_str(),
+            "--",
+            path.as_str(),
+        ];
+        let output = run_git(self.root(), args)?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut files = parse_unified_diff(self, &text)?;
+        let position = files.iter().position(|file| {
+            file.path == path || file.old_path.as_deref() == Some(path.as_str())
+        });
+        match position {
+            Some(position) => Ok(files.remove(position)),
+            // A commit can touch the file without producing a patch (mode-only
+            // on some git versions, or an empty blob). Give the UI an honest
+            // empty diff instead of making the whole viewer fail.
+            None => Ok(FileDiff {
+                path,
+                old_path: None,
+                status: FileStatus::Modified,
+                is_binary: false,
+                old_size: None,
+                new_size: None,
+                hunks: Vec::new(),
+                truncated: false,
+                total_lines: 0,
+                notice: Some("No changes to this file at this commit.".to_string()),
+            }),
+        }
+    }
 }
 
 /// Deterministic ordering for the decoration badges attached to one commit.
@@ -1503,5 +1786,180 @@ mod tests {
         assert_eq!(snapshot.commits.len(), 1);
         assert_eq!(snapshot.commits[0].subject, "needle one");
         assert!(snapshot.decorations.values().all(|decorations| !decorations.is_empty()));
+    }
+
+    // --- GIT-86: per-file history -------------------------------------------
+
+    fn write_and_commit(repo: &Path, file: &str, content: &str, message: &str) -> String {
+        fs::write(repo.join(file), content).expect("write file");
+        git_ok(repo, &["add", "--", file]);
+        git_ok(repo, &["commit", "-q", "-m", message]);
+        git_ok(repo, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn file_history_follows_create_modify_rename_and_modify_again() {
+        let repo = init("file-follow");
+        let created = write_and_commit(
+            &repo.path,
+            "old.ts",
+            "v1\n",
+            "create old.ts",
+        );
+        let modified = write_and_commit(
+            &repo.path,
+            "old.ts",
+            "v1\nv2\n",
+            "modify old.ts",
+        );
+        git_ok(&repo.path, &["mv", "old.ts", "new.ts"]);
+        git_ok(&repo.path, &["commit", "-q", "-m", "rename to new.ts"]);
+        let renamed = git_ok(&repo.path, &["rev-parse", "HEAD"]);
+        let last = write_and_commit(
+            &repo.path,
+            "new.ts",
+            "v1\nv2\nv3\n",
+            "modify new.ts",
+        );
+
+        let page = get_file_history(&repo.path, "new.ts", None, None).expect("file history");
+        assert_eq!(page.entries.len(), 4);
+        assert!(!page.has_more);
+
+        let latest = &page.entries[0];
+        assert_eq!(latest.oid, last);
+        assert_eq!(latest.short_oid, short_hash(&last));
+        assert_eq!(latest.summary, "modify new.ts");
+        assert_eq!(latest.status, "M");
+        assert_eq!(latest.path_at_commit, "new.ts");
+        assert_eq!(latest.previous_path, None);
+        assert_eq!(latest.author_name, "Test Author");
+        assert_eq!(latest.author_email, "author@example.com");
+        assert!(latest.timestamp > 0);
+
+        let rename = &page.entries[1];
+        assert_eq!(rename.oid, renamed);
+        assert_eq!(rename.summary, "rename to new.ts");
+        assert_eq!(rename.status, "R");
+        // The path after the rename is what identifies the file at this commit;
+        // the old path is exposed for the "renamed from …" badge.
+        assert_eq!(rename.path_at_commit, "new.ts");
+        assert_eq!(rename.previous_path.as_deref(), Some("old.ts"));
+
+        assert_eq!(page.entries[2].oid, modified);
+        assert_eq!(page.entries[2].status, "M");
+        assert_eq!(page.entries[2].path_at_commit, "old.ts");
+        assert_eq!(page.entries[2].previous_path, None);
+        assert_eq!(page.entries[3].oid, created);
+        assert_eq!(page.entries[3].status, "A");
+        assert_eq!(page.entries[3].summary, "create old.ts");
+
+        // The patch at each entry uses that entry's path, including the root
+        // commit (which has no parent) and the pre-rename name.
+        let root_diff =
+            get_file_diff_at_commit(&repo.path, &created, &page.entries[3].path_at_commit)
+                .expect("root commit file diff");
+        assert_eq!(root_diff.path, "old.ts");
+        assert_eq!(root_diff.status, FileStatus::Added);
+        assert!(root_diff.hunks[0].lines.iter().any(|line| line.content == "v1"));
+        let old_diff =
+            get_file_diff_at_commit(&repo.path, &modified, &page.entries[2].path_at_commit)
+                .expect("pre-rename file diff");
+        assert_eq!(old_diff.path, "old.ts");
+        assert_eq!(old_diff.status, FileStatus::Modified);
+        let new_diff =
+            get_file_diff_at_commit(&repo.path, &last, &page.entries[0].path_at_commit)
+                .expect("post-rename file diff");
+        assert_eq!(new_diff.path, "new.ts");
+        assert!(new_diff.hunks[0].lines.iter().any(|line| line.content == "v3"));
+
+        assert!(
+            get_file_diff_at_commit(&repo.path, "--all", "new.ts").is_err(),
+            "a flag-shaped OID must be rejected"
+        );
+    }
+
+    #[test]
+    fn file_history_paginates_with_skip_and_has_more() {
+        let repo = init("file-pages");
+        for index in 0..5 {
+            write_and_commit(
+                &repo.path,
+                "tracked.txt",
+                &format!("line {index}\n"),
+                &format!("edit {index}"),
+            );
+        }
+
+        let first = get_file_history(&repo.path, "tracked.txt", Some(2), Some(0))
+            .expect("first page");
+        assert_eq!(first.entries.len(), 2);
+        assert!(first.has_more);
+        assert_eq!(first.entries[0].summary, "edit 4");
+        assert_eq!(first.entries[1].summary, "edit 3");
+
+        let second = get_file_history(&repo.path, "tracked.txt", Some(2), Some(2))
+            .expect("second page");
+        assert_eq!(second.entries.len(), 2);
+        assert!(second.has_more);
+        assert_eq!(second.entries[0].summary, "edit 2");
+        assert_eq!(second.entries[1].summary, "edit 1");
+
+        let last = get_file_history(&repo.path, "tracked.txt", Some(2), Some(4))
+            .expect("last page");
+        assert_eq!(last.entries.len(), 1);
+        assert_eq!(last.entries[0].summary, "edit 0");
+        assert!(!last.has_more);
+
+        let beyond = get_file_history(&repo.path, "tracked.txt", Some(2), Some(10))
+            .expect("empty page past the end");
+        assert!(beyond.entries.is_empty());
+        assert!(!beyond.has_more);
+
+        // An unborn HEAD is an empty page, not an error.
+        let empty = init("file-empty");
+        let unborn = get_file_history(&empty.path, "missing.txt", None, None).expect("unborn");
+        assert!(unborn.entries.is_empty());
+        assert!(!unborn.has_more);
+    }
+
+    #[test]
+    fn file_history_parses_special_filenames_and_normalizes_backslashes() {
+        let repo = init("file-names");
+        fs::create_dir_all(repo.path.join("src")).expect("src dir");
+        fs::create_dir_all(repo.path.join("dir")).expect("dir dir");
+        write_and_commit(&repo.path, "with space.txt", "a\n", "spaced");
+        write_and_commit(&repo.path, "src/[x].txt", "b\n", "bracket");
+        write_and_commit(&repo.path, "*.txt", "c\n", "star");
+        write_and_commit(&repo.path, "dir/-leading.txt", "d\n", "nested dash");
+        write_and_commit(&repo.path, "src/nested.txt", "e\n", "nested");
+
+        for (input, summary) in [
+            ("with space.txt", "spaced"),
+            ("src/[x].txt", "bracket"),
+            ("*.txt", "star"),
+            ("dir/-leading.txt", "nested dash"),
+            ("src\\nested.txt", "nested"),
+        ] {
+            let page = get_file_history(&repo.path, input, None, None)
+                .unwrap_or_else(|err| panic!("history for {input}: {err:?}"));
+            assert_eq!(page.entries.len(), 1, "path {input}");
+            assert_eq!(page.entries[0].summary, summary, "path {input}");
+            assert!(!page.entries[0].path_at_commit.contains('\\'));
+        }
+    }
+
+    #[test]
+    fn file_history_rejects_paths_outside_the_repository() {
+        let repo = init("file-unsafe");
+        write_and_commit(&repo.path, "ok.txt", "ok\n", "ok");
+        for path in ["../outside.txt", "ok/../outside.txt", "-dash.txt", "/tmp/x", ".git/config", "", "   "] {
+            assert!(
+                get_file_history(&repo.path, path, None, None).is_err(),
+                "path {path:?} must be rejected"
+            );
+        }
+        let page = get_file_history(&repo.path, "ok.txt", None, None).expect("safe path");
+        assert_eq!(page.entries.len(), 1);
     }
 }

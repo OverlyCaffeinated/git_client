@@ -131,6 +131,31 @@ export interface HistoryPage {
   anchor: string | null;
 }
 
+/** Single-letter status of one GIT-86 file-history entry. */
+export type FileHistoryStatus = 'A' | 'M' | 'D' | 'R' | 'C' | 'T' | 'U';
+
+/** One commit that touched a file (GIT-86), following renames backwards. */
+export interface FileHistoryEntry {
+  oid: string;
+  shortOid: string;
+  summary: string;
+  authorName: string;
+  authorEmail: string;
+  /** Unix timestamp in milliseconds. */
+  timestamp: number;
+  status: FileHistoryStatus;
+  /** Path the file had at this commit (use this for the diff at that commit). */
+  pathAtCommit: string;
+  /** Old path for a rename/copy; shown as `renamed from <previousPath>`. */
+  previousPath: string | null;
+}
+
+/** One page of per-file history; `hasMore` drives the Load more button. */
+export interface FileHistoryPage {
+  entries: FileHistoryEntry[];
+  hasMore: boolean;
+}
+
 /** On-demand details for the delete-branch confirmation dialog. */
 export interface BranchDeleteInfo {
   name: string;
