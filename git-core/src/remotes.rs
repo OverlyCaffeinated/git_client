@@ -162,23 +162,36 @@ fn run_pull(repo: &GitRepo, strategy: Option<PullStrategy>) -> Result<()> {
 ///
 /// A merge/rebase conflict is a *normal* outcome here: the operation state is
 /// deliberately left in place for the existing Continue/Abort banner and the
-/// caller reports it as [`OperationOutcome::Conflicts`]. Other failures (bad
-/// upstream, network, non-fast-forward under `--ff-only`) stay as `Err`.
+/// caller reports it as [`OperationOutcome::Conflicts`]. A Git-classified
+/// "conflict" that left no operation behind (dirty worktree, unconfigured
+/// divergent branches) is a pre-flight refusal, so the full error — including
+/// `details` listing the blocking files — is propagated as `Err`.
 pub fn pull_repo(repo_path: &Path, strategy: Option<PullStrategy>) -> Result<OperationOutcome> {
-    let repo = GitRepo::open(repo_path)?;
-    let label = strategy.unwrap_or_default();
-    match run_pull(&repo, strategy) {
-        Ok(()) => Ok(OperationOutcome::Completed {
-            message: format!("Pulled using the {} strategy.", label.label()),
-        }),
-        Err(err) if err.kind == GitErrorKind::Conflict => Ok(OperationOutcome::Conflicts {
-            message: err.friendly(),
-        }),
-        Err(err) => Err(err),
-    }
+    GitRepo::open(repo_path)?.pull_with_strategy(strategy)
 }
 
 impl GitRepo {
+    /// Pull with an explicit strategy on an already-open repo. Host commands
+    /// call this directly so the repo root is opened only once (they also need
+    /// it for the watcher baseline).
+    pub fn pull_with_strategy(&self, strategy: Option<PullStrategy>) -> Result<OperationOutcome> {
+        let label = strategy.unwrap_or_default();
+        match run_pull(self, strategy) {
+            Ok(()) => Ok(OperationOutcome::Completed {
+                message: format!("Pulled using the {} strategy.", label.label()),
+            }),
+            Err(err)
+                if err.kind == GitErrorKind::Conflict
+                    && self.current_operation().ok().flatten().is_some() =>
+            {
+                Ok(OperationOutcome::Conflicts {
+                    message: err.friendly(),
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Fetch all remotes and prune stale remote-tracking branches.
     ///
     /// Git silently succeeds when no remote exists, so the guardrail is checked

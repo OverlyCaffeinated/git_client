@@ -820,8 +820,9 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             let path = param_string(params, "path")?;
             let strategy = param_opt_value::<PullStrategy>(params, "strategy")?;
             let outcome = blocking_with_clean_result(watchers, || {
-                let root = GitRepo::open(&path)?.root().to_path_buf();
-                Ok((root, git_core::pull_repo(Path::new(&path), strategy)))
+                let repo = GitRepo::open(&path)?;
+                let root = repo.root().to_path_buf();
+                Ok((root, repo.pull_with_strategy(strategy)))
             })?;
             to_value(outcome)
         }

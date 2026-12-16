@@ -6,7 +6,7 @@ import {
   MIN_HISTORY_LIMIT,
   useApp,
 } from '../store';
-import { PULL_CHOICES, choiceFor, highlightStrategy, pullTooltip } from './pullStrategy';
+import { PULL_CHOICES, choiceFor, pullTooltip } from './pullStrategy';
 import type { PullStrategy, RepoSnapshot } from '../types';
 
 /** The remote operation currently in flight for the active tab. */
@@ -115,10 +115,9 @@ export function TopBar({
   // Keep the page size as a draft string while typing: clamping on every
   // keystroke would turn "2" into "100" before "250" can be entered.
   const [pageSizeDraft, setPageSizeDraft] = useState(String(config.pageSize));
-  // GIT-91: the caret menu highlights a strategy for "Set as Default" without
-  // changing the persisted default until that item is actually clicked.
+  // GIT-91: the caret menu has one-click pull actions plus an explicit default
+  // strategy radio group; no hover/focus highlight decides what a click saves.
   const [pullMenuOpen, setPullMenuOpen] = useState(false);
-  const [pullHighlighted, setPullHighlighted] = useState<PullStrategy | null>(null);
   const pathInputRef = useRef<HTMLInputElement | null>(null);
   const settingsRef = useRef<HTMLDivElement | null>(null);
   const pullMenuRef = useRef<HTMLDivElement | null>(null);
@@ -212,6 +211,17 @@ export function TopBar({
       : head.detached
         ? 'Check out a branch to pull or push (HEAD is detached).'
         : undefined;
+
+  // A tab/repo switch or a sync started elsewhere (palette/shortcut) invalidates
+  // the open menu: never leave stale actions exposed on a different repository
+  // or while a remote operation is already in flight.
+  useEffect(() => {
+    setPullMenuOpen(false);
+  }, [repoPath]);
+
+  useEffect(() => {
+    if (syncBusy) setPullMenuOpen(false);
+  }, [syncBusy]);
 
   // Manual entry remains as a fallback; the primary action uses the native dialog.
   const handleSubmit = (event: FormEvent) => {
@@ -309,15 +319,12 @@ export function TopBar({
             <button
               className="btn btn--ghost pull-split__caret"
               type="button"
-              onClick={() => {
-                setPullHighlighted(null);
-                setPullMenuOpen((open) => !open);
-              }}
+              onClick={() => setPullMenuOpen((open) => !open)}
               disabled={syncBusy}
               aria-expanded={pullMenuOpen}
               aria-haspopup="menu"
               aria-label="Pull strategy options"
-              title="Choose a pull strategy"
+              title="Choose a pull strategy or set the default"
             >
               <span aria-hidden="true">▾</span>
             </button>
@@ -327,49 +334,37 @@ export function TopBar({
                 {PULL_CHOICES.map((choice) => (
                   <button
                     key={choice.strategy}
-                    className={`pull-menu__item${config.defaultPullStrategy === choice.strategy ? ' pull-menu__item--default' : ''}`}
+                    className="pull-menu__item"
                     type="button"
                     role="menuitem"
-                    disabled={branchBlocked}
-                    onMouseEnter={() => setPullHighlighted(choice.strategy)}
-                    onFocus={() => setPullHighlighted(choice.strategy)}
+                    disabled={syncBusy || branchBlocked}
                     onClick={() => {
                       onPull?.(choice.strategy);
                       setPullMenuOpen(false);
                     }}
                     title={choice.detail}
                   >
-                    <span className="pull-menu__check" aria-hidden="true">
-                      {config.defaultPullStrategy === choice.strategy ? '✓' : ''}
-                    </span>
                     <span>{choice.label}</span>
                   </button>
                 ))}
                 <div className="pull-menu__divider" />
-                <button
-                  className="pull-menu__item pull-menu__item--set-default"
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={config.defaultPullStrategy === highlightStrategy(config.defaultPullStrategy, pullHighlighted)}
-                  onClick={() => {
-                    setConfig({
-                      defaultPullStrategy: highlightStrategy(
-                        config.defaultPullStrategy,
-                        pullHighlighted,
-                      ),
-                    });
-                    setPullHighlighted(null);
-                  }}
-                  title={`Make ${choiceFor(highlightStrategy(config.defaultPullStrategy, pullHighlighted)).name} the default pull strategy`}
-                >
-                  <span className="pull-menu__check" aria-hidden="true">
-                    {config.defaultPullStrategy ===
-                    highlightStrategy(config.defaultPullStrategy, pullHighlighted)
-                      ? '✓'
-                      : ''}
-                  </span>
-                  <span>Set as Default Strategy</span>
-                </button>
+                <div className="pull-menu__label">Default Strategy</div>
+                {PULL_CHOICES.map((choice) => (
+                  <button
+                    key={`default-${choice.strategy}`}
+                    className={`pull-menu__item pull-menu__item--choice${config.defaultPullStrategy === choice.strategy ? ' pull-menu__item--default' : ''}`}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={config.defaultPullStrategy === choice.strategy}
+                    onClick={() => setConfig({ defaultPullStrategy: choice.strategy })}
+                    title={`Make ${choice.name} the default pull strategy`}
+                  >
+                    <span className="pull-menu__check" aria-hidden="true">
+                      {config.defaultPullStrategy === choice.strategy ? '✓' : ''}
+                    </span>
+                    <span>{choice.name}</span>
+                  </button>
+                ))}
                 <div className="pull-menu__hint">
                   Current default: {choiceFor(config.defaultPullStrategy).name}
                 </div>

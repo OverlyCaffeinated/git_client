@@ -795,8 +795,9 @@ pub async fn pull_remote(
     state: State<'_, WatcherState>,
 ) -> Result<OperationOutcome> {
     blocking_with_clean_result(&state, move || {
-        let root = repo(&path)?.root().to_path_buf();
-        let result = git_core::pull_repo(Path::new(&path), strategy);
+        let repo = repo(&path)?;
+        let root = repo.root().to_path_buf();
+        let result = repo.pull_with_strategy(strategy);
         Ok((root, result))
     })
     .await

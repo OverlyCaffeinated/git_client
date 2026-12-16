@@ -286,6 +286,7 @@ export default function App() {
     hasMoreCommits,
     loadingMore,
     loadMore,
+    config,
     searchFilter,
     setSearchFilter,
     clearSearchFilter,
@@ -1321,7 +1322,8 @@ export default function App() {
         if (outcome && outcome.type !== 'completed') {
           pushToast('warning', outcome.message);
         } else {
-          pushToast('success', success);
+          // Completed pulls carry the strategy confirmation from the backend.
+          pushToast('success', outcome?.message ?? success);
         }
       } catch (error) {
         // A host that still rejects with a conflict error must refresh too.
@@ -1339,16 +1341,16 @@ export default function App() {
     void runSync('fetch', api.fetchRemote, 'Fetched remote changes.');
   }, [runSync]);
 
-  /** The primary button passes the persisted default; menu/palette pass one. */
+  /** The primary button and palette use the persisted default; menu items override. */
   const handlePull = useCallback(
     (strategy?: PullStrategy) => {
       void runSync(
         'pull',
-        (path) => api.pullRemote(path, strategy ?? null),
+        (path) => api.pullRemote(path, strategy ?? config.defaultPullStrategy),
         'Pulled latest changes.',
       );
     },
-    [runSync],
+    [runSync, config.defaultPullStrategy],
   );
 
   const handlePush = useCallback(() => {

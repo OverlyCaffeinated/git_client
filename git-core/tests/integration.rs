@@ -1198,6 +1198,64 @@ fn pull_conflicts_leave_operation_state_and_return_a_conflict_outcome() {
 }
 
 #[test]
+fn pull_dirty_tree_refusal_returns_err_with_details_and_no_operation() {
+    let (remote, local, peer, _local_tip, _peer_tip) = diverged_pair("pull-dirty-tree");
+    let root = local.path();
+
+    // The teammate changes a tracked file that is dirty locally. Git refuses
+    // before starting a merge: the error is classified as a conflict, but no
+    // operation state exists, so it must stay a full error with raw details.
+    write_text(peer.path(), "base.txt", "peer version\n");
+    commit_all(peer.path(), "peer edits base");
+    git(peer.path(), &["push", "-q", "origin", &local.branch]);
+    write_text(root, "base.txt", "dirty local version\n");
+
+    let err = pull_repo(root, Some(PullStrategy::Merge))
+        .expect_err("dirty worktree must refuse the pull");
+    assert_eq!(err.kind, GitErrorKind::Conflict, "{err:?}");
+    let details = err.details.expect("raw git output must survive");
+    assert!(
+        details.to_lowercase().contains("would be overwritten"),
+        "details must explain why the pull was refused: {details}"
+    );
+    assert!(details.contains("base.txt"), "details must name the blocking file: {details}");
+    assert_eq!(
+        local.repo.snapshot().expect("snapshot").operation,
+        None,
+        "a pre-flight refusal must not leave an operation"
+    );
+    assert_eq!(read_text(root, "base.txt"), "dirty local version\n");
+    assert_eq!(remote.tip(&local.branch), git_text(peer.path(), &["rev-parse", "HEAD"]));
+}
+
+#[test]
+fn pull_unconfigured_divergence_returns_err_with_details_and_no_operation() {
+    let (_remote, local, _peer, local_tip, peer_tip) = diverged_pair("pull-no-config");
+    let root = local.path();
+
+    // A plain pull on divergent branches with no pull.rebase configured is
+    // refused by Git itself; no merge/rebase is started and its hint must not
+    // be downgraded to a warning toast.
+    let err = pull_repo(root, None).expect_err("unconfigured divergence must refuse the pull");
+    assert_eq!(err.kind, GitErrorKind::Conflict, "{err:?}");
+    let details = err.details.expect("raw git output must survive");
+    assert!(
+        details.to_lowercase().contains("reconcile divergent branches"),
+        "details must include Git's reconciliation hint: {details}"
+    );
+    assert_eq!(git_text(root, &["rev-parse", "HEAD"]), local_tip);
+    assert_eq!(
+        local.repo.snapshot().expect("snapshot").operation,
+        None,
+        "a refused plain pull must not start an operation"
+    );
+    assert_eq!(
+        git_text(root, &["rev-parse", &format!("refs/remotes/origin/{}", local.branch)]),
+        peer_tip
+    );
+}
+
+#[test]
 fn push_sets_upstream_on_first_push_and_rejects_bad_states() {
     let remote = BareRemote::new("push-remote");
     let fixture = Fixture::new("push-local");

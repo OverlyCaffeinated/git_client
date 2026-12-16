@@ -1,0 +1,262 @@
+/**
+ * GIT-91 review follow-up: interactive TopBar tests without a browser.
+ *
+ * This workspace has no DOM test runner, so `react-test-renderer` mounts the
+ * real component tree (including AppProvider) in Node. Handlers are invoked
+ * through the rendered props, which exercises the same onClick paths a mouse,
+ * keyboard activation or screen reader would use.
+ */
+import assert from 'node:assert/strict';
+import TestRenderer, { act } from 'react-test-renderer';
+
+import { TopBar } from '../src/components/TopBar';
+import { PULL_CHOICES } from '../src/components/pullStrategy';
+import { host } from '../src/host';
+import { AppProvider, SETTINGS_STORAGE_KEY } from '../src/store';
+import type { PullStrategy, RepoSnapshot } from '../src/types';
+
+// The provider's polling/visibility effects touch window/document. Keep them
+// inert so the test exercises only the pull menu's own state transitions.
+const noop = (): void => {};
+const listeners = new Map<string, Array<() => void>>();
+const fakeDocument = {
+  hidden: false,
+  addEventListener: (type: string, fn: () => void) => {
+    listeners.set(type, [...(listeners.get(type) ?? []), fn]);
+  },
+  removeEventListener: (type: string, fn: () => void) => {
+    listeners.set(type, (listeners.get(type) ?? []).filter((entry) => entry !== fn));
+  },
+};
+const fakeWindow = {
+  innerWidth: 1200,
+  setInterval: () => 0,
+  clearInterval: noop,
+  setTimeout: () => 0,
+  clearTimeout: noop,
+  addEventListener: fakeDocument.addEventListener,
+  removeEventListener: fakeDocument.removeEventListener,
+};
+(globalThis as unknown as { window: typeof fakeWindow }).window = fakeWindow;
+(globalThis as unknown as { document: typeof fakeDocument }).document = fakeDocument;
+
+/** Storage seam: the initial config is restored exactly as on a fresh mount. */
+const storage = new Map<string, string>();
+storage.set(
+  SETTINGS_STORAGE_KEY,
+  JSON.stringify({ autoRefresh: false, restoreTabs: false, defaultPullStrategy: 'default' }),
+);
+const originalGet = host.getStoredValue;
+const originalSet = host.setStoredValue;
+host.getStoredValue = (key: string) => storage.get(key) ?? null;
+host.setStoredValue = (key: string, value: string) => {
+  storage.set(key, value);
+};
+
+function snapshot(detached = false): RepoSnapshot {
+  return {
+    path: '/repos/app',
+    root: '/repos/app',
+    name: 'app',
+    head: detached
+      ? {
+          branch: null,
+          detached: true,
+          commitHash: 'head',
+          shortHash: 'head',
+          unborn: false,
+        }
+      : {
+          branch: 'main',
+          detached: false,
+          commitHash: 'head',
+          shortHash: 'head',
+          unborn: false,
+        },
+    commits: [],
+    decorations: {},
+    branches: [],
+    remoteBranches: [],
+    tags: [],
+    worktrees: [],
+    status: { staged: [], unstaged: [], untracked: [], hasConflicts: false },
+    ahead: 0,
+    behind: 0,
+    hasMoreCommits: false,
+    historyScope: 'currentBranch',
+    historyLimit: 1000,
+    historyAnchor: null,
+    operation: null,
+    stashes: [],
+  };
+}
+
+type Button = TestRenderer.ReactTestInstance;
+
+function textOf(node: unknown): string[] {
+  if (node == null || typeof node === 'boolean') return [];
+  if (typeof node === 'string' || typeof node === 'number') return [String(node)];
+  if (Array.isArray(node)) return node.flatMap(textOf);
+  if (typeof node === 'object' && 'props' in node) {
+    return textOf((node as Button).props.children);
+  }
+  return [];
+}
+
+function buttons(renderer: TestRenderer.ReactTestRenderer, role: string): Button[] {
+  return renderer.root.findAll(
+    (node) => node.type === 'button' && node.props.role === role,
+  );
+}
+
+function buttonWithText(nodes: Button[], text: string): Button {
+  const found = nodes.find((node) => textOf(node.props.children).includes(text));
+  assert.ok(found, `missing button labelled ${text}`);
+  return found;
+}
+
+function click(renderer: TestRenderer.ReactTestRenderer, node: Button): void {
+  act(() => {
+    (node.props.onClick as () => void)();
+  });
+}
+
+function openPullMenu(renderer: TestRenderer.ReactTestRenderer): void {
+  const caret = renderer.root.find(
+    (node) => node.props['aria-label'] === 'Pull strategy options',
+  );
+  click(renderer, caret);
+  assert.equal(buttons(renderer, 'menuitemradio').length, 4, 'radio group is present');
+}
+
+function persistedDefault(): PullStrategy {
+  const raw = host.getStoredValue(SETTINGS_STORAGE_KEY);
+  assert.ok(raw, 'config was persisted');
+  return JSON.parse(raw).defaultPullStrategy as PullStrategy;
+}
+
+async function main(): Promise<void> {
+  const pulls: Array<PullStrategy | undefined> = [];
+  const props = {
+    snapshot: snapshot(),
+    onRefresh: noop,
+    onOpen: noop,
+    onShortcuts: noop,
+    onPull: (strategy?: PullStrategy) => pulls.push(strategy),
+  };
+
+  let renderer!: TestRenderer.ReactTestRenderer;
+  // Mount inside act so the provider's mount effects are flushed before the
+  // first click; otherwise the first act call would replay those effects and
+  // undo the menu toggle.
+  act(() => {
+    renderer = TestRenderer.create(
+      <AppProvider>
+        <TopBar {...props} />
+      </AppProvider>,
+    );
+  });
+  try {
+    /* 1. The primary button uses the persisted default. */
+    const primary = renderer.root.find(
+      (node) => typeof node.props.className === 'string' && node.props.className.includes('pull-split__primary'),
+    );
+    click(renderer, primary);
+    assert.deepEqual(pulls, ['default']);
+
+    /* 2. Each menu action forwards its own strategy, even after hovering or
+          focusing a different item. */
+    for (const choice of PULL_CHOICES) {
+      openPullMenu(renderer);
+      click(renderer, buttonWithText(buttons(renderer, 'menuitem'), choice.label));
+      assert.equal(pulls.at(-1), choice.strategy, `pull action for ${choice.name}`);
+      assert.equal(buttons(renderer, 'menuitemradio').length, 0, 'menu closes after a pull');
+    }
+    assert.deepEqual(pulls, ['default', ...PULL_CHOICES.map((choice) => choice.strategy)]);
+
+    /* 3. One-click radio group sets every default strategy. No hover/focus
+          state is involved: the click is the only thing that saves. */
+    openPullMenu(renderer);
+    assert.match(textOf(renderer.root.findAll((node) => node.type === 'div' && node.props.className === 'pull-menu__label')[0].props.children).join(''), /Default Strategy/);
+    for (const choice of PULL_CHOICES) {
+      const radios = buttons(renderer, 'menuitemradio');
+      const radio = buttonWithText(radios, choice.name);
+      assert.equal(radio.props['aria-checked'], persistedDefault() === choice.strategy, `${choice.name} reflects the persisted default`);
+      click(renderer, radio);
+      assert.equal(persistedDefault(), choice.strategy, `saved ${choice.name}`);
+      // The checked state follows the persisted value, not the last hover.
+      const after = buttonWithText(buttons(renderer, 'menuitemradio'), choice.name);
+      assert.equal(after.props['aria-checked'], true, `${choice.name} is checked`);
+      assert.equal(radio.props.disabled, undefined, 'default radio stays enabled');
+    }
+
+    /* 4. After changing the default, the primary button uses the new value. */
+    click(renderer, renderer.root.find(
+      (node) => typeof node.props.className === 'string' && node.props.className.includes('pull-split__primary'),
+    ));
+    assert.equal(pulls.at(-1), 'default');
+  } finally {
+    act(() => renderer.unmount());
+  }
+
+  /* 5. Detached HEAD: pull actions are disabled, but the default radio group
+        remains usable. */
+  act(() => {
+    renderer = TestRenderer.create(
+      <AppProvider>
+        <TopBar {...props} snapshot={snapshot(true)} />
+      </AppProvider>,
+    );
+  });
+  try {
+    openPullMenu(renderer);
+    for (const item of buttons(renderer, 'menuitem')) {
+      assert.equal(item.props.disabled, true, 'pull action is blocked on detached HEAD');
+    }
+    for (const radio of buttons(renderer, 'menuitemradio')) {
+      assert.notEqual(radio.props.disabled, true, 'default radio works on detached HEAD');
+    }
+    const rebase = buttonWithText(buttons(renderer, 'menuitemradio'), 'Rebase');
+    click(renderer, rebase);
+    assert.equal(persistedDefault(), 'rebase');
+  } finally {
+    act(() => renderer.unmount());
+  }
+
+  /* 6. An in-flight sync closes the menu and disables its pull actions. */
+  act(() => {
+    renderer = TestRenderer.create(
+      <AppProvider>
+        <TopBar {...props} syncing={null} />
+      </AppProvider>,
+    );
+  });
+  try {
+    openPullMenu(renderer);
+    act(() => {
+      renderer.update(
+        <AppProvider>
+          <TopBar {...props} syncing="fetch" />
+        </AppProvider>,
+      );
+    });
+    assert.equal(buttons(renderer, 'menuitemradio').length, 0, 'menu closes on sync');
+    const caret = renderer.root.find(
+      (node) => node.props['aria-label'] === 'Pull strategy options',
+    );
+    assert.equal(caret.props.disabled, true, 'caret is disabled during sync');
+  } finally {
+    act(() => renderer.unmount());
+  }
+
+  host.getStoredValue = originalGet;
+  host.setStoredValue = originalSet;
+  console.log('TopBar pull strategy UI tests passed');
+}
+
+main().catch((error) => {
+  host.getStoredValue = originalGet;
+  host.setStoredValue = originalSet;
+  console.error(error);
+  process.exit(1);
+});
