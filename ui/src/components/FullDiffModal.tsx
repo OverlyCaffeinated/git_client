@@ -520,7 +520,15 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
               }
               onClick={() => {
                 if (selectedPath) {
-                  onBlame(selectedPath, source?.kind === 'commit' ? source.hash : null);
+                  // For a comparison, blame the target side so files unique to
+                  // the compared branch are still available.
+                  const rev =
+                    source?.kind === 'commit'
+                      ? source.hash
+                      : source?.kind === 'compare'
+                        ? source.target
+                        : null;
+                  onBlame(selectedPath, rev);
                 }
               }}
             >

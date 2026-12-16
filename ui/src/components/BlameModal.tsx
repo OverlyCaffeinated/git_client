@@ -12,8 +12,10 @@ import { highlightSyntaxLine } from './syntaxHighlight';
 import {
   blameEmptyReason,
   blameTooltip,
+  filterBlameLines,
   formatFullTimestamp,
   groupBlameRows,
+  isNavigableBlameOid,
   navigateToBlameCommit,
   shortOid,
   type BlameRow,
@@ -55,23 +57,39 @@ function formatError(reason: unknown): string {
   return String(reason) || 'Unknown error';
 }
 
-/** Syntax-highlighted code cell, reusing the diff viewer's tokenizer + CSS. */
+/**
+ * Syntax-highlighted code cell, reusing the diff viewer's tokenizer + CSS.
+ *
+ * The tokenizer returns SPARSE tokens: only the highlighted spans, not the
+ * plain gaps between them. Emit `content.slice(start, end)` so the concatenated
+ * text of this cell is byte-for-byte the source line, with the gaps (spaces,
+ * identifiers, operators, punctuation) and the trailing slice restored.
+ */
 function HighlightedLine({ content, path }: { content: string; path: string }): React.ReactElement {
   const tokens = React.useMemo(() => highlightSyntaxLine(content, path), [content, path]);
   if (!tokens || tokens.length === 0) return <>{content}</>;
-  return (
-    <>
-      {tokens.map((token, index) =>
+  const parts: React.ReactNode[] = [];
+  let cursor = 0;
+  tokens.forEach((token, index) => {
+    const start = Math.max(cursor, Math.min(token.start, content.length));
+    const end = Math.max(start, Math.min(token.end, content.length));
+    if (start > cursor) parts.push(content.slice(cursor, start));
+    if (end > start) {
+      const text = content.slice(start, end);
+      parts.push(
         token.kind ? (
-          <span key={index} className={`syn-${token.kind}`}>
-            {token.text}
+          <span key={`token-${index}`} className={`syn-${token.kind}`}>
+            {text}
           </span>
         ) : (
-          <React.Fragment key={index}>{token.text}</React.Fragment>
+          <React.Fragment key={`token-${index}`}>{text}</React.Fragment>
         ),
-      )}
-    </>
-  );
+      );
+    }
+    cursor = end;
+  });
+  if (cursor < content.length) parts.push(content.slice(cursor));
+  return <>{parts}</>;
 }
 
 /** One gutter + code row. Consecutive lines from one commit share a gutter. */
@@ -90,8 +108,9 @@ function BlameRowView({
   const email = meta?.authorEmail ?? '';
   const timestamp = formatFullTimestamp(meta?.authorTime ?? 0);
   const tooltip = blameTooltip(meta);
+  const navigable = isNavigableBlameOid(line.oid);
   const handleClick = (): void => {
-    if (onCommit) navigateToBlameCommit(line.oid, onCommit);
+    if (navigable && onCommit) navigateToBlameCommit(line.oid, onCommit);
   };
 
   return (
@@ -109,6 +128,7 @@ function BlameRowView({
               data-oid={line.oid}
               aria-label={`Select commit ${line.oid}`}
               title={tooltip}
+              disabled={!navigable}
               onClick={handleClick}
             >
               {short}
@@ -214,11 +234,15 @@ export const BlameModal = (props: BlameModalProps): React.ReactElement | null =>
     if (open) searchRef.current?.focus();
   }, [open]);
 
+  // Pin the reference time to the loaded result so re-renders from keystrokes
+  // in the search box don't recompute every row's relative date/age heat.
+  const now = React.useMemo(() => Date.now(), [result]);
+
   if (!open) return null;
 
   const badge = rev ? shortOid(rev) : 'HEAD';
   const reason = blameEmptyReason(result);
-  const now = Date.now();
+  const noMatches = !!result && !reason && filterBlameLines(result.lines, query).length === 0;
 
   return (
     <div className="blame-overlay" onMouseDown={onClose}>
@@ -284,7 +308,12 @@ export const BlameModal = (props: BlameModalProps): React.ReactElement | null =>
               This file has no lines to blame at this revision.
             </div>
           )}
-          {!loading && !error && !reason && result && (
+          {!loading && !error && !reason && result && noMatches && (
+            <div className="blame-state" role="status">
+              No lines matching “{query.trim()}”.
+            </div>
+          )}
+          {!loading && !error && !reason && result && !noMatches && (
             <BlameTable result={result} query={query} now={now} onCommit={onCommit} />
           )}
         </div>

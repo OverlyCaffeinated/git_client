@@ -41,6 +41,25 @@ const result: BlameResult = {
   ],
 };
 
+/** Visible text of each code cell: strip tags, then decode the entities React emits. */
+function renderedLineText(markup: string): string[] {
+  const out: string[] = [];
+  const cell = /<code class="blame-line-content">([\s\S]*?)<\/code>/g;
+  let match: RegExpExecArray | null;
+  while ((match = cell.exec(markup))) {
+    out.push(
+      match[1]
+        .replace(/<[^>]*>/g, '')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&amp;/g, '&'),
+    );
+  }
+  return out;
+}
+
 const html = renderToStaticMarkup(
   <BlameTable result={result} query="" now={NOW} onCommit={() => {}} />,
 );
@@ -80,6 +99,13 @@ assert.match(html, /class="syn-keyword"/);
 assert.match(html, /class="blame-line-number"/);
 assert.match(html, /blame-line-number">4<\/span>/);
 assert.match(html, /syn-number">3<\/span>/);
+
+// Text fidelity: the tokenizer returns sparse tokens, so the renderer must
+// interleave the plain gaps (and any trailing slice) from the source line.
+// Stripping the highlight tags must reproduce every line verbatim.
+assert.deepEqual(renderedLineText(html), result.lines.map((line) => line.content));
+assert.equal(renderedLineText(html)[0], 'const x = 1;');
+assert.equal(renderedLineText(html)[2], 'parse(x);');
 
 // Search filters the code column and regroups the remaining gutter entries.
 const filtered = renderToStaticMarkup(

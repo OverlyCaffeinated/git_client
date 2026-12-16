@@ -7,6 +7,25 @@
  */
 import type { BlameCommitMeta, BlameLine, BlameResult } from '../types';
 
+// Intl formatters are comparatively expensive to construct. Cache one of each
+// at module scope: blame files can have thousands of lines and the search box
+// re-renders the table on every keystroke.
+const RELATIVE_FORMATTER = (() => {
+  try {
+    return new Intl.RelativeTimeFormat(undefined, { numeric: 'auto', style: 'narrow' });
+  } catch {
+    return null; // Very old environments without RelativeTimeFormat.
+  }
+})();
+
+const FULL_DATE_FORMATTER = (() => {
+  try {
+    return new Intl.DateTimeFormat(undefined, { dateStyle: 'full', timeStyle: 'medium' });
+  } catch {
+    return null;
+  }
+})();
+
 /** One rendered blame row: a source line plus its (possibly suppressed) gutter. */
 export interface BlameRow {
   line: BlameLine;
@@ -59,31 +78,19 @@ export function formatRelativeTime(authorTime: number, now: number): string {
 }
 
 function relative(unit: Intl.RelativeTimeFormatUnit, value: number): string {
-  try {
-    return new Intl.RelativeTimeFormat(undefined, { numeric: 'auto', style: 'narrow' }).format(
-      value,
-      unit,
-    );
-  } catch {
-    // Very old environments without RelativeTimeFormat: keep it readable.
-    const abs = Math.abs(value);
-    const suffix = `${unit}${abs === 1 ? '' : 's'}`;
-    return value < 0 ? `${abs} ${suffix} ago` : `in ${abs} ${suffix}`;
-  }
+  if (RELATIVE_FORMATTER) return RELATIVE_FORMATTER.format(value, unit);
+  // Very old environments without RelativeTimeFormat: keep it readable.
+  const abs = Math.abs(value);
+  const suffix = `${unit}${abs === 1 ? '' : 's'}`;
+  return value < 0 ? `${abs} ${suffix} ago` : `in ${abs} ${suffix}`;
 }
 
 /** Full timestamp used by the rich hover tooltip. */
 export function formatFullTimestamp(authorTime: number): string {
   if (!Number.isFinite(authorTime) || authorTime <= 0) return 'Unknown date';
   const millis = authorTime < 1e12 ? authorTime * 1000 : authorTime;
-  try {
-    return new Intl.DateTimeFormat(undefined, {
-      dateStyle: 'full',
-      timeStyle: 'medium',
-    }).format(new Date(millis));
-  } catch {
-    return new Date(millis).toISOString();
-  }
+  if (FULL_DATE_FORMATTER) return FULL_DATE_FORMATTER.format(new Date(millis));
+  return new Date(millis).toISOString();
 }
 
 /** Single-line text for the tooltip / accessibility label of a gutter cell. */

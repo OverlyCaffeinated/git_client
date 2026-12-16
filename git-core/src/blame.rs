@@ -189,13 +189,18 @@ fn resolve_blame_rev(root: &Path, rev: Option<&str>) -> Result<String> {
         None => "HEAD".to_string(),
         Some(value) => {
             let trimmed = value.trim();
-            if trimmed.is_empty() || trimmed.starts_with('-') {
+            // An empty/whitespace revision is the same as omitting it (HEAD),
+            // matching the label computed by `get_file_blame`.
+            if trimmed.is_empty() {
+                "HEAD".to_string()
+            } else if trimmed.starts_with('-') {
                 return Err(GitError::new(
                     GitErrorKind::Other,
                     "Enter a revision that does not start with a dash.",
                 ));
+            } else {
+                trimmed.to_string()
             }
-            trimmed.to_string()
         }
     };
     let query = format!("{spec}^{{commit}}");
@@ -218,12 +223,23 @@ fn resolve_blame_rev(root: &Path, rev: Option<&str>) -> Result<String> {
 /// several files with their own `filename` headers.
 fn ensure_blob(root: &Path, spec: &str) -> Result<()> {
     let output = run_git_checked(root, ["cat-file", "-t", spec])?;
+    let details = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    // A missing/untracked/deleted file makes `cat-file -t` exit non-zero and
+    // produces no object kind at all. That is a different problem from a tree
+    // object that exists but is a directory, so give each its own message.
+    if !output.status.success() {
+        return Err(GitError::with_details(
+            GitErrorKind::InvalidPath,
+            "This file is not tracked at the selected revision.",
+            details,
+        ));
+    }
     let kind = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if !output.status.success() || kind != "blob" {
+    if kind != "blob" {
         return Err(GitError::with_details(
             GitErrorKind::InvalidPath,
             "Select a file, not a directory, to blame.",
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            details,
         ));
     }
     Ok(())
@@ -562,6 +578,58 @@ mod tests {
         assert!(get_file_blame(&test.dir, "missing.txt", None).is_err());
         // A directory is a tree object, not a blameable file.
         assert!(get_file_blame(&test.dir, "nested", None).is_err());
+    }
+
+    #[test]
+    fn blame_distinguishes_missing_revision_files_from_directories() {
+        let test = TestRepo::new();
+        test.write("tracked.txt", b"tracked\n");
+        test.write("nested/inner.txt", b"nested\n");
+        let first = test.commit_as(
+            "Alice",
+            "alice@example.com",
+            "2020-01-01T00:00:00+0000",
+            "add files",
+        );
+
+        // `cat-file -t` exits non-zero for a path that is not in the tree.
+        let missing = get_file_blame(&test.dir, "missing.txt", None)
+            .expect_err("a path absent at HEAD must fail");
+        assert_eq!(
+            missing.message,
+            "This file is not tracked at the selected revision."
+        );
+
+        // The same applies to a file that exists at HEAD but not at an older
+        // revision (e.g. blaming a newly added file at its parent commit).
+        test.write("later.txt", b"later\n");
+        test.commit_as(
+            "Bob",
+            "bob@example.com",
+            "2021-01-01T00:00:00+0000",
+            "add later file",
+        );
+        let older = get_file_blame(&test.dir, "later.txt", Some(first))
+            .expect_err("a path absent at the older rev must fail");
+        assert_eq!(
+            older.message,
+            "This file is not tracked at the selected revision."
+        );
+
+        // A tree object does exist, so `cat-file -t` succeeds — but it is not a
+        // blob and must keep the dedicated directory message.
+        let directory =
+            get_file_blame(&test.dir, "nested", None).expect_err("a directory must fail");
+        assert_eq!(
+            directory.message,
+            "Select a file, not a directory, to blame."
+        );
+
+        // A blank/whitespace revision is HEAD, not a leading-dash error.
+        let blank = get_file_blame(&test.dir, "tracked.txt", Some("  ".into()))
+            .expect("a blank rev blames HEAD");
+        assert_eq!(blank.rev, "HEAD");
+        assert_eq!(blank.lines.len(), 1);
     }
 
     #[test]

@@ -668,6 +668,8 @@ export default function App() {
     setFullDiffFiles([]);
     setFullDiffLoading(false);
     setFullDiffInitialPath(null);
+    // GIT-87: a blame modal is scoped to the tab/repo it was opened from.
+    setBlame(null);
   }, [activeTabId, repoPath]);
 
   useEffect(() => {
@@ -1029,13 +1031,23 @@ export default function App() {
 
   const closeBlame = useCallback(() => setBlame(null), []);
 
-  /** Clicking a gutter SHA closes the modal and selects its commit (GIT-87). */
+  const closeFullDiff = useCallback(() => {
+    fullDiffRequestRef.current += 1;
+    setFullDiff(null);
+    setFullDiffFiles([]);
+    setFullDiffLoading(false);
+  }, []);
+
+  /** Clicking a gutter SHA closes the overlays and selects its commit (GIT-87). */
   const blameCommit = useCallback(
     (oid: string) => {
       setBlame(null);
+      // Blame can be opened from FullDiffModal (which sits below it); close it
+      // too or it keeps covering the Timeline after the commit jump.
+      closeFullDiff();
       handleSelect(oid);
     },
-    [handleSelect],
+    [closeFullDiff, handleSelect],
   );
 
   const handleJumpHead = useCallback(() => {
@@ -1722,13 +1734,6 @@ export default function App() {
     }
     return fullDiffFiles;
   }, [fullDiff, status, fullDiffFiles]);
-
-  const closeFullDiff = useCallback(() => {
-    fullDiffRequestRef.current += 1;
-    setFullDiff(null);
-    setFullDiffFiles([]);
-    setFullDiffLoading(false);
-  }, []);
 
   const moveSelection = useCallback(
     (delta: number) => {
