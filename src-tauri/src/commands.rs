@@ -15,6 +15,7 @@ use git_core::{
     FileBlobContent, FileDiff, FileDiffSummary, FileHistoryPage, GitError, GitErrorKind, GitRepo,
     HistoryOptions, HistoryPage, OperationOutcome, PatchTarget, PullStrategy, RebasePlanEntry,
     RebaseTodo, RepoSnapshot, RepoValidation, RepoWatcher, ResetMode, Result, SnapshotOptions,
+    TagDetails,
     WatcherState, WorkingTreeStatus,
 };
 
@@ -433,6 +434,29 @@ pub async fn create_tag(
         Ok((r.root().to_path_buf(), ()))
     })
     .await
+}
+
+/// GIT-92: delete one local tag. Like every ref mutation it refreshes
+/// `WatcherState` on the blocking pool; remote tags are never touched here.
+#[tauri::command]
+pub async fn delete_tag(
+    path: String,
+    name: String,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.delete_tag(&name)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+/// GIT-92: tag inspection is read-only, so it takes the plain blocking pool
+/// with no watcher baseline change.
+#[tauri::command]
+pub async fn get_tag_details(path: String, name: String) -> Result<TagDetails> {
+    blocking(move || GitRepo::open(&path)?.get_tag_details(&name)).await
 }
 
 #[tauri::command]
