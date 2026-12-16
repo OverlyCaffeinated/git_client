@@ -30,6 +30,7 @@ const sources = {
   rpc: read('git-rpc/src/main.rs'),
   types: read('ui/src/types.ts'),
   model: read('git-core/src/model.rs'),
+  diff: read('git-core/src/diff.rs'),
   conflicts: read('git-core/src/conflicts.rs'),
   doc: read('docs/CONTRACT.md'),
 };
@@ -301,6 +302,62 @@ for (const [method, key] of [
   if (!ui.get(method)?.params.has(key)) fail(`${method}: UI does not send camelCase key '${key}'`);
   if (!tauri.get(method)?.has(key)) fail(`${method}: Tauri does not accept camelCase key '${key}'`);
   if (!rpc.get(method)?.has(key)) fail(`${method}: git-rpc does not read camelCase key '${key}'`);
+}
+
+// GIT-88: the optional diff options object must reach all three surfaces on
+// every diff command, and the new full-file command must agree on its keys.
+for (const method of [
+  'get_commit_diff',
+  'get_commit_file_diff',
+  'get_compare_file_diff',
+  'get_compare_diff',
+  'get_working_diff',
+  'get_working_file_diff',
+]) {
+  if (!ui.get(method)?.params.has('options')) fail(`${method}: UI does not send camelCase key 'options' (GIT-88)`);
+  if (!tauri.get(method)?.has('options')) fail(`${method}: Tauri does not accept camelCase key 'options' (GIT-88)`);
+  if (!rpc.get(method)?.has('options')) fail(`${method}: git-rpc does not read camelCase key 'options' (GIT-88)`);
+}
+for (const [method, key] of [
+  ['get_file_content_at_rev', 'rev'],
+  ['get_file_content_at_rev', 'filePath'],
+]) {
+  if (!ui.get(method)?.params.has(key)) fail(`${method}: UI does not send camelCase key '${key}' (GIT-88)`);
+  if (!tauri.get(method)?.has(key)) fail(`${method}: Tauri does not accept camelCase key '${key}' (GIT-88)`);
+  if (!rpc.get(method)?.has(key)) fail(`${method}: git-rpc does not read camelCase key '${key}' (GIT-88)`);
+}
+requireFields(
+  sources.types,
+  'export interface DiffOptions {',
+  ['ignoreWhitespace', 'contextLines'],
+  'DiffOptions (ui/src/types.ts)',
+);
+requireFields(
+  sources.diff,
+  'pub struct DiffOptions {',
+  ['pub ignore_whitespace', 'pub context_lines'],
+  'DiffOptions (git-core/src/diff.rs)',
+);
+if (!hasCamelCaseSerde(sources.diff, 'DiffOptions')) {
+  fail('DiffOptions (git-core/src/diff.rs) must use #[serde(rename_all = "camelCase")]');
+}
+requireFields(
+  sources.types,
+  'export interface FileBlobContent {',
+  ['path', 'rev', 'content', 'isBinary', 'truncated', 'sizeBytes'],
+  'FileBlobContent (ui/src/types.ts)',
+);
+requireFields(
+  sources.diff,
+  'pub struct FileBlobContent {',
+  ['pub path', 'pub rev', 'pub content', 'pub is_binary', 'pub truncated', 'pub size_bytes'],
+  'FileBlobContent (git-core/src/diff.rs)',
+);
+if (!hasCamelCaseSerde(sources.diff, 'FileBlobContent')) {
+  fail('FileBlobContent (git-core/src/diff.rs) must use #[serde(rename_all = "camelCase")]');
+}
+if (!/Diff viewer options and full-file view \(GIT-88\)/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document the GIT-88 diff options and full-file view');
 }
 
 // GIT-77: worktree mutations must refresh WatcherState in BOTH hosts. Keep an

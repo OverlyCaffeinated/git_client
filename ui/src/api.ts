@@ -14,6 +14,8 @@ import type {
   ConflictFileContent,
   ConflictResolution,
   CreateWorktreeOptions,
+  DiffOptions,
+  FileBlobContent,
   FileDiff,
   FileDiffSummary,
   FileHistoryPage,
@@ -50,8 +52,19 @@ export const getStatus = (path: string): Promise<WorkingTreeStatus> =>
 export const checkExternalChanges = (path: string): Promise<boolean> =>
   host.invoke<boolean>('check_external_changes', { path });
 
-export const getCommitDiff = (path: string, hash: string): Promise<FileDiff[]> =>
-  host.invoke<FileDiff[]>('get_commit_diff', { path, hash });
+export const getCommitDiff = (
+  path: string,
+  hash: string,
+  options?: DiffOptions,
+): Promise<FileDiff[]> => host.invoke<FileDiff[]>('get_commit_diff', { path, hash, options });
+
+/** GIT-88: whole file text at a revision for the "View Full File" toggle. */
+export const getFileContentAtRev = (
+  path: string,
+  rev: string,
+  filePath: string,
+): Promise<FileBlobContent> =>
+  host.invoke<FileBlobContent>('get_file_content_at_rev', { path, rev, filePath });
 
 /** GIT-64: changed-file list without hunks; load patches one file at a time. */
 export const getCommitFiles = (path: string, hash: string): Promise<FileDiffSummary[]> =>
@@ -62,8 +75,9 @@ export const getCommitFileDiff = (
   hash: string,
   filePath: string,
   oldPath: string | null,
+  options?: DiffOptions,
 ): Promise<FileDiff | null> =>
-  host.invoke<FileDiff | null>('get_commit_file_diff', { path, hash, filePath, oldPath });
+  host.invoke<FileDiff | null>('get_commit_file_diff', { path, hash, filePath, oldPath, options });
 
 /** GIT-86: one page of `git log --follow` for a single tracked file. */
 export const getFileHistory = (
@@ -98,6 +112,7 @@ export const getCompareFileDiff = (
   threeDot: boolean,
   filePath: string,
   oldPath: string | null,
+  options?: DiffOptions,
 ): Promise<FileDiff | null> =>
   host.invoke<FileDiff | null>('get_compare_file_diff', {
     path,
@@ -106,6 +121,7 @@ export const getCompareFileDiff = (
     threeDot,
     filePath,
     oldPath,
+    options,
   });
 
 export const getCompareDiff = (
@@ -113,11 +129,15 @@ export const getCompareDiff = (
   base: string,
   target: string,
   threeDot: boolean,
+  options?: DiffOptions,
 ): Promise<FileDiff[]> =>
-  host.invoke<FileDiff[]>('get_compare_diff', { path, base, target, threeDot });
+  host.invoke<FileDiff[]>('get_compare_diff', { path, base, target, threeDot, options });
 
-export const getWorkingDiff = (path: string, staged: boolean): Promise<FileDiff[]> =>
-  host.invoke<FileDiff[]>('get_working_diff', { path, staged });
+export const getWorkingDiff = (
+  path: string,
+  staged: boolean,
+  options?: DiffOptions,
+): Promise<FileDiff[]> => host.invoke<FileDiff[]>('get_working_diff', { path, staged, options });
 
 /** GIT-64: one staged/unstaged/untracked file's patch, never the whole tree. */
 export const getWorkingFileDiff = (
@@ -125,8 +145,15 @@ export const getWorkingFileDiff = (
   staged: boolean,
   filePath: string,
   oldPath: string | null,
+  options?: DiffOptions,
 ): Promise<FileDiff | null> =>
-  host.invoke<FileDiff | null>('get_working_file_diff', { path, staged, filePath, oldPath });
+  host.invoke<FileDiff | null>('get_working_file_diff', {
+    path,
+    staged,
+    filePath,
+    oldPath,
+    options,
+  });
 
 /** A single page of history; never re-sends branches, tags or status. */
 export const getHistoryPage = (path: string, opts: HistoryOptions): Promise<HistoryPage> =>

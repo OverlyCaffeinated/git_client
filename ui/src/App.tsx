@@ -48,6 +48,7 @@ import { Sidebar } from './components/Sidebar';
 import { Timeline } from './components/Timeline';
 import { Inspector } from './components/Inspector';
 import { DiffView } from './components/DiffView';
+import { apiDiffOptions, useDiffOptions } from './components/diffOptions';
 import { StagingPanel } from './components/StagingPanel';
 import { ConflictResolverModal } from './components/ConflictResolverModal';
 import { CommitComposer } from './components/CommitComposer';
@@ -393,6 +394,11 @@ export default function App() {
   } | null>(null);
   const [showAllWorkingFiles, setShowAllWorkingFiles] = useState(false);
 
+  // GIT-88: shared persisted diff options. Changing them re-renders App and
+  // the effects below refetch working-tree diffs with the new flags.
+  const [diffPrefs] = useDiffOptions();
+  const diffOptions = useMemo(() => apiDiffOptions(diffPrefs), [diffPrefs]);
+
   // Full-size changed-files diff modal (GIT-47), scoped to the active tab.
   // GIT-75 adds a comparison target that the modal can re-open with a different
   // direction / dot mode without losing its tab scope. The working variant
@@ -693,7 +699,7 @@ export default function App() {
     let cancelled = false;
     setDiffLoading(true);
     api
-      .getWorkingDiff(repoPath, workingStaged)
+      .getWorkingDiff(repoPath, workingStaged, diffOptions)
       .then((files) => {
         if (!cancelled) setWorkingDiff(files ?? []);
       })
@@ -718,6 +724,7 @@ export default function App() {
     stagedSignature,
     patchRevision,
     pushToast,
+    diffOptions,
   ]);
 
   // The selected file's patch must follow status/snapshot refreshes, not just
@@ -741,7 +748,7 @@ export default function App() {
     setSelectedPatch(null);
     setSelectedPatchLoading(true);
     api
-      .getWorkingFileDiff(repoPath, staged, filePath, oldPath)
+      .getWorkingFileDiff(repoPath, staged, filePath, oldPath, diffOptions)
       .then((file) => {
         if (requestId === workingFileRequestRef.current) setSelectedPatch(file);
       })
@@ -762,6 +769,7 @@ export default function App() {
     status,
     patchRevision,
     pushToast,
+    diffOptions,
   ]);
 
   const runMutation = useCallback(
@@ -2363,6 +2371,7 @@ export default function App() {
                     viewMode="unified"
                     mode="working"
                     staged={workingStaged}
+                    showOptionsToolbar
                     onApplyPatch={handleApplyPatch}
                   />
                 </div>

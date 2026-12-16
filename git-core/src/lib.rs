@@ -25,6 +25,7 @@ pub mod watcher;
 pub mod worktrees;
 
 pub use conflicts::{get_conflict_file, resolve_conflict_file, ConflictFileContent, ConflictKind, ConflictResolution};
+pub use diff::{get_file_content_at_rev, DiffOptions, FileBlobContent};
 pub use editor_helper::{maybe_run as maybe_run_editor_helper, run_editor_helper};
 pub use error::{GitError, GitErrorKind, Result};
 // GIT-86: per-file history commands (free-function form, like conflict reading).

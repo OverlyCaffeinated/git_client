@@ -11,11 +11,10 @@ use tauri::State;
 
 use git_core::{
     root_and_fingerprint, BranchDeleteInfo, BranchOptions, CommitOptions, CommitSummary,
-    ConflictFileContent, ConflictResolution, CreateWorktreeOptions, FileDiff, FileDiffSummary,
-    FileHistoryPage, GitError, GitErrorKind, GitRepo, HistoryOptions, HistoryPage,
-    OperationOutcome, PatchTarget,
-    RebasePlanEntry, RebaseTodo, RepoSnapshot, RepoValidation, RepoWatcher, ResetMode, Result,
-    SnapshotOptions, WatcherState,
+    ConflictFileContent, ConflictResolution, CreateWorktreeOptions, DiffOptions, FileBlobContent,
+    FileDiff, FileDiffSummary, FileHistoryPage, GitError, GitErrorKind, GitRepo, HistoryOptions,
+    HistoryPage, OperationOutcome, PatchTarget, RebasePlanEntry, RebaseTodo, RepoSnapshot,
+    RepoValidation, RepoWatcher, ResetMode, Result, SnapshotOptions, WatcherState,
     WorkingTreeStatus,
 };
 
@@ -175,8 +174,23 @@ pub async fn get_branch_delete_info(path: String, name: String) -> Result<Branch
 }
 
 #[tauri::command]
-pub async fn get_commit_diff(path: String, hash: String) -> Result<Vec<FileDiff>> {
-    blocking(move || repo(&path)?.commit_diff(&hash)).await
+pub async fn get_commit_diff(
+    path: String,
+    hash: String,
+    options: Option<DiffOptions>,
+) -> Result<Vec<FileDiff>> {
+    let options = options.unwrap_or_default();
+    blocking(move || repo(&path)?.commit_diff_with_options(&hash, &options)).await
+}
+
+/// Whole-file content at a revision for the "View Full File" toggle (GIT-88).
+#[tauri::command]
+pub async fn get_file_content_at_rev(
+    path: String,
+    rev: String,
+    file_path: String,
+) -> Result<FileBlobContent> {
+    blocking(move || repo(&path)?.get_file_content_at_rev(&rev, &file_path)).await
 }
 
 /// Lightweight changed-file list for a commit (no hunks yet, GIT-64).
@@ -192,8 +206,13 @@ pub async fn get_commit_file_diff(
     hash: String,
     file_path: String,
     old_path: Option<String>,
+    options: Option<DiffOptions>,
 ) -> Result<Option<FileDiff>> {
-    blocking(move || repo(&path)?.commit_file_diff(&hash, &file_path, old_path.as_deref())).await
+    let options = options.unwrap_or_default();
+    blocking(move || {
+        repo(&path)?.commit_file_diff_with_options(&hash, &file_path, old_path.as_deref(), &options)
+    })
+    .await
 }
 
 // GIT-86: per-file history. Both reads are pure, so no watcher baseline is taken.
@@ -241,9 +260,18 @@ pub async fn get_compare_file_diff(
     three_dot: bool,
     file_path: String,
     old_path: Option<String>,
+    options: Option<DiffOptions>,
 ) -> Result<Option<FileDiff>> {
+    let options = options.unwrap_or_default();
     blocking(move || {
-        repo(&path)?.get_compare_file_diff(&base, &target, three_dot, &file_path, old_path.as_deref())
+        repo(&path)?.get_compare_file_diff_with_options(
+            &base,
+            &target,
+            three_dot,
+            &file_path,
+            old_path.as_deref(),
+            &options,
+        )
     })
     .await
 }
@@ -255,13 +283,23 @@ pub async fn get_compare_diff(
     base: String,
     target: String,
     three_dot: bool,
+    options: Option<DiffOptions>,
 ) -> Result<Vec<FileDiff>> {
-    blocking(move || repo(&path)?.get_compare_diff(&base, &target, three_dot)).await
+    let options = options.unwrap_or_default();
+    blocking(move || {
+        repo(&path)?.get_compare_diff_with_options(&base, &target, three_dot, &options)
+    })
+    .await
 }
 
 #[tauri::command]
-pub async fn get_working_diff(path: String, staged: bool) -> Result<Vec<FileDiff>> {
-    blocking(move || repo(&path)?.working_diff(staged)).await
+pub async fn get_working_diff(
+    path: String,
+    staged: bool,
+    options: Option<DiffOptions>,
+) -> Result<Vec<FileDiff>> {
+    let options = options.unwrap_or_default();
+    blocking(move || repo(&path)?.working_diff_with_options(staged, &options)).await
 }
 
 /// One file's patch from the index or work tree; untracked files are previewed
@@ -272,9 +310,16 @@ pub async fn get_working_file_diff(
     staged: bool,
     file_path: String,
     old_path: Option<String>,
+    options: Option<DiffOptions>,
 ) -> Result<Option<FileDiff>> {
+    let options = options.unwrap_or_default();
     blocking(move || {
-        repo(&path)?.working_file_diff(staged, &file_path, old_path.as_deref())
+        repo(&path)?.working_file_diff_with_options(
+            staged,
+            &file_path,
+            old_path.as_deref(),
+            &options,
+        )
     })
     .await
 }

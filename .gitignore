@@ -35,6 +35,7 @@ ui/tests/.conflictResolver.test.cjs
 ui/tests/.paneLayout.test.cjs
 ui/tests/.clipboard.test.cjs
 ui/tests/.fileHistory.test.cjs
+ui/tests/.diffOptions.test.cjs
 
 # VS Code extension build output (generated from ui/dist-vscode)
 vscode-ext/dist/
