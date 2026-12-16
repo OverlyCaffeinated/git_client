@@ -539,11 +539,11 @@ Also export `openRepository`, `validatePath`, `getCommitDiff`,
 `squashCommits`, `createFixupCommit`, `headLabel`.
 `checkoutBranch`, `createBranch`, `deleteBranch`, `mergeBranch`, `rebaseBranch`,
 `renameBranch`, `continueOperation`, `abortOperation`, `checkoutCommit`,
-`createTag`, `cherryPick`, `revertCommit`, `resetBranch`, `squashCommits`,
+`createTag`, `deleteTag`, `getTagDetails`, `cherryPick`, `revertCommit`, `resetBranch`, `squashCommits`,
 `createFixupCommit`, `stageFiles`, `unstageFiles`, `discardFiles`, `stageAll`,
 `unstageAll`, `commitChanges`, `stashPush`, `stashApply`, `stashPop`,
 `stashDrop`, `headLabel`.
-`checkoutBranch`, `createBranch`, `checkoutCommit`, `createTag`, `cherryPick`,
+`checkoutBranch`, `createBranch`, `checkoutCommit`, `createTag`, `deleteTag`, `getTagDetails`, `cherryPick`,
 `revertCommit`, `resetBranch`, `squashCommits`, `createFixupCommit`,
 `deleteBranch`, `stageFiles`, `unstageFiles`, `discardFiles`, `stageAll`,
 `unstageAll`, `commitChanges`, `headLabel`.
@@ -760,6 +760,8 @@ for the decision and rationale.
 | `create_branch` | `createBranch` | `path`, `opts` | `void` |
 | `checkout_commit` | `checkoutCommit` | `path`, `hash` | `void` |
 | `create_tag` | `createTag` | `path`, `name`, `target`, `message` | `void` |
+| `delete_tag` | `deleteTag` | `path`, `name` | `void` |
+| `get_tag_details` | `getTagDetails` | `path`, `name` | `TagDetails` |
 | `cherry_pick` | `cherryPick` | `path`, `hash` | `void` |
 | `revert_commit` | `revertCommit` | `path`, `hash` | `void` |
 | `reset_branch` | `resetBranch` | `path`, `hash`, `mode` | `void` |
@@ -1016,6 +1018,41 @@ opts object. Those five commands run via `blocking_with_clean` on both hosts,
 return `void`, and are followed by exactly one scoped UI `refreshTab`; the
 destructive `checkout --detach` and `reset --hard` paths are confirmed in the
 UI before the command is invoked.
+
+### Tag management & annotated tag details (GIT-92)
+
+`delete_tag(path, name)` and `get_tag_details(path, name)` extend the GIT-74 tag
+support with a flat camelCase `name` on all three surfaces. Both validate the
+name with `git check-ref-format refs/tags/<name>` and reject a leading dash, so
+no user text can become a git option; `delete_tag` then runs `git tag -d -- <name>`
+and returns `void`, while `get_tag_details` returns:
+
+```ts
+interface TagDetails {
+  name: string;
+  targetOid: string;       // peeled commit OID, or the object OID for lightweight tags
+  isAnnotated: boolean;
+  taggerName: string | null;
+  taggerEmail: string | null;
+  taggerDate: string | null;  // ISO 8601
+  message: string | null;     // full multi-line body of an annotated tag
+}
+```
+
+The Rust model lives in `git-core/src/model.rs` with
+`#[serde(rename_all = "camelCase")]` and is mirrored verbatim in
+`ui/src/types.ts`. `get_tag_details` uses one
+`git for-each-ref --format=... refs/tags/<name>` call (unit/record separators
+keep multi-line bodies parseable), distinguishes lightweight (`objecttype !=
+"tag"`, all detail fields `null`) from annotated (`objecttype == "tag"`), and
+reports tags whose target is not a commit without trying to peel them into one.
+
+`delete_tag` is a ref mutation and runs through `WatcherState::blocking_with_clean`
+in **both** hosts (`src-tauri/src/commands.rs`, `git-rpc/src/main.rs`); the UI
+performs one scoped refresh after success. `get_tag_details` is read-only and
+uses the plain blocking pool. Deletion is confirmed in the UI with the explicit
+warning that the tag is **not** removed from remotes. Both methods are exported
+from `git-core/src/lib.rs` via `pub mod commit` / `pub use model::*`.
 
 GIT-85 adds `squash_commits` (`path`, `oldestOid`, `message`) and
 `create_fixup_commit` (`path`, `targetOid`). Their params are flat camelCase on

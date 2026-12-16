@@ -132,6 +132,23 @@ pub struct TagInfo {
     pub annotated: bool,
 }
 
+/// GIT-92: full details for one local tag. Lightweight tags have no tagger and
+/// no message (`tagger_*` and `message` are `None`); annotated tags carry the
+/// tag object's tagger identity, ISO date and complete multi-line body.
+/// `target_oid` is the peeled commit OID for annotated tags and the object OID
+/// for lightweight tags (non-commit targets are reported, never assumed).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TagDetails {
+    pub name: String,
+    pub target_oid: String,
+    pub is_annotated: bool,
+    pub tagger_name: Option<String>,
+    pub tagger_email: Option<String>,
+    pub tagger_date: Option<String>,
+    pub message: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FileChange {

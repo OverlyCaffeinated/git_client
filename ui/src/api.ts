@@ -30,6 +30,7 @@ import type {
   RepoValidation,
   ResetMode,
   SnapshotOptions,
+  TagDetails,
   WorkingTreeStatus,
 } from './types';
 
@@ -198,6 +199,14 @@ export const createTag = (
   target: string,
   message: string | null,
 ): Promise<void> => host.invoke<void>('create_tag', { path, name, target, message });
+
+/* GIT-92: tag management/inspection. Both commands take a flat camelCase
+ * `name`; delete refreshes the host watcher and never touches remotes. */
+export const deleteTag = (path: string, name: string): Promise<void> =>
+  host.invoke<void>('delete_tag', { path, name });
+
+export const getTagDetails = (path: string, name: string): Promise<TagDetails> =>
+  host.invoke<TagDetails>('get_tag_details', { path, name });
 
 export const cherryPick = (path: string, hash: string): Promise<void> =>
   host.invoke<void>('cherry_pick', { path, hash });

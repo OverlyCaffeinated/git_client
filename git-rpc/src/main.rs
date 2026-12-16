@@ -745,6 +745,23 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             })?;
             to_value(())
         }
+        /* GIT-92: deleting a local tag refreshes WatcherState just like the
+         * other ref mutations; reading its details is a plain lookup. */
+        "delete_tag" => {
+            let path = param_string(params, "path")?;
+            let name = param_string(params, "name")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.delete_tag(&name)?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        "get_tag_details" => {
+            let path = param_string(params, "path")?;
+            let name = param_string(params, "name")?;
+            to_value(GitRepo::open(&path)?.get_tag_details(&name)?)
+        }
         "cherry_pick" => {
             let path = param_string(params, "path")?;
             let hash = param_string(params, "hash")?;

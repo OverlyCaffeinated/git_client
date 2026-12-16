@@ -33,6 +33,9 @@ pub use error::{GitError, GitErrorKind, Result};
 // GIT-86: per-file history commands (free-function form, like conflict reading).
 pub use history::{get_file_diff_at_commit, get_file_history};
 pub use model::*;
+// GIT-92: `TagDetails` is a camelCase model in `model.rs` (covered by the
+// glob above); the `GitRepo::delete_tag` / `GitRepo::get_tag_details` methods
+// live beside `create_tag` in `commit.rs` and are exposed by `pub mod commit`.
 pub use watcher::{root_and_fingerprint, RepoWatcher, WatcherState};
 
 use std::path::PathBuf;
