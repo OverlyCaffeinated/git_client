@@ -840,6 +840,44 @@ fn commit_detail_and_branch_delete_info_over_stdio() {
     assert_eq!(unknown["error"]["kind"], "branchNotFound");
 }
 
+/// GIT-93: the reflog command reads flat camelCase params over stdio, returns
+/// camelCase entries and keeps a commit that was reset away recoverable.
+#[test]
+fn get_reflog_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+
+    let first = commit_with_message(&repo, "a.txt", "first commit");
+    let lost = commit_with_message(&repo, "b.txt", "lost commit");
+    git(&repo.path, &["reset", "--hard", "-q", "HEAD~1"]);
+
+    let entries = assert_ok(&client.send(
+        "get_reflog",
+        json!({ "path": path, "maxCount": 5 }),
+    ));
+    let list = entries.as_array().expect("reflog must be an array");
+    assert!(list.iter().any(|entry| entry["oid"] == lost));
+    assert!(list.iter().any(|entry| entry["oid"] == first));
+    assert!(list
+        .iter()
+        .any(|entry| entry["action"].as_str().is_some_and(|a| a.starts_with("reset:"))));
+    for entry in list {
+        for key in ["oid", "shortOid", "selector", "action", "timestamp", "commitSubject"] {
+            assert!(entry.get(key).is_some(), "missing camelCase field {key}");
+        }
+    }
+
+    // `maxCount` is optional: an omitted key uses the backend default.
+    let defaults = assert_ok(&client.send("get_reflog", json!({ "path": path })));
+    assert!(defaults.as_array().is_some_and(|items| !items.is_empty()));
+
+    // An unborn HEAD returns an empty list, not an error.
+    let empty = TempRepo::new();
+    let empty_entries = assert_ok(&client.send("get_reflog", json!({ "path": empty.path() })));
+    assert_eq!(empty_entries, json!([]));
+}
+
 #[test]
 fn discard_files_restores_tracked_and_deletes_untracked_over_stdio() {
     let repo = TempRepo::new();

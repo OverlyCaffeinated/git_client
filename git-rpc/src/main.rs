@@ -598,6 +598,13 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             let hash = param_string(params, "hash")?;
             to_value(GitRepo::open(&path)?.commit_detail(&hash)?)
         }
+        // GIT-93: reflog reading is pure; `maxCount` is optional (absent/null
+        // means the Rust default of 100, clamped to 1..=500).
+        "get_reflog" => {
+            let path = param_string(params, "path")?;
+            let max_count = param_opt_value::<usize>(params, "maxCount")?;
+            to_value(git_core::get_reflog(Path::new(&path), max_count)?)
+        }
         "get_branch_delete_info" => {
             let path = param_string(params, "path")?;
             let name = param_string(params, "name")?;

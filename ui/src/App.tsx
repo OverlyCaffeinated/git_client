@@ -80,6 +80,7 @@ import { SquashCommitsDialog } from './components/SquashCommitsDialog';
 import { squashRange } from './components/commitMenu';
 import { FullDiffModal, type FullDiffSource } from './components/FullDiffModal';
 import { FileHistoryModal } from './components/FileHistoryModal';
+import { ReflogModal } from './components/ReflogModal';
 import { CommandPalette } from './components/CommandPalette';
 import { CommandLogDrawer } from './components/CommandLogDrawer';
 import { MAX_COMMAND_LOG_ENTRIES, performClearCommandLog } from './components/commandLog';
@@ -489,6 +490,9 @@ export default function App() {
   // GIT-86: the file-history viewer is scoped to the tab/repo it was opened
   // from so a tab switch cannot show one repository's path in another's tree.
   const [fileHistory, setFileHistory] = useState<{ path: string; filePath: string } | null>(null);
+  // GIT-93: like blame/file history, the reflog captures its repository path so
+  // a tab switch can never run a recovery action against the wrong worktree.
+  const [reflog, setReflog] = useState<{ path: string } | null>(null);
   // Commit progress and the synchronous double-submit guard are per tab so a
   // slow hook in one tab cannot be reset by switching to another tab.
   const [committingTabs, setCommittingTabs] = useState<Record<string, boolean>>({});
@@ -764,6 +768,7 @@ export default function App() {
     // GIT-87: a blame modal is scoped to the tab/repo it was opened from.
     setBlame(null);
     setFileHistory(null);
+    setReflog(null);
     // GIT-90: a remote manager / upstream picker belongs to the tab it was
     // opened from. Never let its confirmation mutate the newly active repo.
     setRemoteManager(null);
@@ -2183,6 +2188,36 @@ export default function App() {
     },
     [closeFullDiff, handleSelect],
   );
+
+  /** GIT-93: open the reflog for the active tab/repo (palette + TopBar). */
+  const openReflog = useCallback(() => {
+    if (!repoPath) return;
+    setReflog({ path: repoPath });
+  }, [repoPath]);
+
+  const closeReflog = useCallback(() => setReflog(null), []);
+
+  /* GIT-93: recovery reuses the existing validated commands/dialogs so all
+   * watcher refresh and confirmation guardrails apply. Each action closes the
+   * modal first: a mutation changes the reflog and stale rows must not remain
+   * actionable against a different HEAD. */
+  const reflogRecovery = useMemo(
+    () => ({
+      onCreateBranch: (oid: string) => {
+        closeReflog();
+        handleNewBranch(oid);
+      },
+      onCherryPick: (oid: string) => {
+        closeReflog();
+        handleCherryPick(oid);
+      },
+      onReset: (oid: string) => {
+        closeReflog();
+        setResetDialogHash(oid);
+      },
+    }),
+    [closeReflog, handleNewBranch, handleCherryPick],
+  );
   const moveSelection = useCallback(
     (delta: number) => {
       const commits = snapshot?.commits ?? [];
@@ -2288,6 +2323,9 @@ export default function App() {
         case 'openFullDiff':
           openWorkingDiff();
           break;
+        case 'openReflog':
+          openReflog();
+          break;
         case 'openRepo':
           void handleOpen();
           break;
@@ -2340,6 +2378,7 @@ export default function App() {
       setRightTab,
       ensureStatus,
       openWorkingDiff,
+      openReflog,
       handleOpen,
       handleNewTab,
       handleCheckout,
@@ -2360,6 +2399,8 @@ export default function App() {
   const handleEscape = useCallback(() => {
     if (blame) {
       setBlame(null);
+    } else if (reflog !== null) {
+      closeReflog();
     } else if (fileHistory !== null) {
       closeFileHistory();
     } else if (resolverPaths !== null) {
@@ -2428,6 +2469,8 @@ export default function App() {
     }
   }, [
     blame,
+    reflog,
+    closeReflog,
     fileHistory,
     closeFileHistory,
     resolverPaths,
@@ -2467,6 +2510,7 @@ export default function App() {
   // Esc stays active via handleEscape so the dialog can always be dismissed.
   const modalsOpen =
     blame !== null ||
+    reflog !== null ||
     fileHistory !== null ||
     resolverPaths !== null ||
     paletteOpen ||
@@ -2599,6 +2643,7 @@ export default function App() {
         onOpen={handleOpen}
         onShortcuts={() => setShortcutsOpen(true)}
         onPalette={openPalette}
+        onReflog={openReflog}
         onJumpHead={handleJumpHead}
         onFetch={handleFetch}
         onFetchPrune={handleFetchPrune}
@@ -2990,6 +3035,16 @@ export default function App() {
           filePath={fileHistory.filePath}
           onClose={closeFileHistory}
           onJumpToCommit={jumpToFileHistoryCommit}
+        />
+      )}
+
+      {reflog && (
+        <ReflogModal
+          key={reflog.path}
+          open
+          repoPath={reflog.path}
+          onClose={closeReflog}
+          recovery={reflogRecovery}
         />
       )}
 

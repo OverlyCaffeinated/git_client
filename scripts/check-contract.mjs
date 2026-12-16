@@ -225,6 +225,9 @@ for (const [method, key] of [
   ['get_snapshot', 'opts'],
   ['get_history_page', 'opts'],
   ['get_commit_detail', 'hash'],
+  // GIT-93: reflog reading uses flat camelCase params on all three surfaces.
+  ['get_reflog', 'path'],
+  ['get_reflog', 'maxCount'],
   ['get_branch_delete_info', 'name'],
   // GIT-64: single-file diff lookups must use the same camelCase keys on all
   // three surfaces (`oldPath` is optional but still sent explicitly).
@@ -1210,6 +1213,35 @@ for (const structName of ['FileHistoryEntry', 'FileHistoryPage']) {
 }
 if (!/Per-file history \(GIT-86\)/.test(sources.doc) || !/FileHistoryPage/.test(sources.doc)) {
   fail('docs/CONTRACT.md must document the GIT-86 per-file history contract');
+}
+
+// GIT-93: the reflog entry model crosses both hosts verbatim, so its camelCase
+// fields must agree between the Rust model and the TypeScript mirror.
+requireFields(
+  sources.types,
+  'export interface ReflogEntry {',
+  ['oid', 'shortOid', 'selector', 'action', 'timestamp', 'commitSubject'],
+  'ReflogEntry (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct ReflogEntry {',
+  [
+    'pub oid',
+    'pub short_oid',
+    'pub selector',
+    'pub action',
+    'pub timestamp',
+    'pub commit_subject',
+  ],
+  'ReflogEntry (git-core/src/model.rs)',
+);
+if (!hasCamelCaseSerde(sources.model, 'ReflogEntry')) {
+  fail('ReflogEntry (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]');
+}
+if (!/Reflog viewer & commit recovery \(GIT-93\)/.test(sources.doc) ||
+    !/get_reflog/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document the GIT-93 reflog recovery contract');
 }
 
 // GIT-89: safe force push and remote tag operations cross all three hosts.
