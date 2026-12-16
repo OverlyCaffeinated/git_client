@@ -3,7 +3,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering };
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -711,11 +711,9 @@ fn write_atomic_in_root(root: &Path, target: &Path, contents: &[u8]) -> Result<(
         file.write_all(contents)?;
         file.sync_all()?;
         drop(file);
-        // On Windows rename cannot replace an existing file; remove it first.
-        #[cfg(windows)]
-        if target.exists() {
-            fs::remove_file(target)?;
-        }
+        // `fs::rename` replaces an existing target on every platform (Windows
+        // uses MOVEFILE_REPLACE_EXISTING). Never delete the old `.gitignore`
+        // first: that would leave a window where a failed rename loses it.
         fs::rename(&temp, target)
     })();
 
@@ -741,16 +739,29 @@ pub fn add_to_gitignore(repo_path: &Path, pattern: &str) -> Result<AddGitignoreR
 
     // Resolve symlinks, then require the file to live directly in the repo
     // root. A `.gitignore` pointing outside the repository is rejected.
-    let target = match fs::canonicalize(&gitignore) {
-        Ok(resolved) => resolved,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => gitignore.clone(),
-        Err(err) => return Err(GitError::io(err)),
-    };
-    if target.parent() != Some(root.as_path()) {
-        return Err(GitError::new(
+    let invalid_target = || {
+        GitError::new(
             GitErrorKind::InvalidPath,
             ".gitignore must resolve inside the repository root.",
-        ));
+        )
+    };
+    let target = if fs::symlink_metadata(&gitignore)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        // A dangling symlink canonicalizes to NotFound. Falling back to the
+        // symlink path would replace the link itself, so a symlink must always
+        // resolve successfully to a file directly inside the repository root.
+        fs::canonicalize(&gitignore).map_err(|_| invalid_target())?
+    } else {
+        match fs::canonicalize(&gitignore) {
+            Ok(resolved) => resolved,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => gitignore.clone(),
+            Err(err) => return Err(GitError::io(err)),
+        }
+    };
+    if target.parent() != Some(root.as_path()) {
+        return Err(invalid_target());
     }
 
     let existing: Option<Vec<u8>> = match fs::read(&target) {
@@ -2016,5 +2027,31 @@ mod tests {
             "outside secret\n"
         );
         let _ = fs::remove_file(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_to_gitignore_rejects_dangling_symlink_outside_repo() {
+        use std::os::unix::fs::symlink;
+
+        let t = TestRepo::new();
+        // The link points outside the work tree and its target does not exist,
+        // so canonicalize fails with NotFound. The caller used to treat that as
+        // "no .gitignore yet" and replace the symlink itself.
+        let outside = std::env::temp_dir().join(scratch_name("gitignore-dangling"));
+        assert!(!outside.exists());
+        symlink(&outside, t.dir.join(".gitignore")).expect("dangling symlink");
+
+        let err = add_to_gitignore(&t.dir, "*.log")
+            .expect_err("dangling symlink escape must be rejected");
+        assert_eq!(err.kind, GitErrorKind::InvalidPath);
+        // Neither the symlink nor its intended target may have been created.
+        assert!(
+            fs::symlink_metadata(t.dir.join(".gitignore"))
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false),
+            "the symlink must be left in place"
+        );
+        assert!(!outside.exists(), "no file created outside the repo");
     }
 }

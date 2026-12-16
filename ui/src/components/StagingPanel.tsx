@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import type { CSSProperties } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { CSSProperties, RefObject } from 'react';
 import { addToGitignore } from '../api';
 import type { FileChange, RepoSnapshot } from '../types';
 import { gitignoreRuleChoices, type GitignoreRuleChoice } from './gitignorePatterns';
@@ -70,6 +70,36 @@ function colorFor(status: FileStatusValue): string {
  * both the staged and the unstaged section (a file may appear in both). */
 function selectionKey(staged: boolean, path: string): string {
   return `${staged ? 's' : 'u'}:${path}`;
+}
+
+/** Viewport point the ignore menu opens from. `align: 'right'` anchors the
+ * caret button's bottom-right corner (right-aligning the menu to it); a
+ * right-click opens from the cursor with the menu's left edge there. */
+interface IgnoreMenuAnchor {
+  x: number;
+  y: number;
+  align: 'left' | 'right';
+}
+
+const IGNORE_MENU_WIDTH = 220;
+const IGNORE_MENU_ITEM_HEIGHT = 30;
+const IGNORE_MENU_CHROME = 10;
+const VIEWPORT_GAP = 8;
+
+/** Clamp a fixed-position menu to the viewport so the last untracked row's
+ * menu is never clipped by the section's `overflow: hidden` or scrolled out. */
+function ignoreMenuPosition(anchor: IgnoreMenuAnchor, itemCount: number) {
+  const viewportWidth = typeof window === 'undefined' ? 1280 : window.innerWidth;
+  const viewportHeight = typeof window === 'undefined' ? 800 : window.innerHeight;
+  const height = IGNORE_MENU_CHROME + itemCount * IGNORE_MENU_ITEM_HEIGHT;
+  const rawLeft = anchor.align === 'right' ? anchor.x - IGNORE_MENU_WIDTH : anchor.x;
+  return {
+    left: Math.max(
+      VIEWPORT_GAP,
+      Math.min(rawLeft, viewportWidth - IGNORE_MENU_WIDTH - VIEWPORT_GAP),
+    ),
+    top: Math.max(VIEWPORT_GAP, Math.min(anchor.y, viewportHeight - height - VIEWPORT_GAP)),
+  };
 }
 
 const styles: Record<string, CSSProperties> = {
@@ -247,10 +277,12 @@ const styles: Record<string, CSSProperties> = {
     fontSize: 13,
   },
   ignoreMenu: {
-    position: 'absolute',
-    top: '100%',
-    right: 8,
-    zIndex: 20,
+    // Fixed so `styles.section`'s overflow:hidden cannot clip the menu; the
+    // concrete left/top come from ignoreMenuPosition() when it opens.
+    position: 'fixed',
+    left: 0,
+    top: 0,
+    zIndex: 1500,
     display: 'flex',
     flexDirection: 'column',
     minWidth: 200,
@@ -290,7 +322,11 @@ interface FileRowProps {
   /** GIT-97: set for untracked rows that offer the "Ignore…" menu. */
   ignoreChoices?: GitignoreRuleChoice[];
   ignoreMenuOpen: boolean;
-  onToggleIgnoreMenu(): void;
+  ignoreMenuAnchor: IgnoreMenuAnchor | null;
+  /** Ref on the trigger + menu wrapper, used for outside-click dismissal. */
+  menuWrapRef: RefObject<HTMLSpanElement>;
+  onToggleIgnoreMenu(anchor: IgnoreMenuAnchor): void;
+  onOpenIgnoreMenu(anchor: IgnoreMenuAnchor): void;
   onIgnore(pattern: string): void;
 }
 
@@ -309,7 +345,10 @@ function FileRow({
   onBlame,
   ignoreChoices,
   ignoreMenuOpen,
+  ignoreMenuAnchor,
+  menuWrapRef,
   onToggleIgnoreMenu,
+  onOpenIgnoreMenu,
   onIgnore,
 }: FileRowProps) {
   const actionLabel = staged ? 'Unstage' : 'Stage';
@@ -328,7 +367,9 @@ function FileRow({
         canIgnore
           ? (event) => {
               event.preventDefault();
-              onToggleIgnoreMenu();
+              // A right-click always opens (and repositions) the menu; it must
+              // never toggle an already-open menu closed.
+              onOpenIgnoreMenu({ x: event.clientX, y: event.clientY, align: 'left' });
             }
           : undefined
       }
@@ -385,7 +426,10 @@ function FileRow({
         </span>
       )}
       {canIgnore && (
-        <span className="row-actions ignore-actions">
+        <span
+          className="row-actions ignore-actions"
+          ref={ignoreMenuOpen ? menuWrapRef : undefined}
+        >
           <button
             type="button"
             className="row-action ignore-action"
@@ -393,7 +437,14 @@ function FileRow({
             aria-haspopup="menu"
             aria-expanded={ignoreMenuOpen}
             title="Add to .gitignore"
-            onClick={onToggleIgnoreMenu}
+            onClick={(event) => {
+              const rect = event?.currentTarget?.getBoundingClientRect?.();
+              onToggleIgnoreMenu(
+                rect
+                  ? { x: rect.right, y: rect.bottom + 4, align: 'right' }
+                  : { x: 0, y: 0, align: 'right' },
+              );
+            }}
           >
             ⋯
           </button>
@@ -401,7 +452,13 @@ function FileRow({
             <div
               role="menu"
               className="ignore-menu"
-              style={styles.ignoreMenu}
+              style={{
+                ...styles.ignoreMenu,
+                ...ignoreMenuPosition(
+                  ignoreMenuAnchor ?? { x: 0, y: 0, align: 'right' },
+                  ignoreChoices?.length ?? 0,
+                ),
+              }}
               aria-label={`Ignore options for ${change.path}`}
             >
               {ignoreChoices?.map((choice) => (
@@ -499,7 +556,10 @@ interface FileSectionProps {
   onFileHistory?(path: string): void;
   onBlame?(path: string): void;
   ignoreMenuPath: string | null;
-  onToggleIgnoreMenu(path: string): void;
+  ignoreMenuAnchor: IgnoreMenuAnchor | null;
+  menuWrapRef: RefObject<HTMLSpanElement>;
+  onToggleIgnoreMenu(path: string, anchor: IgnoreMenuAnchor): void;
+  onOpenIgnoreMenu(path: string, anchor: IgnoreMenuAnchor): void;
   onIgnore(pattern: string): void;
 }
 
@@ -521,7 +581,10 @@ function FileSection({
   onFileHistory,
   onBlame,
   ignoreMenuPath,
+  ignoreMenuAnchor,
+  menuWrapRef,
   onToggleIgnoreMenu,
+  onOpenIgnoreMenu,
   onIgnore,
 }: FileSectionProps) {
   const prefix = staged ? 's:' : 'u:';
@@ -592,7 +655,10 @@ function FileSection({
                 onBlame={onBlame ? () => onBlame(change.path) : undefined}
                 ignoreChoices={ignoreChoices}
                 ignoreMenuOpen={!staged && ignoreMenuPath === change.path}
-                onToggleIgnoreMenu={() => onToggleIgnoreMenu(change.path)}
+                ignoreMenuAnchor={ignoreMenuAnchor}
+                menuWrapRef={menuWrapRef}
+                onToggleIgnoreMenu={(anchor) => onToggleIgnoreMenu(change.path, anchor)}
+                onOpenIgnoreMenu={(anchor) => onOpenIgnoreMenu(change.path, anchor)}
                 onIgnore={onIgnore}
               />
             );
@@ -623,16 +689,54 @@ export function StagingPanel({
   onIgnoreError,
 }: StagingPanelProps) {
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
-  const [ignoreMenuPath, setIgnoreMenuPath] = useState<string | null>(null);
+  const [ignoreMenu, setIgnoreMenu] = useState<{
+    path: string;
+    anchor: IgnoreMenuAnchor;
+  } | null>(null);
+  const menuWrapRef = useRef<HTMLSpanElement>(null);
+  const ignoringRef = useRef(false);
 
-  const toggleIgnoreMenu = (path: string) => {
-    setIgnoreMenuPath((current) => (current === path ? null : path));
+  const toggleIgnoreMenu = (path: string, anchor: IgnoreMenuAnchor) => {
+    setIgnoreMenu((current) => (current?.path === path ? null : { path, anchor }));
   };
+
+  // Right-click opens/repositions even if the menu was already open; only the
+  // caret button toggles it closed.
+  const openIgnoreMenu = (path: string, anchor: IgnoreMenuAnchor) => {
+    setIgnoreMenu({ path, anchor });
+  };
+
+  // The menu is position:fixed so the section's overflow cannot clip it, which
+  // means it needs the usual outside-click / Escape dismissal. The ref covers
+  // both the caret trigger and the menu items, so neither is lost mid-click.
+  useEffect(() => {
+    if (!ignoreMenu || typeof document === 'undefined') return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!menuWrapRef.current?.contains(event.target as Node)) setIgnoreMenu(null);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setIgnoreMenu(null);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [ignoreMenu]);
+
+  // A new repository (or a refresh that changes its path) invalidates the row
+  // the menu belonged to.
+  useEffect(() => {
+    setIgnoreMenu(null);
+  }, [snapshot.path]);
 
   // GIT-97: the panel invokes addToGitignore itself with the repo path, then
   // asks App to refresh the snapshot and show the subtle success toast.
   const handleIgnore = async (pattern: string) => {
-    setIgnoreMenuPath(null);
+    if (ignoringRef.current) return; // guard against double-clicks
+    ignoringRef.current = true;
+    setIgnoreMenu(null);
     try {
       const result = await addToGitignore(snapshot.path, pattern);
       onNotice(
@@ -643,8 +747,14 @@ export function StagingPanel({
       onRefresh();
     } catch (error) {
       if (!onIgnoreError) return;
+      if (typeof error === 'string' && error.trim()) {
+        onIgnoreError(error);
+        return;
+      }
       const err = error as { message?: string; details?: string } | null;
       onIgnoreError(err?.message ?? 'Could not update .gitignore.', err?.details);
+    } finally {
+      ignoringRef.current = false;
     }
   };
 
@@ -791,8 +901,11 @@ export function StagingPanel({
             onUseTheirs={onUseTheirs}
             onFileHistory={onFileHistory}
             onBlame={onBlame}
-            ignoreMenuPath={ignoreMenuPath}
+            ignoreMenuPath={ignoreMenu?.path ?? null}
+            ignoreMenuAnchor={ignoreMenu?.anchor ?? null}
+            menuWrapRef={menuWrapRef}
             onToggleIgnoreMenu={toggleIgnoreMenu}
+            onOpenIgnoreMenu={openIgnoreMenu}
             onIgnore={handleIgnore}
           />
           <FileSection
@@ -812,8 +925,11 @@ export function StagingPanel({
             onUseTheirs={onUseTheirs}
             onFileHistory={onFileHistory}
             onBlame={onBlame}
-            ignoreMenuPath={ignoreMenuPath}
+            ignoreMenuPath={ignoreMenu?.path ?? null}
+            ignoreMenuAnchor={ignoreMenu?.anchor ?? null}
+            menuWrapRef={menuWrapRef}
             onToggleIgnoreMenu={toggleIgnoreMenu}
+            onOpenIgnoreMenu={openIgnoreMenu}
             onIgnore={handleIgnore}
           />
         </>

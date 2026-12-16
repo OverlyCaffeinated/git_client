@@ -14,9 +14,14 @@ export interface GitignoreRuleChoice {
   pattern: string;
 }
 
-/** Split a repo-relative path into a trailing-slash directory prefix and basename. */
+/** Split a repo-relative path into a directory prefix and basename.
+ *
+ * A trailing slash marks an untracked directory (`dist/`, `a/b/dist/`). Strip it
+ * before looking for the parent separator so the directory itself is the base,
+ * not an empty basename under itself: otherwise `dist/` would emit a duplicate
+ * `dist/` directory rule and `a/b/dist/` would never offer `a/b/`. */
 function splitPath(path: string): { dir: string; base: string } {
-  const normalized = path.replace(/\\/g, '/');
+  const normalized = path.replace(/\\/g, '/').replace(/\/+$/, '');
   const slash = normalized.lastIndexOf('/');
   return slash === -1
     ? { dir: '', base: normalized }

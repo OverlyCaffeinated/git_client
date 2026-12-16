@@ -1040,6 +1040,10 @@ body.is-resizing * {
  * including while the row has focus; hover/focus styling comes from the shared
  * .row-action rules above. */
 .staging-row .row-actions { opacity: 1; }
+/* GIT-97: the "Ignore…" items are plain inline-styled buttons, so give them
+ * the same hover/keyboard affordance as the shared context-menu items. */
+.ignore-menu__item:hover { background: var(--bg-row-hover); }
+.ignore-menu__item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 .context-menu {
   position: fixed;
