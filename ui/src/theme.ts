@@ -172,9 +172,13 @@ export function getThemeState(): ThemeState {
 /** Change the preference, persist it, rebind the OS listener and repaint. */
 export function setThemePreference(preference: ThemePreference): void {
   if (!isThemePreference(preference)) return;
+  const resolved = resolveTheme(preference);
+  // Re-selecting the same preference/resolution is a no-op. Skip the emit so
+  // subscribers (e.g. GraphCanvas re-reading CSS vars) do not redraw for free.
+  if (preference === state.preference && resolved === state.resolved) return;
   writeThemePreference(preference);
-  state = { preference, resolved: resolveTheme(preference) };
-  applyTheme(state.resolved);
+  state = { preference, resolved };
+  applyTheme(resolved);
   // Keep one live subscription, and only for `system`.
   if (preference === 'system') subscribeSystem();
   else unsubscribeSystem();

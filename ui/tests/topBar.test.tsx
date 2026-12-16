@@ -13,7 +13,7 @@ import { TopBar } from '../src/components/TopBar';
 import { PULL_CHOICES } from '../src/components/pullStrategy';
 import { host } from '../src/host';
 import { AppProvider, SETTINGS_STORAGE_KEY } from '../src/store';
-import { disposeTheme, getThemeState, setThemePreference } from '../src/theme';
+import { applyTheme, disposeTheme, getThemeState, setThemePreference } from '../src/theme';
 import type { PullStrategy, RepoSnapshot } from '../src/types';
 
 // The provider's polling/visibility effects touch window/document. Keep them
@@ -254,7 +254,9 @@ async function main(): Promise<void> {
   /* 7. GIT-99: the compact theme switcher is desktop-only, cycles the three
         preferences and updates <html data-theme> synchronously. */
   disposeTheme();
-  setThemePreference('system'); // no matchMedia in this fake window -> dark
+  // No matchMedia in this fake window -> the system fallback is dark. Paint it
+  // explicitly: re-selecting the current preference is now a no-op.
+  applyTheme('dark', fakeDocument as unknown as Document);
   const themeSupported = host.supportsThemeSwitcher;
   host.supportsThemeSwitcher = true;
   const themeButtonsOf = (r: TestRenderer.ReactTestRenderer): Button[] =>

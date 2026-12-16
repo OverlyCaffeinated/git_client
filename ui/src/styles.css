@@ -89,6 +89,7 @@
   --row-border: #232c38;
   --text-faint: #6e7681;
   --surface-2: #161b22;
+  --surface-3: #21262d;
   --bg-surface: #161b22;
   --bg-hover: rgba(255, 255, 255, 0.05);
   --skeleton: #30363d;
@@ -98,6 +99,7 @@
   --scrollbar-thumb: #2a3543;
   --scrollbar-thumb-hover: #3b4a5e;
   --topbar-bg: linear-gradient(180deg, #121922, #0e131a);
+  --empty-host-bg: #121a24;
   --tabbar-bg: #0a0e13;
   --accent-hover: #3d92e8;
   --app-mark-bg: linear-gradient(145deg, var(--accent-strong), #1d4f8a);
@@ -202,6 +204,11 @@
   --skeleton: var(--vscode-list-inactiveSelectionBackground, #30363d);
   --notice-bg: var(--vscode-textBlockQuote-background, rgba(88, 166, 255, 0.08));
   --surface-2: var(--vscode-editorWidget-background, #161b22);
+  --surface-3: var(--vscode-button-secondaryBackground, var(--bg-row));
+  /* Secondary chrome must follow the active VS Code theme: the :root defaults
+     are dark desktop values and would render Light+ text dark-on-dark. */
+  --bg-surface: var(--vscode-editorWidget-background, #161b22);
+  --bg-hover: var(--vscode-list-hoverBackground, rgba(255, 255, 255, 0.05));
   --row-selected-bg: color-mix(in srgb, var(--accent) 16%, transparent);
   --shadow: 0 16px 40px rgba(0, 0, 0, 0.28);
 
@@ -378,6 +385,7 @@
 
   /* Derived surfaces, chrome and focus/selection rings */
   --surface-2: #f6f8fa;
+  --surface-3: var(--bg-row);
   --bg-surface: #f6f8fa;
   --bg-hover: rgba(31, 35, 40, 0.05);
   --skeleton: #d8dee4;
@@ -385,6 +393,7 @@
   --scrollbar-thumb: #c1c9d2;
   --scrollbar-thumb-hover: #98a2ae;
   --topbar-bg: linear-gradient(180deg, #ffffff, #f6f8fa);
+  --empty-host-bg: #eaeef2;
   --tabbar-bg: #eaeef2;
   --accent-hover: #0550ae;
   --app-mark-bg: linear-gradient(145deg, var(--accent-strong), #0550ae);
@@ -1627,7 +1636,7 @@ body.is-resizing * {
   align-items: center;
   justify-content: center;
   min-height: 0;
-  background: radial-gradient(circle at 50% 40%, #121a24 0%, var(--bg) 65%);
+  background: radial-gradient(circle at 50% 40%, var(--empty-host-bg, #121a24) 0%, var(--bg) 65%);
 }
 .empty-state {
   max-width: 460px;
@@ -1794,7 +1803,7 @@ body.is-resizing * {
   padding: 8px 10px;
   border: 1px solid rgba(248, 81, 73, 0.5);
   border-radius: 6px;
-  color: #ff9b95;
+  color: var(--red-text, #ff9b95);
   font-size: 12px;
   line-height: 1.5;
 }
@@ -2143,7 +2152,7 @@ body.is-resizing * {
 .file-history-date { margin-left: auto; flex: 0 0 auto; font-family: var(--mono); }
 .file-history-rename {
   margin-left: 24px;
-  color: #79c0ff;
+  color: var(--accent, #79c0ff);
   font-family: var(--mono);
   font-size: 10px;
 }
@@ -2561,7 +2570,7 @@ body.is-resizing * {
   font-size: 12px;
   line-height: 1.4;
 }
-.rebase-banner--error { border: 1px solid rgba(248, 81, 73, 0.5); color: #ff9b95; }
+.rebase-banner--error { border: 1px solid rgba(248, 81, 73, 0.5); color: var(--red-text, #ff9b95); }
 .rebase-banner--confirm { border: 1px solid var(--amber); color: var(--amber); }
 .rebase-banner span { flex: 1 1 auto; }
 
@@ -2944,9 +2953,9 @@ body.is-resizing * {
   white-space: nowrap;
 }
 .diff-option-pill.is-active {
-  background: rgba(88, 166, 255, 0.18);
-  border-color: #58a6ff;
-  color: #79c0ff;
+  background: var(--accent-soft, rgba(88, 166, 255, 0.18));
+  border-color: var(--accent, #58a6ff);
+  color: var(--accent, #79c0ff);
 }
 .diff-option-pill:disabled { opacity: 0.45; cursor: not-allowed; }
 .diff-option-context {
@@ -2984,7 +2993,7 @@ body.is-resizing * {
   color: var(--text-muted, #8b949e);
 }
 .full-file-path { color: var(--text, #c9d1d9); }
-.full-file-truncated { color: #e3b341; }
+.full-file-truncated { color: var(--amber, #e3b341); }
 .full-file-code { margin: 0; padding: 6px 0; }
 .full-file-line { display: flex; min-height: 18px; line-height: 18px; }
 .full-file-line-number {

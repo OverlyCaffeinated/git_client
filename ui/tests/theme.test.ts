@@ -185,11 +185,11 @@ function main(): void {
     const unsubscribe = subscribeTheme((state) => seen.push(`${state.preference}:${state.resolved}`));
     initTheme();
     setThemePreference('light');
-    setThemePreference('light'); // no state change, but an explicit set still emits
+    setThemePreference('light'); // no-op re-selection does not emit
     setThemePreference('dark');
     unsubscribe();
     setThemePreference('system');
-    assert.deepEqual(seen, ['light:light', 'light:light', 'dark:dark']);
+    assert.deepEqual(seen, ['light:light', 'dark:dark']);
     disposeTheme();
   }
 
