@@ -1603,6 +1603,8 @@ body.is-resizing * {
 .modal-message strong { color: var(--text); font-family: var(--mono); }
 .modal-message ul { margin: 0 0 8px; padding-left: 18px; max-height: 120px; overflow: auto; }
 .modal-message li { margin: 0 0 2px; font-family: var(--mono); }
+/* GIT-96: long clone targets must wrap instead of stretching the dialog. */
+.clone-target-preview { display: block; font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
 /* GIT-85: warn when the squashed range may include already-pushed commits. */
 .squash-warning { color: var(--amber, #d29922); }
 

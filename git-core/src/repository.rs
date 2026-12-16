@@ -350,8 +350,30 @@ fn validate_clone_url(url: &str) -> Result<()> {
 
 /// Derive a destination folder name from the final path segment of a URL.
 fn derive_folder_name(url: &str) -> Result<String> {
+    let no_name = || {
+        GitError::new(
+            GitErrorKind::Other,
+            "Could not derive a folder name from the URL. Enter a destination folder name.",
+        )
+    };
     let without_query = url.split(['?', '#']).next().unwrap_or(url);
-    let trimmed = without_query.trim_end_matches('/');
+    let mut candidate = without_query;
+    if let Some((scheme, authority_and_path)) = without_query.split_once("://") {
+        // A scheme URL needs a path: without one the "last segment" would be
+        // the host (or embedded credentials), never a safe folder name.
+        let file_scheme = scheme.eq_ignore_ascii_case("file");
+        let first_separator = if file_scheme {
+            authority_and_path.find(['/', '\\'])
+        } else {
+            authority_and_path.find('/')
+        };
+        let Some(at) = first_separator else {
+            return Err(no_name());
+        };
+        candidate = &authority_and_path[at + 1..];
+    }
+    // Windows paths may end in a backslash (`C:\repos\origin.git\`).
+    let trimmed = candidate.trim_end_matches(['/', '\\']);
     let segment = trimmed
         .rsplit(['/', '\\'])
         .next()
@@ -366,22 +388,21 @@ fn derive_folder_name(url: &str) -> Result<String> {
         segment
     };
     if name.is_empty() {
-        return Err(GitError::new(
-            GitErrorKind::Other,
-            "Could not derive a folder name from the URL. Enter a destination folder name.",
-        ));
+        return Err(no_name());
     }
     Ok(name.to_string())
 }
 
 /// A destination must be exactly one safe path component: no separators, dot
-/// components, leading dash (an option to Git) or control characters.
+/// components, leading dash (an option to Git), colon (Windows drive-relative
+/// paths) or control characters.
 fn validate_folder_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name == "."
         || name == ".."
         || name.contains('/')
         || name.contains('\\')
+        || name.contains(':')
         || name.contains("..")
         || name.starts_with('-')
         || name.chars().any(char::is_control)
@@ -389,7 +410,7 @@ fn validate_folder_name(name: &str) -> Result<()> {
         return Err(GitError::new(
             GitErrorKind::Other,
             format!(
-                "Invalid destination folder name '{name}'. Use a single folder name without slashes, '..', a leading dash or control characters."
+                "Invalid destination folder name '{name}'. Use a single folder name without slashes, colons, '..', a leading dash or control characters."
             ),
         ));
     }
@@ -929,15 +950,33 @@ mod tests {
                 "URL must be rejected: {bad_url}"
             );
         }
-        for bad_name in ["-bad", "../escape", "a/b", "a\\b", "..", ".", "", "bad\0name"] {
+        for bad_name in [
+            "-bad", "../escape", "a/b", "a\\b", "C:drive", "..", ".", "", "bad\0name",
+        ] {
             assert!(
                 clone_repository(url, &parent, Some(bad_name.into())).is_err(),
                 "folder name must be rejected: {bad_name}"
             );
         }
-        assert!(
-            clone_repository("https://example.invalid/", &parent, None).is_err(),
-            "a URL with no path segment cannot derive a folder name"
+        // Assert the derivation failure directly: calling clone_repository here
+        // would spawn `git clone` and only fail after a slow DNS lookup.
+        for no_path in [
+            "https://example.invalid/",
+            "https://example.invalid",
+            "https://alice:secret@github.com/",
+        ] {
+            assert!(
+                derive_folder_name(no_path).is_err(),
+                "a scheme URL with no path segment cannot derive a folder name: {no_path}"
+            );
+        }
+        assert_eq!(
+            derive_folder_name("https://example.invalid/org/repo.git").expect("derive repo"),
+            "repo"
+        );
+        assert_eq!(
+            derive_folder_name("C:\\repos\\origin.git\\").expect("derive windows path"),
+            "origin"
         );
         assert!(!parent.join("escape").exists(), "no path escaped the parent");
         assert_eq!(

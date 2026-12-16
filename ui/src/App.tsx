@@ -356,6 +356,10 @@ export default function App() {
   // GIT-96: clone/init dialogs create a repository not in any tab yet.
   const [cloneDialogOpen, setCloneDialogOpen] = useState(false);
   const [initDialogOpen, setInitDialogOpen] = useState(false);
+  // Mirrors each dialog's in-flight flag so Escape cannot dismiss it mid-flight
+  // (the same pattern used for the squash dialog below).
+  const [cloneBusy, setCloneBusy] = useState(false);
+  const [initBusy, setInitBusy] = useState(false);
   // GIT-94: the command log console is closed by default so it adds no visual
   // clutter. Filters and fetched entries survive opening/closing the drawer.
   const [commandLogOpen, setCommandLogOpen] = useState(false);
@@ -1067,6 +1071,9 @@ export default function App() {
   /** Sensible clone parent / init location derived from the open repository. */
   const repoParentDir = useMemo(() => {
     if (!repoPath) return '';
+    // A Windows drive root (`C:\`) is already a usable parent directory;
+    // stripping its separator would leave the drive-relative `C:`.
+    if (/^[A-Za-z]:[\\/]$/.test(repoPath)) return repoPath;
     const stripped = repoPath.replace(/[\\/]+$/, '');
     const cut = Math.max(stripped.lastIndexOf('/'), stripped.lastIndexOf('\\'));
     return cut > 0 ? stripped.slice(0, cut) : '';
@@ -2462,9 +2469,9 @@ export default function App() {
     } else if (paletteOpen) {
       setPaletteOpen(false);
     } else if (cloneDialogOpen) {
-      setCloneDialogOpen(false);
+      if (!cloneBusy) setCloneDialogOpen(false);
     } else if (initDialogOpen) {
-      setInitDialogOpen(false);
+      if (!initBusy) setInitDialogOpen(false);
     } else if (upstreamDialog) {
       setUpstreamDialog(null);
     } else if (remoteManager) {
@@ -2532,7 +2539,9 @@ export default function App() {
     resolverPaths,
     paletteOpen,
     cloneDialogOpen,
+    cloneBusy,
     initDialogOpen,
+    initBusy,
     upstreamDialog,
     remoteManager,
     interactiveRebase,
@@ -3298,6 +3307,7 @@ export default function App() {
         <CloneRepoDialog
           open
           initialParentDir={repoParentDir}
+          onBusyChange={setCloneBusy}
           onDone={handleCloneDone}
           onCancel={() => setCloneDialogOpen(false)}
         />
@@ -3307,6 +3317,7 @@ export default function App() {
         <InitRepoDialog
           open
           initialTargetDir={repoParentDir}
+          onBusyChange={setInitBusy}
           onDone={handleInitDone}
           onCancel={() => setInitDialogOpen(false)}
         />

@@ -24,6 +24,8 @@ export interface CloneRepoDialogProps {
   initialParentDir?: string;
   /** Injectable command seam; defaults to `api.cloneRepository`. */
   clone?: CloneRepositoryFn;
+  /** Mirrors the in-flight flag so App can suppress Escape while cloning. */
+  onBusyChange?(busy: boolean): void;
   /** Called with the canonical path returned by the backend. */
   onDone(path: RepoPath): void;
   onCancel(): void;
@@ -33,15 +35,30 @@ export interface CloneRepoDialogProps {
  * Derive a folder name from the final path segment of a Git URL. Trailing
  * slashes, a `.git` suffix and scp-style `host:path` separators are handled;
  * query strings and fragments are ignored. Returns '' when none can be found.
+ *
+ * A `scheme://authority/path` URL must actually have a path: without one the
+ * last segment would be the host (or embedded credentials), which is never a
+ * safe folder name (e.g. `https://alice:secret@github.com/`).
  */
 export function deriveFolderName(url: string): string {
   const trimmed = url.trim();
   if (!trimmed) return '';
   const withoutQuery = trimmed.split(/[?#]/, 1)[0] ?? trimmed;
-  const noTrailingSlash = withoutQuery.replace(/[\\/]+$/, '');
+  let candidate = withoutQuery;
+  const schemeEnd = withoutQuery.indexOf('://');
+  if (schemeEnd >= 0) {
+    const scheme = withoutQuery.slice(0, schemeEnd).toLowerCase();
+    candidate = withoutQuery.slice(schemeEnd + 3);
+    // file:// URLs also accept backslash-separated Windows paths.
+    const separator = scheme === 'file' ? /[\\/]/ : /\//;
+    const firstSlash = candidate.search(separator);
+    if (firstSlash < 0) return '';
+    candidate = candidate.slice(firstSlash + 1);
+  }
+  const noTrailingSlash = candidate.replace(/[\\/]+$/, '');
   let segment = noTrailingSlash.split(/[\\/]/).filter(Boolean).pop() ?? '';
   // scp-style syntax (`git@host:repo.git`) has no path separator.
-  if (!noTrailingSlash.includes('/') && !noTrailingSlash.includes('\\')) {
+  if (!candidate.includes('/') && !candidate.includes('\\')) {
     const colon = noTrailingSlash.lastIndexOf(':');
     if (colon >= 0) segment = noTrailingSlash.slice(colon + 1);
   }
@@ -62,6 +79,7 @@ export function CloneRepoDialog({
   open,
   initialParentDir = '',
   clone = api.cloneRepository,
+  onBusyChange,
   onDone,
   onCancel,
 }: CloneRepoDialogProps) {
@@ -73,18 +91,29 @@ export function CloneRepoDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const urlRef = useRef<HTMLInputElement>(null);
+  // Refs keep the reset effect tied to `open` alone: editing the parent path
+  // while the dialog is open must not wipe the user's in-progress form, and a
+  // callback identity change must not re-run the reset.
+  const initialParentDirRef = useRef(initialParentDir);
+  initialParentDirRef.current = initialParentDir;
+  const onBusyChangeRef = useRef(onBusyChange);
+  onBusyChangeRef.current = onBusyChange;
 
   useEffect(() => {
     if (!open) return;
     setUrl('');
     setFolderName('');
     setFolderEdited(false);
-    setParentDir(initialParentDir);
+    setParentDir(initialParentDirRef.current);
     setBrowsing(false);
     setBusy(false);
     setError('');
     urlRef.current?.focus();
-  }, [open, initialParentDir]);
+    return () => {
+      // A dialog closed or unmounted mid-clone must leave App's busy flag clear.
+      onBusyChangeRef.current?.(false);
+    };
+  }, [open]);
 
   if (!open) return null;
 
@@ -100,7 +129,7 @@ export function CloneRepoDialog({
       const picked = await host.pickRepoDirectory('Choose parent directory');
       if (picked && picked.trim()) setParentDir(picked.trim());
     } catch (cause) {
-      setError(redactError(cause, 'Could not clone the repository.'));
+      setError(redactError(cause, 'Could not open the folder picker.'));
     } finally {
       setBrowsing(false);
     }
@@ -113,6 +142,7 @@ export function CloneRepoDialog({
     event.preventDefault();
     if (!canSubmit) return;
     setBusy(true);
+    onBusyChange?.(true);
     setError('');
     try {
       const path = await clone(url.trim(), parentDir.trim(), effectiveFolder || null);
@@ -120,6 +150,10 @@ export function CloneRepoDialog({
     } catch (cause) {
       setError(redactError(cause, 'Could not clone the repository.'));
       setBusy(false);
+    } finally {
+      // Success closes/unmounts the dialog (whose cleanup also clears this),
+      // but clearing here too keeps the flag correct for every exit path.
+      onBusyChange?.(false);
     }
   };
 

@@ -62,7 +62,7 @@ export function redactError(
   fallback = 'The operation could not be completed.',
 ): string {
   let text = fallback;
-  if (typeof error === 'string') {
+  if (typeof error === 'string' && error.trim()) {
     text = error;
   } else if (error && typeof error === 'object') {
     const err = error as { friendly?: unknown; message?: unknown; details?: unknown };

@@ -23,6 +23,8 @@ export interface InitRepoDialogProps {
   initialTargetDir?: string;
   /** Injectable command seam; defaults to `api.initRepository`. */
   init?: InitRepositoryFn;
+  /** Mirrors the in-flight flag so App can suppress Escape while initializing. */
+  onBusyChange?(busy: boolean): void;
   /** Called with the canonical path returned by the backend. */
   onDone(path: RepoPath): void;
   onCancel(): void;
@@ -34,6 +36,7 @@ export function InitRepoDialog({
   open,
   initialTargetDir = '',
   init = api.initRepository,
+  onBusyChange,
   onDone,
   onCancel,
 }: InitRepoDialogProps) {
@@ -43,16 +46,26 @@ export function InitRepoDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
+  // Keep the reset tied to `open` alone so changing the prefill while the
+  // dialog is open cannot discard the user's edits.
+  const initialTargetDirRef = useRef(initialTargetDir);
+  initialTargetDirRef.current = initialTargetDir;
+  const onBusyChangeRef = useRef(onBusyChange);
+  onBusyChangeRef.current = onBusyChange;
 
   useEffect(() => {
     if (!open) return;
-    setTargetDir(initialTargetDir);
+    setTargetDir(initialTargetDirRef.current);
     setBranch(DEFAULT_INIT_BRANCH);
     setBrowsing(false);
     setBusy(false);
     setError('');
     inputRef.current?.focus();
-  }, [open, initialTargetDir]);
+    return () => {
+      // Closing/unmounting mid-init must clear App's busy flag.
+      onBusyChangeRef.current?.(false);
+    };
+  }, [open]);
 
   if (!open) return null;
 
@@ -60,7 +73,7 @@ export function InitRepoDialog({
     setBrowsing(true);
     setError('');
     try {
-      const picked = await host.openDirectoryDialog('Choose folder to initialize');
+      const picked = await host.pickRepoDirectory('Choose folder to initialize');
       if (picked && picked.trim()) setTargetDir(picked.trim());
     } catch (cause) {
       setError(redactError(cause, 'Could not open the folder picker.'));
@@ -75,6 +88,7 @@ export function InitRepoDialog({
     event.preventDefault();
     if (!canSubmit) return;
     setBusy(true);
+    onBusyChange?.(true);
     setError('');
     try {
       const path = await init(targetDir.trim(), branch.trim() || null);
@@ -82,6 +96,10 @@ export function InitRepoDialog({
     } catch (cause) {
       setError(redactError(cause, 'Could not initialize the repository.'));
       setBusy(false);
+    } finally {
+      // Success unmounts the dialog (whose cleanup also clears this); clearing
+      // here too keeps the flag correct after a failed init as well.
+      onBusyChange?.(false);
     }
   };
 

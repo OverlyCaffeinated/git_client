@@ -63,6 +63,12 @@ async function main(): Promise<void> {
   assert.equal(deriveFolderName('git@github.com:org/my-repo.git'), 'my-repo');
   assert.equal(deriveFolderName('https://example.invalid/folder/'), 'folder');
   assert.equal(deriveFolderName('https://example.invalid/repo.git?tab=readme'), 'repo');
+  assert.equal(deriveFolderName('file:///C:/repos/my-repo.git/'), 'my-repo');
+  assert.equal(deriveFolderName('C:\\repos\\origin.git\\'), 'origin');
+  // A scheme URL with no path segment must not yield the host or credentials.
+  assert.equal(deriveFolderName('https://example.invalid/'), '');
+  assert.equal(deriveFolderName('https://example.invalid'), '');
+  assert.equal(deriveFolderName('https://alice:secret@github.com/'), '');
   assert.equal(deriveFolderName(''), '');
   assert.equal(previewPath('/tmp/projects/', 'my-repo'), '/tmp/projects/my-repo');
 
@@ -228,6 +234,76 @@ async function main(): Promise<void> {
     assert.deepEqual(initOpened, ['/tmp/projects/fresh']);
   } finally {
     act(() => renderer.unmount());
+  }
+
+  // --- Busy mirroring: App's Escape guard must see in-flight clone/init -----
+  const cloneBusySignals: boolean[] = [];
+  let finishClone!: (path: string) => void;
+  (host as unknown as {
+    invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown>;
+  }).invoke = () =>
+    new Promise<string>((resolve) => {
+      finishClone = resolve;
+    });
+  act(() => {
+    renderer = create(
+      <CloneRepoDialog
+        open
+        onBusyChange={(busy) => cloneBusySignals.push(busy)}
+        onDone={() => {}}
+        onCancel={() => {}}
+      />,
+    );
+  });
+  try {
+    change(renderer, 'Repository URL', 'https://example.invalid/repo.git');
+    change(renderer, 'Parent directory', '/tmp/projects');
+    submit(renderer);
+    assert.deepEqual(cloneBusySignals, [true], 'clone mirrors busy=true while in flight');
+    act(() => renderer.unmount());
+    assert.deepEqual(
+      cloneBusySignals,
+      [true, false],
+      'closing a dialog mid-clone clears the mirrored busy flag',
+    );
+  } finally {
+    await act(async () => {
+      finishClone('/tmp/projects/repo');
+    });
+  }
+
+  const initBusySignals: boolean[] = [];
+  let finishInit!: (path: string) => void;
+  act(() => {
+    renderer = create(
+      <InitRepoDialog
+        open
+        init={() =>
+          new Promise<string>((resolve) => {
+            finishInit = resolve;
+          })
+        }
+        onBusyChange={(busy) => initBusySignals.push(busy)}
+        onDone={() => {}}
+        onCancel={() => {}}
+      />,
+    );
+  });
+  try {
+    change(renderer, 'Folder to initialize', '/tmp/projects/fresh');
+    submit(renderer);
+    assert.deepEqual(initBusySignals, [true], 'init mirrors busy=true while in flight');
+    act(() => renderer.unmount());
+    assert.deepEqual(
+      initBusySignals,
+      [true, false],
+      'closing a dialog mid-init clears the mirrored busy flag',
+    );
+  } finally {
+    await act(async () => {
+      finishInit('/tmp/projects/fresh');
+    });
+    host.invoke = originalInvoke;
   }
 
   console.log('GIT-96 clone/init UI tests passed');
