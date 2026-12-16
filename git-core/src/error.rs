@@ -190,6 +190,17 @@ impl GitError {
                 GitErrorKind::Network,
                 "The current branch has no upstream branch. Push it with 'git push -u <remote> <branch>' or set an upstream before pulling.",
             )
+        } else if lower.contains("not possible to fast-forward")
+            || lower.contains("cannot fast-forward")
+            || lower.contains("can't fast-forward")
+        {
+            // GIT-91: `git pull --ff-only` refuses a diverged branch without
+            // creating a merge/rebase operation, so this is a clean failure
+            // with a next-step suggestion rather than a conflict.
+            (
+                GitErrorKind::GitCommand,
+                "The pull could not fast-forward because the branch has diverged. Choose Pull (Merge) or Pull (Rebase), then try again.",
+            )
         } else if lower.contains("non-fast-forward")
             || lower.contains("updates were rejected")
             || lower.contains("failed to push some refs")
@@ -416,6 +427,17 @@ mod tests {
         );
         assert_eq!(err.kind, GitErrorKind::Conflict);
         assert!(err.details.expect("details").contains("CONFLICT"));
+    }
+
+    /// GIT-91: a refused fast-forward is a clean, actionable failure and never
+    /// leaves merge/rebase state behind, so it must not be a conflict.
+    #[test]
+    fn refused_fast_forward_is_an_actionable_non_conflict_error() {
+        let err = failure("fatal: Not possible to fast-forward, aborting.");
+        assert_eq!(err.kind, GitErrorKind::GitCommand);
+        assert!(err.message.contains("fast-forward"), "{}", err.message);
+        assert!(err.message.contains("Merge"), "{}", err.message);
+        assert!(!err.message.to_lowercase().contains("conflict"));
     }
 
     #[test]

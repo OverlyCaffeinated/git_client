@@ -24,12 +24,29 @@ const VIEW_TYPE = 'overlyCaffeinatedGit.client';
 const VIEW_TITLE = 'Overly Caffeinated Git';
 /** Settings namespace contributed in package.json (GIT-65). */
 const CONFIG_SECTION = 'overlyCaffeinatedGit';
+/** GIT-91: the pull strategy setting lives in its own contributed namespace. */
+const PULL_CONFIG_SECTION = 'gitClient';
+
+export type PullStrategySetting = 'default' | 'merge' | 'rebase' | 'ff-only';
+const PULL_STRATEGIES: readonly PullStrategySetting[] = [
+  'default',
+  'merge',
+  'rebase',
+  'ff-only',
+];
+
+function pullStrategy(value: unknown): PullStrategySetting {
+  return typeof value === 'string' && PULL_STRATEGIES.includes(value as PullStrategySetting)
+    ? (value as PullStrategySetting)
+    : 'default';
+}
 
 /** The exact config shape the shared UI consumes. */
 export interface ExtensionConfig {
   pageSize: number;
   pollIntervalSeconds: number;
   defaultHistoryScope: 'currentBranch' | 'allBranches';
+  defaultPullStrategy: PullStrategySetting;
 }
 
 function clampSetting(value: unknown, fallback: number, min: number, max: number): number {
@@ -41,11 +58,18 @@ function clampSetting(value: unknown, fallback: number, min: number, max: number
 /** Read and validate VS Code settings, mirroring the manifest bounds. */
 export function readConfiguration(): ExtensionConfig {
   const settings = vscode.workspace.getConfiguration(CONFIG_SECTION);
+  const pullSettings = vscode.workspace.getConfiguration(PULL_CONFIG_SECTION);
   const scope = settings.get<string>('defaultHistoryScope');
   return {
     pageSize: clampSetting(settings.get<number>('pageSize'), 1000, 100, 5000),
     pollIntervalSeconds: clampSetting(settings.get<number>('pollIntervalSeconds'), 5, 0, 300),
     defaultHistoryScope: scope === 'allBranches' ? 'allBranches' : 'currentBranch',
+    // The gitClient setting is authoritative; the extension-local key is a
+    // compatibility fallback for older workspaces.
+    defaultPullStrategy: pullStrategy(
+      pullSettings.get<string>('defaultPullStrategy') ??
+        settings.get<string>('defaultPullStrategy'),
+    ),
   };
 }
 
@@ -160,7 +184,12 @@ export class GitClientPanel {
     // Setting changes are pushed live; the UI does not need a reload.
     vscode.workspace.onDidChangeConfiguration(
       (event) => {
-        if (event.affectsConfiguration(CONFIG_SECTION)) this.sendConfig();
+        if (
+          event.affectsConfiguration(CONFIG_SECTION) ||
+          event.affectsConfiguration(PULL_CONFIG_SECTION)
+        ) {
+          this.sendConfig();
+        }
       },
       undefined,
       this.disposables,

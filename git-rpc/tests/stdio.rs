@@ -1099,6 +1099,71 @@ fn create_tag_lightweight_and_annotated_over_stdio() {
 }
 
 #[test]
+fn delete_tag_and_get_tag_details_over_stdio() {
+    let repo = TempRepo::new();
+    let mut client = RpcClient::spawn();
+    let path = repo.path();
+    let hash = commit_with_message(&repo, "a.txt", "base");
+
+    assert_eq!(
+        assert_ok(&client.send(
+            "create_tag",
+            json!({ "path": path, "name": "v-light", "target": hash, "message": Value::Null }),
+        )),
+        Value::Null
+    );
+    assert_eq!(
+        assert_ok(&client.send(
+            "create_tag",
+            json!({
+                "path": path,
+                "name": "v-ann",
+                "target": hash,
+                "message": "release one\n\nsecond line",
+            }),
+        )),
+        Value::Null
+    );
+
+    let light = assert_ok(&client.send(
+        "get_tag_details",
+        json!({ "path": path, "name": "v-light" }),
+    ));
+    assert_eq!(light["name"], "v-light");
+    assert_eq!(light["targetOid"], hash);
+    assert_eq!(light["isAnnotated"], false);
+    assert!(light["taggerName"].is_null());
+    assert!(light["message"].is_null());
+
+    let ann = assert_ok(&client.send(
+        "get_tag_details",
+        json!({ "path": path, "name": "v-ann" }),
+    ));
+    assert_eq!(ann["targetOid"], hash);
+    assert_eq!(ann["isAnnotated"], true);
+    assert_eq!(ann["taggerName"], "RPC Test");
+    assert_eq!(ann["taggerEmail"], "rpc@example.com");
+    assert!(ann["taggerDate"].as_str().unwrap().contains('T'));
+    assert!(ann["message"].as_str().unwrap().contains("second line"));
+
+    // Local delete: the tag disappears from the snapshot and details now fail.
+    assert_eq!(
+        assert_ok(&client.send("delete_tag", json!({ "path": path, "name": "v-light" }))),
+        Value::Null
+    );
+    let missing = client.send("get_tag_details", json!({ "path": path, "name": "v-light" }));
+    assert_eq!(missing["ok"], false);
+    assert_eq!(missing["error"]["kind"], "branchNotFound");
+    let bad = client.send("delete_tag", json!({ "path": path, "name": "-bad" }));
+    assert_eq!(bad["ok"], false);
+    assert_eq!(bad["error"]["kind"], "other");
+    let snapshot = assert_ok(&client.send("get_snapshot", json!({ "path": path })));
+    let tags = snapshot["tags"].as_array().expect("tags array");
+    assert_eq!(tags.len(), 1);
+    assert_eq!(tags[0]["name"], "v-ann");
+}
+
+#[test]
 fn cherry_pick_applies_and_reports_conflicts_over_stdio() {
     let repo = TempRepo::new();
     let mut client = RpcClient::spawn();

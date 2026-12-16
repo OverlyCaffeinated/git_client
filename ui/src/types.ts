@@ -98,6 +98,13 @@ export type HistoryScope = 'currentBranch' | 'allRefs';
 /** `git reset` mode for `resetBranch` (GIT-74); mirrors `git_core::ResetMode`. */
 export type ResetMode = 'soft' | 'mixed' | 'hard';
 
+/**
+ * GIT-91: wire values of `git_core::PullStrategy` (serde kebab-case). `default`
+ * honours the repository/global `pull.*` config; the other three map to
+ * `--no-rebase`, `--rebase` and `--ff-only` respectively.
+ */
+export type PullStrategy = 'default' | 'merge' | 'rebase' | 'ff-only';
+
 /** Options for one page of history. Omitted/null fields use defaults. */
 export interface HistoryOptions {
   /** Default 1000, clamped to 1..=5000. */
@@ -188,6 +195,18 @@ export interface TagInfo {
   name: string;
   targetHash: string;
   annotated: boolean;
+}
+
+/** GIT-92: full details for one tag. Tagger/message are null for lightweight
+ * tags; annotated tags carry the complete multi-line body. */
+export interface TagDetails {
+  name: string;
+  targetOid: string;
+  isAnnotated: boolean;
+  taggerName: string | null;
+  taggerEmail: string | null;
+  taggerDate: string | null;
+  message: string | null;
 }
 
 export interface FileChange {

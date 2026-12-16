@@ -26,6 +26,7 @@ const read = (relative) => readFileSync(join(root, relative), 'utf8');
 const sources = {
   ui: read('ui/src/api.ts'),
   blame: read('git-core/src/blame.rs'),
+  remotes: read('git-core/src/remotes.rs'),
   tauri: read('src-tauri/src/commands.rs'),
   lib: read('src-tauri/src/lib.rs'),
   rpc: read('git-rpc/src/main.rs'),
@@ -292,6 +293,9 @@ for (const [method, key] of [
   ['create_tag', 'name'],
   ['create_tag', 'target'],
   ['create_tag', 'message'],
+  // GIT-92: local tag management/inspection take a flat camelCase name.
+  ['delete_tag', 'name'],
+  ['get_tag_details', 'name'],
   ['cherry_pick', 'hash'],
   ['revert_commit', 'hash'],
   ['reset_branch', 'hash'],
@@ -397,6 +401,101 @@ for (const method of [
   ) {
     fail(`${method}: git-rpc arm must use blocking_with_clean (GIT-77)`);
   }
+}
+
+// GIT-91: pull strategy is a flat, strictly deserialized enum parameter on all
+// three surfaces. A conflicting pull must refresh WatcherState with the
+// conflict-safe helper in BOTH hosts so the operation banner appears at once.
+{
+  const method = 'pull_remote';
+  const key = 'strategy';
+  if (!ui.get(method)?.params.has(key)) fail(`${method}: UI does not send camelCase key '${key}' (GIT-91)`);
+  if (!tauri.get(method)?.has(key)) fail(`${method}: Tauri does not accept camelCase key '${key}' (GIT-91)`);
+  if (!rpc.get(method)?.has(key)) fail(`${method}: git-rpc does not read camelCase key '${key}' (GIT-91)`);
+
+  const tauriPos = sources.tauri.indexOf('pub async fn pull_remote(');
+  if (
+    tauriPos === -1 ||
+    !/blocking_with_clean_result\(/.test(sources.tauri.slice(tauriPos, tauriPos + 900)) ||
+    !/Option<PullStrategy>/.test(sources.tauri.slice(tauriPos, tauriPos + 300))
+  ) {
+    fail('pull_remote: Tauri command must take Option<PullStrategy> and use blocking_with_clean_result (GIT-91)');
+  }
+  const rpcPos = sources.rpc.indexOf('"pull_remote" =>');
+  if (
+    rpcPos === -1 ||
+    !/blocking_with_clean_result\(/.test(sources.rpc.slice(rpcPos, rpcPos + 900)) ||
+    !/param_opt_value::<PullStrategy>\(\s*params\s*,\s*"strategy"/.test(
+      sources.rpc.slice(rpcPos, rpcPos + 900),
+    )
+  ) {
+    fail('pull_remote: git-rpc arm must strictly read strategy and use blocking_with_clean_result (GIT-91)');
+  }
+
+  const pullStrategyTs = sources.types.match(/export type PullStrategy = [^;]+;/)?.[0] ?? '';
+  for (const variant of ['default', 'merge', 'rebase', 'ff-only']) {
+    if (!pullStrategyTs.includes(`'${variant}'`)) {
+      fail(`PullStrategy (ui/src/types.ts) is missing wire value '${variant}' (GIT-91)`);
+    }
+  }
+  const pullStrategyRs = block(sources.remotes, 'pub enum PullStrategy {');
+  for (const variant of ['Default', 'Merge', 'Rebase', 'FfOnly']) {
+    if (!new RegExp(`^\\s*${variant}\\b`, 'm').test(pullStrategyRs)) {
+      fail(`PullStrategy (git-core/src/remotes.rs) is missing variant '${variant}' (GIT-91)`);
+    }
+  }
+  if (!/#\[serde\(rename_all = "kebab-case"\)\]\s*\n\s*pub enum PullStrategy \{/.test(sources.remotes)) {
+    fail('PullStrategy (git-core/src/remotes.rs) must use #[serde(rename_all = "kebab-case")] (GIT-91)');
+  }
+  if (!/GIT-91/.test(sources.doc) || !/gitClient\.defaultPullStrategy/.test(sources.doc)) {
+    fail('docs/CONTRACT.md must document the GIT-91 pull strategy selector and VS Code setting');
+  }
+}
+
+// GIT-92: deleting a local tag mutates refs, so BOTH hosts must refresh the
+// watcher through blocking_with_clean. Reading details stays read-only.
+{
+  const tauriPos = sources.tauri.indexOf('pub async fn delete_tag(');
+  if (
+    tauriPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.tauri.slice(tauriPos, tauriPos + 900))
+  ) {
+    fail('delete_tag: Tauri command must use blocking_with_clean (GIT-92)');
+  }
+  const rpcPos = sources.rpc.indexOf('"delete_tag" =>');
+  if (
+    rpcPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.rpc.slice(rpcPos, rpcPos + 900))
+  ) {
+    fail('delete_tag: git-rpc arm must use blocking_with_clean (GIT-92)');
+  }
+}
+
+requireFields(
+  sources.types,
+  'export interface TagDetails {',
+  ['name', 'targetOid', 'isAnnotated', 'taggerName', 'taggerEmail', 'taggerDate', 'message'],
+  'TagDetails (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct TagDetails {',
+  [
+    'pub name',
+    'pub target_oid',
+    'pub is_annotated',
+    'pub tagger_name',
+    'pub tagger_email',
+    'pub tagger_date',
+    'pub message',
+  ],
+  'TagDetails (git-core/src/model.rs)',
+);
+if (!hasCamelCaseSerde(sources.model, 'TagDetails')) {
+  fail('TagDetails (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]');
+}
+if (!/Tag management & annotated tag details \(GIT-92\)/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document the GIT-92 tag details contract');
 }
 
 // GIT-84: applying an interactive rebase can stop at a conflict or `edit`, so

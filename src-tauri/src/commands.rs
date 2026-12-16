@@ -13,8 +13,9 @@ use git_core::{
     root_and_fingerprint, BlameResult, BranchDeleteInfo, BranchOptions, CommitOptions,
     CommitSummary, ConflictFileContent, ConflictResolution, CreateWorktreeOptions, DiffOptions,
     FileBlobContent, FileDiff, FileDiffSummary, FileHistoryPage, GitError, GitErrorKind, GitRepo,
-    HistoryOptions, HistoryPage, OperationOutcome, PatchTarget, PushOptions, RebasePlanEntry,
-    RebaseTodo, RepoSnapshot, RepoValidation, RepoWatcher, ResetMode, Result, SnapshotOptions,
+    HistoryOptions, HistoryPage, OperationOutcome, PatchTarget, PullStrategy, PushOptions,
+    RebasePlanEntry, RebaseTodo, RepoSnapshot, RepoValidation, RepoWatcher, ResetMode, Result,
+    SnapshotOptions, TagDetails,
     WatcherState, WorkingTreeStatus,
 };
 
@@ -435,6 +436,29 @@ pub async fn create_tag(
     .await
 }
 
+/// GIT-92: delete one local tag. Like every ref mutation it refreshes
+/// `WatcherState` on the blocking pool; remote tags are never touched here.
+#[tauri::command]
+pub async fn delete_tag(
+    path: String,
+    name: String,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.delete_tag(&name)?;
+        Ok((r.root().to_path_buf(), ()))
+    })
+    .await
+}
+
+/// GIT-92: tag inspection is read-only, so it takes the plain blocking pool
+/// with no watcher baseline change.
+#[tauri::command]
+pub async fn get_tag_details(path: String, name: String) -> Result<TagDetails> {
+    blocking(move || GitRepo::open(&path)?.get_tag_details(&name)).await
+}
+
 #[tauri::command]
 pub async fn rebase_branch(path: String, onto: String, state: State<'_, WatcherState>) -> Result<()> {
     blocking_with_clean_result(&state, move || {
@@ -784,12 +808,21 @@ pub async fn fetch_remote(path: String, state: State<'_, WatcherState>) -> Resul
     .await
 }
 
+/// GIT-91: pull with an explicit (strictly deserialized) strategy. The conflict
+/// result is captured by `blocking_with_clean_result` so the watcher baseline is
+/// refreshed even when the merge/rebase stops mid-conflict; the UI then refreshes
+/// once and shows the existing Continue/Abort operation banner.
 #[tauri::command]
-pub async fn pull_remote(path: String, state: State<'_, WatcherState>) -> Result<()> {
-    blocking_with_clean(&state, move || {
-        let r = repo(&path)?;
-        r.pull()?;
-        Ok((r.root().to_path_buf(), ()))
+pub async fn pull_remote(
+    path: String,
+    strategy: Option<PullStrategy>,
+    state: State<'_, WatcherState>,
+) -> Result<OperationOutcome> {
+    blocking_with_clean_result(&state, move || {
+        let repo = repo(&path)?;
+        let root = repo.root().to_path_buf();
+        let result = repo.pull_with_strategy(strategy);
+        Ok((root, result))
     })
     .await
 }

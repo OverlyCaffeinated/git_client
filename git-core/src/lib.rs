@@ -34,7 +34,11 @@ pub use error::{GitError, GitErrorKind, Result};
 pub use history::{get_file_diff_at_commit, get_file_history};
 pub use model::*;
 // GIT-89: push options travel through both hosts as a camelCase JSON object.
-pub use remotes::PushOptions;
+// GIT-91: the pull strategy is a command parameter on both hosts, not a model.
+pub use remotes::{pull_repo, PullStrategy, PushOptions};
+// GIT-92: `TagDetails` is a camelCase model in `model.rs` (covered by the
+// glob above); the `GitRepo::delete_tag` / `GitRepo::get_tag_details` methods
+// live beside `create_tag` in `commit.rs` and are exposed by `pub mod commit`.
 pub use watcher::{root_and_fingerprint, RepoWatcher, WatcherState};
 
 use std::path::PathBuf;

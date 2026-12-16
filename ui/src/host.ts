@@ -24,6 +24,8 @@ export interface HostConfig {
   pollIntervalSeconds?: number;
   /** VS Code setting value: 'currentBranch' | 'allBranches'. */
   defaultHistoryScope?: string;
+  /** GIT-91: VS Code `gitClient.defaultPullStrategy` pushed into the webview. */
+  defaultPullStrategy?: string;
 }
 
 /**

@@ -20,6 +20,7 @@ import type {
   GraphLayout,
   GraphRow,
   OperationOutcome,
+  PullStrategy,
   RepoSnapshot,
   ResetMode,
   ToastAction,
@@ -70,6 +71,7 @@ import { WorktreeCreateDialog } from './components/WorktreeCreateDialog';
 import { StashDialog } from './components/StashDialog';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { TagDialog } from './components/TagDialog';
+import { DeleteTagDialog, performTagDelete } from './components/tagDelete';
 import { ResetDialog } from './components/ResetDialog';
 import { SquashCommitsDialog } from './components/SquashCommitsDialog';
 import { squashRange } from './components/commitMenu';
@@ -124,6 +126,21 @@ function errorDetails(error: unknown): string | undefined {
 function isConflictError(error: unknown): boolean {
   const kind = asError(error).kind;
   return typeof kind === 'string' && kind.toLowerCase() === 'conflict';
+}
+
+/** GIT-91: a pull reports conflicts as a normal, tagged OperationOutcome. */
+function asOperationOutcome(value: unknown): OperationOutcome | null {
+  if (!value || typeof value !== 'object') return null;
+  const outcome = value as Partial<OperationOutcome>;
+  if (
+    (outcome.type === 'completed' ||
+      outcome.type === 'stoppedForEdit' ||
+      outcome.type === 'conflicts') &&
+    typeof outcome.message === 'string'
+  ) {
+    return outcome as OperationOutcome;
+  }
+  return null;
 }
 
 /** Staging commands return only WorkingTreeStatus (GIT-63). */
@@ -278,6 +295,7 @@ export default function App() {
     hasMoreCommits,
     loadingMore,
     loadMore,
+    config,
     searchFilter,
     setSearchFilter,
     clearSearchFilter,
@@ -359,6 +377,11 @@ export default function App() {
   // GIT-74: commit-menu dialogs carry only the target hash; mutations capture
   // the originating tab/path before the async call.
   const [tagDialogHash, setTagDialogHash] = useState<string | null>(null);
+  // GIT-92: the tag inspected in the Inspector and the tag awaiting a delete
+  // confirmation are separate: inspecting a tag never opens a dialog.
+  const [selectedTagName, setSelectedTagName] = useState<string | null>(null);
+  const [tagNavKey, setTagNavKey] = useState(0);
+  const [tagDeleteName, setTagDeleteName] = useState<string | null>(null);
   const [checkoutCommitHash, setCheckoutCommitHash] = useState<string | null>(null);
   const [resetDialogHash, setResetDialogHash] = useState<string | null>(null);
   // GIT-84: capture both path and base so a tab switch cannot retarget the
@@ -679,6 +702,8 @@ export default function App() {
     setRemoveDialog(null);
     removeRequestRef.current += 1;
     setTagDialogHash(null);
+    setSelectedTagName(null);
+    setTagDeleteName(null);
     setCheckoutCommitHash(null);
     setResetDialogHash(null);
     setSquashOldestOid(null);
@@ -1057,6 +1082,21 @@ export default function App() {
     (hash: string) => {
       selectCommit(hash);
       setRightTab('inspector');
+      // A plain commit selection must not keep a tag card from a previous
+      // selection pinned in the Inspector (GIT-92 review).
+      setSelectedTagName(null);
+    },
+    [selectCommit],
+  );
+
+  /** GIT-92: a Sidebar tag click jumps to its commit (Timeline scrolls to the
+   * selection) and tells the Inspector which tag's details to expand. */
+  const handleSelectTag = useCallback(
+    (name: string, hash: string) => {
+      selectCommit(hash);
+      setRightTab('inspector');
+      setSelectedTagName(name);
+      setTagNavKey((key) => key + 1);
     },
     [selectCommit],
   );
@@ -1322,11 +1362,22 @@ export default function App() {
       setSyncingTabs((prev) => ({ ...prev, [originTabId]: operation }));
       try {
         const result = await call(originPath);
+        const outcome = asOperationOutcome(result);
         const snap = snapshotFrom(result);
         if (snap) applySnapshot(originTabId, snap, originPath);
-        else await refreshTab(originTabId); // one scoped refresh only
-        pushToast('success', success);
+        // GIT-91: a conflicted pull returns an OperationOutcome, so this one
+        // scoped refresh also loads RepoSnapshot.operation and shows the
+        // Continue/Abort banner with the conflicted files immediately.
+        else await refreshTab(originTabId);
+        if (outcome && outcome.type !== 'completed') {
+          pushToast('warning', outcome.message);
+        } else {
+          // Completed pulls carry the strategy confirmation from the backend.
+          pushToast('success', outcome?.message ?? success);
+        }
       } catch (error) {
+        // A host that still rejects with a conflict error must refresh too.
+        if (isConflictError(error)) await refreshTab(originTabId);
         const message = errorMessage(error);
         const details = errorDetails(error);
         pushToast('error', message, details, errorAction?.(message, details));
@@ -1342,9 +1393,17 @@ export default function App() {
     void runSync('fetch', api.fetchRemote, 'Fetched remote changes.');
   }, [runSync]);
 
-  const handlePull = useCallback(() => {
-    void runSync('pull', api.pullRemote, 'Pulled latest changes.');
-  }, [runSync]);
+  /** The primary button and palette use the persisted default; menu items override. */
+  const handlePull = useCallback(
+    (strategy?: PullStrategy) => {
+      void runSync(
+        'pull',
+        (path) => api.pullRemote(path, strategy ?? config.defaultPullStrategy),
+        'Pulled latest changes.',
+      );
+    },
+    [runSync, config.defaultPullStrategy],
+  );
 
   const handlePush = useCallback(() => {
     // A rewritten remote branch is the one case where offering a safer retry
@@ -1506,6 +1565,22 @@ export default function App() {
     },
     [tagDialogHash, repoPath, runMutation],
   );
+
+  /** GIT-92: only a confirmed dialog reaches the local delete command. One
+   * scoped refresh follows through runMutation; remotes are never touched. */
+  const handleDeleteTagConfirm = useCallback(() => {
+    const name = tagDeleteName;
+    setTagDeleteName(null);
+    if (!name || !repoPath) return;
+    if (selectedTagName === name) {
+      setSelectedTagName(null);
+      setTagNavKey((key) => key + 1); // clear any open card for the deleted tag
+    }
+    void runMutation(
+      (path) => performTagDelete(path, name, api.deleteTag),
+      `Deleted tag ${name}.`,
+    );
+  }, [tagDeleteName, repoPath, selectedTagName, runMutation]);
 
   const handleCheckoutCommitConfirm = useCallback(() => {
     const hash = checkoutCommitHash;
@@ -1952,6 +2027,9 @@ export default function App() {
         case 'pull':
           handlePull();
           break;
+        case 'pullWithStrategy':
+          handlePull(action.strategy);
+          break;
         case 'push':
           handlePush();
           break;
@@ -2085,6 +2163,8 @@ export default function App() {
       setCheckoutCommitHash(null);
     } else if (discardDialog) {
       setDiscardDialog(null);
+    } else if (tagDeleteName) {
+      setTagDeleteName(null);
     } else if (deleteDialog) {
       setDeleteDialog(null);
     } else if (forcePushOpen) {
@@ -2127,6 +2207,7 @@ export default function App() {
     fullDiff,
     closeFullDiff,
     discardDialog,
+    tagDeleteName,
     deleteDialog,
     forcePushOpen,
     pushTagsOpen,
@@ -2165,6 +2246,7 @@ export default function App() {
     forcePushOpen ||
     pushTagsOpen ||
     tagRemoteDialog !== null ||
+    tagDeleteName !== null ||
     discardDialog !== null ||
     renameDialog !== null ||
     mergeDialog !== null ||
@@ -2369,6 +2451,8 @@ export default function App() {
               snapshot={snapshot}
               selectedHash={selectedHash}
               onSelect={handleSelect}
+              onSelectTag={handleSelectTag}
+              onDeleteTag={setTagDeleteName}
               onCheckout={handleCheckout}
               onNewBranch={handleNewBranch}
               onDelete={handleDelete}
@@ -2490,6 +2574,9 @@ export default function App() {
                   snapshot={snapshot}
                   hash={selectedHash}
                   onSelect={handleSelect}
+                  selectedTagName={selectedTagName}
+                  tagNavKey={tagNavKey}
+                  onDeleteTag={setTagDeleteName}
                   onExpandDiff={openCommitDiff}
                   onFileHistory={openFileHistory}
                   onBlame={openBlame}
@@ -2803,6 +2890,15 @@ export default function App() {
           targetHash={tagDialogHash}
           onConfirm={handleCreateTag}
           onCancel={() => setTagDialogHash(null)}
+        />
+      )}
+
+      {tagDeleteName && (
+        <DeleteTagDialog
+          open
+          name={tagDeleteName}
+          onConfirm={handleDeleteTagConfirm}
+          onCancel={() => setTagDeleteName(null)}
         />
       )}
 

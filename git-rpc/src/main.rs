@@ -24,7 +24,8 @@ use serde_json::Value;
 
 use git_core::{
     root_and_fingerprint, BranchOptions, CommitOptions, ConflictResolution, CreateWorktreeOptions,
-    DiffOptions, GitError, GitErrorKind, GitRepo, HistoryOptions, PatchTarget, PushOptions,
+    DiffOptions, GitError, GitErrorKind, GitRepo, HistoryOptions, PatchTarget, PullStrategy,
+    PushOptions,
     RebasePlanEntry, RepoWatcher, ResetMode, Result, SnapshotOptions, WatcherState,
 };
 
@@ -745,6 +746,23 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             })?;
             to_value(())
         }
+        /* GIT-92: deleting a local tag refreshes WatcherState just like the
+         * other ref mutations; reading its details is a plain lookup. */
+        "delete_tag" => {
+            let path = param_string(params, "path")?;
+            let name = param_string(params, "name")?;
+            blocking_with_clean(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                repo.delete_tag(&name)?;
+                Ok((repo.root().to_path_buf(), ()))
+            })?;
+            to_value(())
+        }
+        "get_tag_details" => {
+            let path = param_string(params, "path")?;
+            let name = param_string(params, "name")?;
+            to_value(GitRepo::open(&path)?.get_tag_details(&name)?)
+        }
         "cherry_pick" => {
             let path = param_string(params, "path")?;
             let hash = param_string(params, "hash")?;
@@ -799,18 +817,28 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             })?;
             to_value(oid)
         }
-        "fetch_remote" | "pull_remote" => {
+        "fetch_remote" => {
             let path = param_string(params, "path")?;
             blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
-                if method == "fetch_remote" {
-                    repo.fetch()?;
-                } else {
-                    repo.pull()?;
-                }
+                repo.fetch()?;
                 Ok((repo.root().to_path_buf(), ()))
             })?;
             to_value(())
+        }
+        // GIT-91: `strategy` is a strict four-value enum (absent/null = default),
+        // never a free-form git flag. A conflict is a normal OperationOutcome,
+        // but the watcher baseline still has to be refreshed while git is in a
+        // merge/rebase state so the next poll does not report a false change.
+        "pull_remote" => {
+            let path = param_string(params, "path")?;
+            let strategy = param_opt_value::<PullStrategy>(params, "strategy")?;
+            let outcome = blocking_with_clean_result(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let root = repo.root().to_path_buf();
+                Ok((root, repo.pull_with_strategy(strategy)))
+            })?;
+            to_value(outcome)
         }
         // GIT-89: options are optional so a caller that only sends `path` keeps
         // the historical fast-forward push behaviour. Force always means lease.
