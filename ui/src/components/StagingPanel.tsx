@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { CSSProperties } from 'react';
+import { addToGitignore } from '../api';
 import type { FileChange, RepoSnapshot } from '../types';
+import { gitignoreRuleChoices, type GitignoreRuleChoice } from './gitignorePatterns';
 
 export interface StagingPanelProps {
   snapshot: RepoSnapshot;
@@ -11,6 +13,12 @@ export interface StagingPanelProps {
   onDiscardAll(): void;
   onStageAll(): void;
   onUnstageAll(): void;
+  /** GIT-97: refresh the snapshot after an ignore rule is appended. */
+  onRefresh(): void;
+  /** GIT-97: show the subtle success toast for an ignore action. */
+  onNotice(message: string): void;
+  /** GIT-97: surface a failed ignore action through the app's error toast. */
+  onIgnoreError?(message: string, details?: string): void;
   /** Open the create-stash dialog (GIT-72); enabled only with local changes. */
   onStash(): void;
   /** `oldPath` lets the caller fetch a staged rename with both pathspecs. */
@@ -123,6 +131,7 @@ const styles: Record<string, CSSProperties> = {
     gap: 8,
     padding: '6px 10px',
     borderBottom: '1px solid var(--border-subtle, rgba(127,127,127,0.14))',
+    position: 'relative',
   },
   checkbox: {
     width: 14,
@@ -237,6 +246,32 @@ const styles: Record<string, CSSProperties> = {
     flex: '0 0 auto',
     fontSize: 13,
   },
+  ignoreMenu: {
+    position: 'absolute',
+    top: '100%',
+    right: 8,
+    zIndex: 20,
+    display: 'flex',
+    flexDirection: 'column',
+    minWidth: 200,
+    padding: 4,
+    borderRadius: 6,
+    border: '1px solid var(--border, #e5e7eb)',
+    background: 'var(--panel, #fff)',
+    boxShadow: '0 6px 18px rgba(0,0,0,0.18)',
+  },
+  ignoreMenuItem: {
+    padding: '6px 8px',
+    border: 0,
+    borderRadius: 4,
+    background: 'transparent',
+    color: 'inherit',
+    font: 'inherit',
+    fontSize: 12,
+    textAlign: 'left',
+    cursor: 'pointer',
+    whiteSpace: 'nowrap',
+  },
 };
 
 interface FileRowProps {
@@ -252,6 +287,11 @@ interface FileRowProps {
   onUseTheirs(): void;
   onFileHistory?(): void;
   onBlame?(): void;
+  /** GIT-97: set for untracked rows that offer the "Ignore…" menu. */
+  ignoreChoices?: GitignoreRuleChoice[];
+  ignoreMenuOpen: boolean;
+  onToggleIgnoreMenu(): void;
+  onIgnore(pattern: string): void;
 }
 
 function FileRow({
@@ -267,16 +307,32 @@ function FileRow({
   onUseTheirs,
   onFileHistory,
   onBlame,
+  ignoreChoices,
+  ignoreMenuOpen,
+  onToggleIgnoreMenu,
+  onIgnore,
 }: FileRowProps) {
   const actionLabel = staged ? 'Unstage' : 'Stage';
   // `--untracked-files=normal` reports a whole untracked directory as `dir/`.
   const isFolder = change.path.endsWith('/');
   const isUntracked = change.status === 'untracked' || isFolder;
+  const canIgnore = !staged && isUntracked && !!ignoreChoices;
   const discardLabel = `${isUntracked ? 'Delete' : 'Discard'} ${change.path}`;
   // An untracked file has never been committed, so its history is always empty.
   const canHistory = !isUntracked && !!onFileHistory;
   return (
-    <div style={styles.row} className="staging-row">
+    <div
+      style={styles.row}
+      className="staging-row"
+      onContextMenu={
+        canIgnore
+          ? (event) => {
+              event.preventDefault();
+              onToggleIgnoreMenu();
+            }
+          : undefined
+      }
+    >
       <input
         type="checkbox"
         style={styles.checkbox}
@@ -326,6 +382,42 @@ function FileRow({
           >
             {isUntracked ? '×' : '↶'}
           </button>
+        </span>
+      )}
+      {canIgnore && (
+        <span className="row-actions ignore-actions">
+          <button
+            type="button"
+            className="row-action ignore-action"
+            aria-label={`Ignore options for ${change.path}`}
+            aria-haspopup="menu"
+            aria-expanded={ignoreMenuOpen}
+            title="Add to .gitignore"
+            onClick={onToggleIgnoreMenu}
+          >
+            ⋯
+          </button>
+          {ignoreMenuOpen && (
+            <div
+              role="menu"
+              className="ignore-menu"
+              style={styles.ignoreMenu}
+              aria-label={`Ignore options for ${change.path}`}
+            >
+              {ignoreChoices?.map((choice) => (
+                <button
+                  key={choice.kind}
+                  type="button"
+                  role="menuitem"
+                  className="ignore-menu__item"
+                  style={styles.ignoreMenuItem}
+                  onClick={() => onIgnore(choice.pattern)}
+                >
+                  {choice.label}
+                </button>
+              ))}
+            </div>
+          )}
         </span>
       )}
       {!staged && change.status === 'conflict' && (
@@ -406,6 +498,9 @@ interface FileSectionProps {
   onUseTheirs(path: string): void;
   onFileHistory?(path: string): void;
   onBlame?(path: string): void;
+  ignoreMenuPath: string | null;
+  onToggleIgnoreMenu(path: string): void;
+  onIgnore(pattern: string): void;
 }
 
 function FileSection({
@@ -425,6 +520,9 @@ function FileSection({
   onUseTheirs,
   onFileHistory,
   onBlame,
+  ignoreMenuPath,
+  onToggleIgnoreMenu,
+  onIgnore,
 }: FileSectionProps) {
   const prefix = staged ? 's:' : 'u:';
   const sectionPaths = new Set(files.map((file) => file.path));
@@ -470,6 +568,13 @@ function FileSection({
         <div style={styles.list}>
           {files.map((change) => {
             const key = selectionKey(staged, change.path);
+            // Only unstaged/untracked rows can be ignored. The unstaged section
+            // mixes tracked edits and untracked entries; a staged row is never
+            // eligible because its file is already in the index.
+            const ignoreChoices =
+              !staged && (change.status === 'untracked' || change.path.endsWith('/'))
+                ? gitignoreRuleChoices(change.path)
+                : undefined;
             return (
               <FileRow
                 key={`${staged ? 'staged' : 'unstaged'}:${change.path}`}
@@ -485,6 +590,10 @@ function FileSection({
                 onUseTheirs={() => onUseTheirs(change.path)}
                 onFileHistory={onFileHistory ? () => onFileHistory(change.path) : undefined}
                 onBlame={onBlame ? () => onBlame(change.path) : undefined}
+                ignoreChoices={ignoreChoices}
+                ignoreMenuOpen={!staged && ignoreMenuPath === change.path}
+                onToggleIgnoreMenu={() => onToggleIgnoreMenu(change.path)}
+                onIgnore={onIgnore}
               />
             );
           })}
@@ -509,8 +618,35 @@ export function StagingPanel({
   onUseTheirs,
   onFileHistory,
   onBlame,
+  onRefresh,
+  onNotice,
+  onIgnoreError,
 }: StagingPanelProps) {
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
+  const [ignoreMenuPath, setIgnoreMenuPath] = useState<string | null>(null);
+
+  const toggleIgnoreMenu = (path: string) => {
+    setIgnoreMenuPath((current) => (current === path ? null : path));
+  };
+
+  // GIT-97: the panel invokes addToGitignore itself with the repo path, then
+  // asks App to refresh the snapshot and show the subtle success toast.
+  const handleIgnore = async (pattern: string) => {
+    setIgnoreMenuPath(null);
+    try {
+      const result = await addToGitignore(snapshot.path, pattern);
+      onNotice(
+        result.alreadyPresent
+          ? `"${result.pattern}" is already in .gitignore`
+          : `Added "${result.pattern}" to .gitignore`,
+      );
+      onRefresh();
+    } catch (error) {
+      if (!onIgnoreError) return;
+      const err = error as { message?: string; details?: string } | null;
+      onIgnoreError(err?.message ?? 'Could not update .gitignore.', err?.details);
+    }
+  };
 
   const toggleKey = (key: string) => {
     setSelectedKeys((previous) => {
@@ -655,6 +791,9 @@ export function StagingPanel({
             onUseTheirs={onUseTheirs}
             onFileHistory={onFileHistory}
             onBlame={onBlame}
+            ignoreMenuPath={ignoreMenuPath}
+            onToggleIgnoreMenu={toggleIgnoreMenu}
+            onIgnore={handleIgnore}
           />
           <FileSection
             title="Unstaged / Untracked Changes"
@@ -673,6 +812,9 @@ export function StagingPanel({
             onUseTheirs={onUseTheirs}
             onFileHistory={onFileHistory}
             onBlame={onBlame}
+            ignoreMenuPath={ignoreMenuPath}
+            onToggleIgnoreMenu={toggleIgnoreMenu}
+            onIgnore={handleIgnore}
           />
         </>
       )}
