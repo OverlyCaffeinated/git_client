@@ -11,9 +11,10 @@ use tauri::State;
 
 use git_core::{
     root_and_fingerprint, BranchDeleteInfo, BranchOptions, CommitOptions, CommitSummary,
-    CreateWorktreeOptions, FileDiff, FileDiffSummary, GitError, GitErrorKind, GitRepo,
-    HistoryOptions, HistoryPage, PatchTarget, RepoSnapshot, RepoValidation, RepoWatcher, ResetMode,
-    Result, SnapshotOptions, WatcherState, WorkingTreeStatus,
+    ConflictFileContent, ConflictResolution, CreateWorktreeOptions, FileDiff, FileDiffSummary,
+    GitError, GitErrorKind, GitRepo, HistoryOptions, HistoryPage, PatchTarget, RepoSnapshot,
+    RepoValidation, RepoWatcher, ResetMode, Result, SnapshotOptions, WatcherState,
+    WorkingTreeStatus,
 };
 
 fn repo(path: &str) -> Result<GitRepo> {
@@ -396,6 +397,28 @@ pub async fn continue_operation(path: String, state: State<'_, WatcherState>) ->
         let r = repo(&path)?;
         let result = r.continue_operation();
         Ok((r.root().to_path_buf(), result))
+    })
+    .await
+}
+
+/* GIT-83: three-way conflict inspection and resolution. Reading is a plain
+ * blocking call; the resolving mutation refreshes WatcherState in both hosts. */
+#[tauri::command]
+pub async fn get_conflict_file(path: String, file_path: String) -> Result<ConflictFileContent> {
+    blocking(move || git_core::get_conflict_file(Path::new(&path), &file_path)).await
+}
+
+#[tauri::command]
+pub async fn resolve_conflict_file(
+    path: String,
+    file_path: String,
+    resolution: ConflictResolution,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let r = repo(&path)?;
+        r.resolve_conflict_file(&file_path, resolution)?;
+        Ok((r.root().to_path_buf(), ()))
     })
     .await
 }

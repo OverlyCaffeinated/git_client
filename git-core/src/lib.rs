@@ -7,6 +7,7 @@
 
 pub mod branches;
 pub mod commit;
+pub mod conflicts;
 pub mod diff;
 pub mod error;
 pub mod graph;
@@ -22,6 +23,7 @@ pub mod util;
 pub mod watcher;
 pub mod worktrees;
 
+pub use conflicts::{get_conflict_file, resolve_conflict_file, ConflictFileContent, ConflictKind, ConflictResolution};
 pub use error::{GitError, GitErrorKind, Result};
 pub use model::*;
 pub use watcher::{root_and_fingerprint, RepoWatcher, WatcherState};

@@ -30,6 +30,7 @@ const sources = {
   rpc: read('git-rpc/src/main.rs'),
   types: read('ui/src/types.ts'),
   model: read('git-core/src/model.rs'),
+  conflicts: read('git-core/src/conflicts.rs'),
   doc: read('docs/CONTRACT.md'),
 };
 
@@ -256,6 +257,11 @@ for (const [method, key] of [
   ['rebase_branch', 'onto'],
   ['rename_branch', 'oldName'],
   ['rename_branch', 'newName'],
+  // GIT-83: conflict payloads use a literal filePath; the resolution is an
+  // internally tagged object sent verbatim on all three surfaces.
+  ['get_conflict_file', 'filePath'],
+  ['resolve_conflict_file', 'filePath'],
+  ['resolve_conflict_file', 'resolution'],
   // GIT-74: commit actions are flat params; `message` is always sent (null for
   // a lightweight tag) and `mode` is a ResetMode string on every surface.
   ['checkout_commit', 'hash'],
@@ -332,6 +338,103 @@ for (const method of ['squash_commits', 'create_fixup_commit']) {
   }
 }
 
+// GIT-83: only the resolving mutation refreshes the watcher. Guard both hosts
+// so a refactor cannot silently drop the baseline refresh on one side.
+{
+  const tauriPos = sources.tauri.indexOf('pub async fn resolve_conflict_file(');
+  if (
+    tauriPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.tauri.slice(tauriPos, tauriPos + 900))
+  ) {
+    fail('resolve_conflict_file: Tauri command must use blocking_with_clean (GIT-83)');
+  }
+  const rpcPos = sources.rpc.indexOf('"resolve_conflict_file" =>');
+  if (
+    rpcPos === -1 ||
+    !/blocking_with_clean\(/.test(sources.rpc.slice(rpcPos, rpcPos + 900))
+  ) {
+    fail('resolve_conflict_file: git-rpc arm must use blocking_with_clean (GIT-83)');
+  }
+}
+
+// GIT-83: ConflictFileContent and ConflictResolution cross both hosts. The
+// Rust models live in conflicts.rs (exported from lib.rs) rather than model.rs.
+requireFields(
+  sources.types,
+  'export interface ConflictFileContent {',
+  [
+    'path',
+    'conflictKind',
+    'isBinary',
+    'base',
+    'ours',
+    'theirs',
+    'hasBase',
+    'hasOurs',
+    'hasTheirs',
+    'workingTree',
+    'oursLabel',
+    'theirsLabel',
+    'truncated',
+  ],
+  'ConflictFileContent (ui/src/types.ts)',
+);
+requireFields(
+  sources.conflicts,
+  'pub struct ConflictFileContent {',
+  [
+    'pub path',
+    'pub conflict_kind',
+    'pub is_binary',
+    'pub base',
+    'pub ours',
+    'pub theirs',
+    'pub has_base',
+    'pub has_ours',
+    'pub has_theirs',
+    'pub working_tree',
+    'pub ours_label',
+    'pub theirs_label',
+    'pub truncated',
+  ],
+  'ConflictFileContent (git-core/src/conflicts.rs)',
+);
+if (!hasCamelCaseSerdeDecl(sources.conflicts, 'pub struct ConflictFileContent {')) {
+  fail('ConflictFileContent (git-core/src/conflicts.rs) must use #[serde(rename_all = "camelCase")]');
+}
+const conflictKindTs = sources.types.match(/export type ConflictKind = [^;]+;/)?.[0] ?? '';
+for (const variant of ['content', 'add_add', 'modify_delete', 'delete_modify', 'binary']) {
+  if (!conflictKindTs.includes(`'${variant}'`)) {
+    fail(`ConflictKind (ui/src/types.ts) is missing wire value '${variant}'`);
+  }
+}
+const conflictKindRs = block(sources.conflicts, 'pub enum ConflictKind {');
+for (const variant of ['Content', 'AddAdd', 'ModifyDelete', 'DeleteModify', 'Binary']) {
+  if (!new RegExp(`^\\s*${variant}\\b`, 'm').test(conflictKindRs)) {
+    fail(`ConflictKind (git-core/src/conflicts.rs) is missing variant '${variant}'`);
+  }
+}
+if (!/#\[serde\(rename_all = "snake_case"\)\]\s*\n\s*pub enum ConflictKind \{/.test(sources.conflicts)) {
+  fail('ConflictKind (git-core/src/conflicts.rs) must use #[serde(rename_all = "snake_case")]');
+}
+const resolutionTs = sources.types.match(/export type ConflictResolution =[\s\S]*?\| \{ mode: 'delete' \};/)?.[0] ?? '';
+for (const variant of ['ours', 'theirs', 'content', 'delete']) {
+  if (!resolutionTs.includes(`mode: '${variant}'`)) {
+    fail(`ConflictResolution (ui/src/types.ts) is missing mode '${variant}'`);
+  }
+}
+if (!/#\[serde\(tag = "mode", rename_all = "snake_case"\)\]\s*\n\s*pub enum ConflictResolution \{/.test(sources.conflicts)) {
+  fail('ConflictResolution (git-core/src/conflicts.rs) must be internally tagged with mode');
+}
+for (const variant of ['Ours', 'Theirs', 'Content { content: String }', 'Delete']) {
+  if (!sources.conflicts.includes(`    ${variant},`)) {
+    fail(`ConflictResolution (git-core/src/conflicts.rs) is missing variant '${variant}'`);
+  }
+}
+if (!/Conflicts surface as `GitErrorKind::Conflict`/.test(sources.doc) ||
+    !/### Three-way conflict resolver \(GIT-83\)/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document the GIT-83 conflict resolver');
+}
 // Nested `opts` objects are deserialized by serde with camelCase fields. Both
 // the TS mirror and the Rust model must agree (e.g. startPoint / start_point).
 const branchTs = block(sources.types, 'export interface BranchOptions {');

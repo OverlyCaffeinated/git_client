@@ -212,6 +212,40 @@ export interface WorktreeInfo {
   isPrunable: boolean;
 }
 
+/** One conflicted file for the GIT-83 resolver. Wire values are snake_case. */
+export type ConflictKind = 'content' | 'add_add' | 'modify_delete' | 'delete_modify' | 'binary';
+
+export interface ConflictFileContent {
+  path: string;
+  conflictKind: ConflictKind;
+  isBinary: boolean;
+  /** Common ancestor (`:1:`), absent for add/add conflicts. */
+  base: string | null;
+  /** Our side (`:2:`), absent when we deleted the file. */
+  ours: string | null;
+  /** Their side (`:3:`), absent when they deleted the file. */
+  theirs: string | null;
+  /** Whether each index stage exists, independent of text availability.
+   * A binary or oversized side still exists even though its text is null, so
+   * these flags decide whether a side can be kept. */
+  hasBase: boolean;
+  hasOurs: boolean;
+  hasTheirs: boolean;
+  /** Work-tree text with conflict markers; null for binary/oversized files. */
+  workingTree: string | null;
+  oursLabel: string;
+  theirsLabel: string;
+  /** True when the work-tree file exceeded the 2 MiB inline limit. */
+  truncated: boolean;
+}
+
+/** Internally tagged in Rust with `#[serde(tag = "mode")]`. */
+export type ConflictResolution =
+  | { mode: 'ours' }
+  | { mode: 'theirs' }
+  | { mode: 'content'; content: string }
+  | { mode: 'delete' };
+
 /** In-progress operation for the worktree behind a snapshot (GIT-76). */
 export type RepoOperation = 'merge' | 'rebase' | 'cherryPick' | 'revert';
 /** One entry from `git stash list` (GIT-72), newest first. */

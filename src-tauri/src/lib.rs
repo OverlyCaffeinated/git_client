@@ -98,6 +98,8 @@ pub fn run() {
             commands::rename_branch,
             commands::continue_operation,
             commands::abort_operation,
+            commands::get_conflict_file,
+            commands::resolve_conflict_file,
             commands::cherry_pick,
             commands::revert_commit,
             commands::reset_branch,
