@@ -401,6 +401,36 @@ export interface FileDiff {
   notice: string | null;
 }
 
+// --- GIT-87: read-only blame / annotate ------------------------------------
+
+/** Commit metadata shared by all lines attributed to the same OID. */
+export interface BlameCommitMeta {
+  author: string;
+  authorEmail: string;
+  /** Unix timestamp in milliseconds. */
+  authorTime: number;
+  summary: string;
+}
+
+/** One blamed source line, attributed to a commit OID. */
+export interface BlameLine {
+  lineNumber: number;
+  oid: string;
+  content: string;
+}
+
+/** Compact blame payload: `commits` is deduplicated by full OID. */
+export interface BlameResult {
+  path: string;
+  /** Requested revision (`HEAD` when omitted), echoed for the UI badge. */
+  rev: string;
+  isBinary: boolean;
+  /** True when the blob exceeded 1 MiB and no lines were produced. */
+  truncated: boolean;
+  commits: Record<string, BlameCommitMeta>;
+  lines: BlameLine[];
+}
+
 export interface CommitOptions {
   summary: string;
   description: string;

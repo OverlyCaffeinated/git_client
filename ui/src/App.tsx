@@ -51,6 +51,7 @@ import { DiffView } from './components/DiffView';
 import { apiDiffOptions, useDiffOptions } from './components/diffOptions';
 import { StagingPanel } from './components/StagingPanel';
 import { ConflictResolverModal } from './components/ConflictResolverModal';
+import { BlameModal } from './components/BlameModal';
 import { CommitComposer } from './components/CommitComposer';
 import { EmptyState } from './components/EmptyState';
 import { TabBar } from './components/TabBar';
@@ -415,6 +416,13 @@ export default function App() {
         threeDot: boolean;
       };
   const [fullDiff, setFullDiff] = useState<FullDiffTarget | null>(null);
+  // GIT-87: blame state captures path + file + rev so a tab switch cannot
+  // retarget an in-flight blame request at a different repository.
+  const [blame, setBlame] = useState<{
+    path: string;
+    filePath: string;
+    rev: string | null;
+  } | null>(null);
   const [fullDiffFiles, setFullDiffFiles] = useState<FileDiffSummary[]>([]);
   const [fullDiffLoading, setFullDiffLoading] = useState(false);
   const [fullDiffInitialPath, setFullDiffInitialPath] = useState<string | null>(null);
@@ -670,6 +678,8 @@ export default function App() {
     setFullDiffFiles([]);
     setFullDiffLoading(false);
     setFullDiffInitialPath(null);
+    // GIT-87: a blame modal is scoped to the tab/repo it was opened from.
+    setBlame(null);
     setFileHistory(null);
   }, [activeTabId, repoPath]);
 
@@ -1023,6 +1033,34 @@ export default function App() {
       setRightTab('inspector');
     },
     [selectCommit],
+  );
+
+  const openBlame = useCallback(
+    (filePath: string, rev: string | null) => {
+      if (repoPath) setBlame({ path: repoPath, filePath, rev });
+    },
+    [repoPath],
+  );
+
+  const closeBlame = useCallback(() => setBlame(null), []);
+
+  const closeFullDiff = useCallback(() => {
+    fullDiffRequestRef.current += 1;
+    setFullDiff(null);
+    setFullDiffFiles([]);
+    setFullDiffLoading(false);
+  }, []);
+
+  /** Clicking a gutter SHA closes the overlays and selects its commit (GIT-87). */
+  const blameCommit = useCallback(
+    (oid: string) => {
+      setBlame(null);
+      // Blame can be opened from FullDiffModal (which sits below it); close it
+      // too or it keeps covering the Timeline after the commit jump.
+      closeFullDiff();
+      handleSelect(oid);
+    },
+    [closeFullDiff, handleSelect],
   );
 
   const handleJumpHead = useCallback(() => {
@@ -1710,13 +1748,6 @@ export default function App() {
     return fullDiffFiles;
   }, [fullDiff, status, fullDiffFiles]);
 
-  const closeFullDiff = useCallback(() => {
-    fullDiffRequestRef.current += 1;
-    setFullDiff(null);
-    setFullDiffFiles([]);
-    setFullDiffLoading(false);
-  }, []);
-
   /** GIT-86: open the file-history viewer from any changed-file entry point. */
   const openFileHistory = useCallback(
     (filePath: string) => {
@@ -1739,7 +1770,6 @@ export default function App() {
     },
     [closeFullDiff, handleSelect],
   );
-
   const moveSelection = useCallback(
     (delta: number) => {
       const commits = snapshot?.commits ?? [];
@@ -1900,7 +1930,9 @@ export default function App() {
   // Escape is handled globally (not just on .modal-card) so it closes the
   // active dialog/overlay even when focus is on static text or document.body.
   const handleEscape = useCallback(() => {
-    if (fileHistory !== null) {
+    if (blame) {
+      setBlame(null);
+    } else if (fileHistory !== null) {
       closeFileHistory();
     } else if (resolverPaths !== null) {
       // The modal traps Escape itself (with unsaved-edit confirmation); this
@@ -1950,6 +1982,7 @@ export default function App() {
       setShortcutsOpen(false);
     }
   }, [
+    blame,
     fileHistory,
     closeFileHistory,
     resolverPaths,
@@ -1980,6 +2013,7 @@ export default function App() {
   // Background shortcuts must not fire behind an open modal or shortcuts overlay.
   // Esc stays active via handleEscape so the dialog can always be dismissed.
   const modalsOpen =
+    blame !== null ||
     fileHistory !== null ||
     resolverPaths !== null ||
     paletteOpen ||
@@ -2305,6 +2339,7 @@ export default function App() {
                   onSelect={handleSelect}
                   onExpandDiff={openCommitDiff}
                   onFileHistory={openFileHistory}
+                  onBlame={openBlame}
                 />
               ) : (
                 <div className="changes-stack">
@@ -2334,6 +2369,7 @@ export default function App() {
                     onUseOurs={(path) => resolveQuick(path, { mode: 'ours' })}
                     onUseTheirs={(path) => resolveQuick(path, { mode: 'theirs' })}
                     onFileHistory={openFileHistory}
+                    onBlame={(filePath) => openBlame(filePath, null)}
                   />
                   <CommitComposer
                     key={`${activeTabId}:${repoPath ?? ''}`}
@@ -2432,7 +2468,20 @@ export default function App() {
           onFileHistory={openFileHistory}
           onApplyPatch={handleApplyPatch}
           reloadToken={patchRevision}
+          onBlame={openBlame}
           onClose={closeFullDiff}
+        />
+      )}
+
+      {blame && (
+        <BlameModal
+          key={`${blame.path}:${blame.filePath}:${blame.rev ?? 'HEAD'}`}
+          open
+          repoPath={blame.path}
+          filePath={blame.filePath}
+          rev={blame.rev}
+          onClose={closeBlame}
+          onCommit={blameCommit}
         />
       )}
 

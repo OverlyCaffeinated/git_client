@@ -7,6 +7,7 @@
  */
 import { host } from './host';
 import type {
+  BlameResult,
   BranchDeleteInfo,
   BranchOptions,
   CommitOptions,
@@ -95,6 +96,13 @@ export const getFileDiffAtCommit = (
   filePath: string,
 ): Promise<FileDiff> =>
   host.invoke<FileDiff>('get_file_diff_at_commit', { path, oid, filePath });
+
+/** GIT-87: read-only blame at HEAD (`rev: null`) or at a commit/ref. */
+export const getFileBlame = (
+  path: string,
+  filePath: string,
+  rev: string | null,
+): Promise<BlameResult> => host.invoke<BlameResult>('get_file_blame', { path, filePath, rev });
 
 /** GIT-75: lazy comparison endpoints (same pattern as GIT-64 commit diffs). */
 export const getCompareFiles = (

@@ -16,6 +16,8 @@ export interface InspectorProps {
   ) => void;
   /** GIT-86: open the file-history viewer for one changed-file row. */
   onFileHistory?: (filePath: string) => void;
+  /** GIT-87: open blame for one changed file at this commit's OID. */
+  onBlame?: (filePath: string, rev: string) => void;
 }
 
 /* Semantic tokens with the dark desktop palette as fallbacks: in a VS Code
@@ -98,7 +100,7 @@ function placeholderFile(summary: FileDiffSummary): FileDiff {
  * only the selected file's patch is fetched, and cached by `${hash}:${path}`.
  */
 export const Inspector = (props: InspectorProps): React.ReactElement => {
-  const { snapshot, hash, onSelect, onExpandDiff, onFileHistory } = props;
+  const { snapshot, hash, onSelect, onExpandDiff, onFileHistory, onBlame } = props;
 
   const commit = React.useMemo(
     () => (hash ? (snapshot?.commits ?? []).find((entry) => entry.hash === hash) ?? null : null),
@@ -659,7 +661,10 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
                       className="inspector-file-history"
                       aria-label={`File history for ${file.path}`}
                       title="Show this file's commit history"
-                      onClick={() => onFileHistory(file.path)}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onFileHistory(file.path);
+                      }}
                       style={{
                         flex: '0 0 auto',
                         background: 'var(--button-bg, #21262d)',
@@ -672,6 +677,36 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
                       }}
                     >
                       History
+                    </button>
+                  )}
+                  {onBlame && hash && (
+                    <button
+                      type="button"
+                      className="inspector-blame-button"
+                      disabled={file.isBinary}
+                      title={
+                        file.isBinary
+                          ? 'Blame is not available for binary files'
+                          : `Blame ${pathLabel} at this commit`
+                      }
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onBlame(file.path, hash);
+                      }}
+                      style={{
+                        flex: '0 0 auto',
+                        background: 'var(--button-bg, #21262d)',
+                        color: 'var(--text, #c9d1d9)',
+                        border: '1px solid var(--border-strong, #324054)',
+                        borderRadius: 4,
+                        padding: '2px 7px',
+                        fontSize: 11,
+                        cursor: file.isBinary ? 'not-allowed' : 'pointer',
+                        opacity: file.isBinary ? 0.45 : 1,
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      Blame
                     </button>
                   )}
                 </div>

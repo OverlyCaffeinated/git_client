@@ -36,6 +36,8 @@ ui/tests/.paneLayout.test.cjs
 ui/tests/.clipboard.test.cjs
 ui/tests/.fileHistory.test.cjs
 ui/tests/.diffOptions.test.cjs
+ui/tests/.blameView.test.cjs
+ui/tests/.blameModal.test.cjs
 
 # VS Code extension build output (generated from ui/dist-vscode)
 vscode-ext/dist/

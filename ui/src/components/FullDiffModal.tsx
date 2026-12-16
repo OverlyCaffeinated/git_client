@@ -68,6 +68,8 @@ export interface FullDiffModalProps {
   onApplyPatch?: (request: PatchRequest) => void;
   /** Bumped after a patch lands so cached patches are refetched. */
   reloadToken?: number;
+  /** GIT-87: blame the selected file (at the commit when viewing one). */
+  onBlame?: (filePath: string, rev: string | null) => void;
   onClose(): void;
 }
 
@@ -151,6 +153,7 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
     onFileHistory,
     onApplyPatch,
     reloadToken,
+    onBlame,
     onClose,
   } = props;
   const [filter, setFilter] = React.useState('');
@@ -623,6 +626,33 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
                 ⇄
               </button>
             </div>
+          )}
+          {onBlame && (
+            <button
+              type="button"
+              className="full-diff-blame"
+              disabled={!selectedPath}
+              title={
+                selectedPath
+                  ? `Blame ${selectedPath} line by line`
+                  : 'Select a changed file to blame it'
+              }
+              onClick={() => {
+                if (selectedPath) {
+                  // For a comparison, blame the target side so files unique to
+                  // the compared branch are still available.
+                  const rev =
+                    source?.kind === 'commit'
+                      ? source.hash
+                      : source?.kind === 'compare'
+                        ? source.target
+                        : null;
+                  onBlame(selectedPath, rev);
+                }
+              }}
+            >
+              Blame
+            </button>
           )}
           {selectedPath && (
             <>
