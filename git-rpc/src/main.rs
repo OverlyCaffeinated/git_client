@@ -24,8 +24,8 @@ use serde_json::Value;
 
 use git_core::{
     root_and_fingerprint, BranchOptions, CommitOptions, ConflictResolution, CreateWorktreeOptions,
-    DiffOptions, GitError, GitErrorKind, GitRepo, HistoryOptions, PatchTarget, RebasePlanEntry,
-    RepoWatcher, ResetMode, Result, SnapshotOptions, WatcherState,
+    DiffOptions, GitError, GitErrorKind, GitRepo, HistoryOptions, PatchTarget, PullStrategy,
+    RebasePlanEntry, RepoWatcher, ResetMode, Result, SnapshotOptions, WatcherState,
 };
 
 /// Removes an id from the in-flight set when a worker finishes (or panics), so
@@ -816,19 +816,32 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             })?;
             to_value(oid)
         }
-        "fetch_remote" | "pull_remote" | "push_remote" => {
+        "fetch_remote" | "push_remote" => {
             let path = param_string(params, "path")?;
             blocking_with_clean(watchers, || {
                 let repo = GitRepo::open(&path)?;
                 match method {
                     "fetch_remote" => repo.fetch()?,
-                    "pull_remote" => repo.pull()?,
                     "push_remote" => repo.push()?,
                     _ => unreachable!("matched by the outer arm"),
                 }
                 Ok((repo.root().to_path_buf(), ()))
             })?;
             to_value(())
+        }
+        // GIT-91: `strategy` is a strict four-value enum (absent/null = default),
+        // never a free-form git flag. A conflict is a normal OperationOutcome,
+        // but the watcher baseline still has to be refreshed while git is in a
+        // merge/rebase state so the next poll does not report a false change.
+        "pull_remote" => {
+            let path = param_string(params, "path")?;
+            let strategy = param_opt_value::<PullStrategy>(params, "strategy")?;
+            let outcome = blocking_with_clean_result(watchers, || {
+                let repo = GitRepo::open(&path)?;
+                let root = repo.root().to_path_buf();
+                Ok((root, repo.pull_with_strategy(strategy)))
+            })?;
+            to_value(outcome)
         }
         // Staging changes only the index: return the new status, not a full
         // snapshot, so no commit history or ref list is re-walked.

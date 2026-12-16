@@ -8,9 +8,11 @@
  */
 import { isShortcutEnabled, type ShortcutHostKind } from '../hooks/shortcutPolicy';
 import { rootKey } from '../path';
+import { PULL_CHOICES } from './pullStrategy';
 import type {
   BranchInfo,
   HistoryScope,
+  PullStrategy,
   RemoteBranchInfo,
   RepoSnapshot,
   WorktreeInfo,
@@ -53,6 +55,8 @@ export type PaletteAction =
         | 'toggleRightSidebar';
     }
   | { type: 'setScope'; scope: HistoryScope }
+  /** GIT-91: pull with an explicit strategy, bypassing the persisted default. */
+  | { type: 'pullWithStrategy'; strategy: PullStrategy }
   | { type: 'interactiveRebase' }
   | { type: 'checkout'; branch: string }
   | { type: 'inspect'; hash: string }
@@ -407,6 +411,20 @@ export function buildCommands(input: PaletteBuildInput): PaletteCommand[] {
     disabled: !hasRepo || busy || branchBlocked,
     action: { type: 'pull' },
   });
+  // GIT-91: explicit-strategy pulls sit beside the plain Pull command so they
+  // are reachable from Cmd/Ctrl+K without opening the TopBar caret menu.
+  for (const choice of PULL_CHOICES) {
+    if (choice.strategy === 'default') continue;
+    push({
+      id: `action:pull:${choice.strategy}`,
+      category: 'action',
+      label: choice.label,
+      detail: choice.detail,
+      keywords: ['pull', 'remote', 'sync', choice.name.toLowerCase(), choice.flag ?? ''],
+      disabled: !hasRepo || busy || branchBlocked,
+      action: { type: 'pullWithStrategy', strategy: choice.strategy },
+    });
+  }
   push({
     id: 'action:push',
     category: 'action',

@@ -24,6 +24,7 @@ import type {
   HistoryPage,
   OperationOutcome,
   PatchTarget,
+  PullStrategy,
   RebasePlanEntry,
   RebaseTodo,
   RepoSnapshot,
@@ -286,8 +287,16 @@ export const resolveConflictFile = (
 export const fetchRemote = (path: string): Promise<void> =>
   host.invoke<void>('fetch_remote', { path });
 
-export const pullRemote = (path: string): Promise<void> =>
-  host.invoke<void>('pull_remote', { path });
+/**
+ * GIT-91: `strategy` is a flat, validated `PullStrategy` wire value. A missing
+ * or null strategy means "Git config default". Conflicts come back as a normal
+ * `OperationOutcome` so the UI can refresh the operation banner immediately.
+ */
+export const pullRemote = (
+  path: string,
+  strategy?: PullStrategy | null,
+): Promise<OperationOutcome> =>
+  host.invoke<OperationOutcome>('pull_remote', { path, strategy: strategy ?? null });
 
 export const pushRemote = (path: string): Promise<void> =>
   host.invoke<void>('push_remote', { path });

@@ -13,8 +13,9 @@ use git_core::{
     root_and_fingerprint, BlameResult, BranchDeleteInfo, BranchOptions, CommitOptions,
     CommitSummary, ConflictFileContent, ConflictResolution, CreateWorktreeOptions, DiffOptions,
     FileBlobContent, FileDiff, FileDiffSummary, FileHistoryPage, GitError, GitErrorKind, GitRepo,
-    HistoryOptions, HistoryPage, OperationOutcome, PatchTarget, RebasePlanEntry, RebaseTodo,
-    RepoSnapshot, RepoValidation, RepoWatcher, ResetMode, Result, SnapshotOptions, TagDetails,
+    HistoryOptions, HistoryPage, OperationOutcome, PatchTarget, PullStrategy, RebasePlanEntry,
+    RebaseTodo, RepoSnapshot, RepoValidation, RepoWatcher, ResetMode, Result, SnapshotOptions,
+    TagDetails,
     WatcherState, WorkingTreeStatus,
 };
 
@@ -807,12 +808,21 @@ pub async fn fetch_remote(path: String, state: State<'_, WatcherState>) -> Resul
     .await
 }
 
+/// GIT-91: pull with an explicit (strictly deserialized) strategy. The conflict
+/// result is captured by `blocking_with_clean_result` so the watcher baseline is
+/// refreshed even when the merge/rebase stops mid-conflict; the UI then refreshes
+/// once and shows the existing Continue/Abort operation banner.
 #[tauri::command]
-pub async fn pull_remote(path: String, state: State<'_, WatcherState>) -> Result<()> {
-    blocking_with_clean(&state, move || {
-        let r = repo(&path)?;
-        r.pull()?;
-        Ok((r.root().to_path_buf(), ()))
+pub async fn pull_remote(
+    path: String,
+    strategy: Option<PullStrategy>,
+    state: State<'_, WatcherState>,
+) -> Result<OperationOutcome> {
+    blocking_with_clean_result(&state, move || {
+        let repo = repo(&path)?;
+        let root = repo.root().to_path_buf();
+        let result = repo.pull_with_strategy(strategy);
+        Ok((root, result))
     })
     .await
 }
