@@ -297,6 +297,26 @@ export interface RepoSnapshot {
   historyAnchor: string | null;
 }
 
+/**
+ * Optional diff knobs (GIT-88). Every field is optional so older callers keep
+ * Git's defaults; `contextLines` is clamped to 0..=10000 in git-core.
+ */
+export interface DiffOptions {
+  ignoreWhitespace?: boolean | null;
+  contextLines?: number | null;
+}
+
+/** Whole-file text at a revision, used by the "View Full File" toggle. */
+export interface FileBlobContent {
+  path: string;
+  rev: string;
+  /** UTF-8 text, or null for binary/oversized blobs. */
+  content: string | null;
+  isBinary: boolean;
+  truncated: boolean;
+  sizeBytes: number;
+}
+
 export interface DiffLine {
   origin: LineOrigin;
   oldNumber: number | null;

@@ -4,11 +4,60 @@
 //! commit diffs and working-tree diffs so the UI sees one consistent model.
 
 use std::fs;
+use std::path::{Component, Path};
+
+use serde::{Deserialize, Serialize};
 
 use crate::error::{GitError, GitErrorKind, Result};
 use crate::model::{DiffHunk, DiffLine, FileDiff, FileDiffSummary, FileStatus, LineOrigin};
 use crate::util::{run_git, run_git_checked, run_git_text};
 use crate::GitRepo;
+
+/// Largest blob returned inline by `get_file_content_at_rev`. Larger files are
+/// reported with `truncated: true` instead of flooding the IPC bridge.
+const MAX_FILE_BLOB_BYTES: usize = 2 * 1024 * 1024;
+
+/// Optional knobs for diff generation (GIT-88). Every field is optional, so
+/// existing callers that pass `DiffOptions::default()` keep the historical
+/// `git diff` behaviour and need no changes.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffOptions {
+    /// Map to `-w` / `--ignore-all-space` when true.
+    pub ignore_whitespace: Option<bool>,
+    /// Map to `-U<n>`; clamped to `0..=10000` before reaching the argv.
+    pub context_lines: Option<u32>,
+}
+
+impl DiffOptions {
+    /// Append the option flags to a `git diff` argv. Callers must invoke this
+    /// before the `--` that terminates the revision/path list.
+    pub(crate) fn apply_to(&self, args: &mut Vec<String>) {
+        if self.ignore_whitespace == Some(true) {
+            args.push("-w".into());
+        }
+        if let Some(lines) = self.context_lines {
+            // Never pass an unbounded value into `-U`: a hostile or accidental
+            // u32 would otherwise ask Git to buffer an absurd hunk context.
+            args.push(format!("-U{}", lines.min(10_000)));
+        }
+    }
+}
+
+/// Whole-file content at a revision, for the "View Full File" toggle (GIT-88).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileBlobContent {
+    /// Repository-relative path requested by the caller.
+    pub path: String,
+    /// Revision requested by the caller (trimmed, never a leading dash).
+    pub rev: String,
+    /// UTF-8 text, or `null` for binary / oversized blobs.
+    pub content: Option<String>,
+    pub is_binary: bool,
+    pub truncated: bool,
+    pub size_bytes: u64,
+}
 
 /// Diffs larger than this are cut short; the UI offers to load the full text.
 pub(crate) const MAX_DIFF_LINES: usize = 5000;
@@ -22,13 +71,22 @@ impl GitRepo {
     /// compared against the empty tree; merge commits against their first
     /// parent. The same parser used for working-tree diffs is reused here.
     pub fn commit_diff(&self, hash: &str) -> Result<Vec<FileDiff>> {
+        self.commit_diff_with_options(hash, &DiffOptions::default())
+    }
+
+    /// GIT-88: same as [`GitRepo::commit_diff`], with whitespace/context knobs.
+    pub fn commit_diff_with_options(
+        &self,
+        hash: &str,
+        options: &DiffOptions,
+    ) -> Result<Vec<FileDiff>> {
         let (base, hash) = commit_base_and_hash(self, hash)?;
-        let mut files = self.diff_between_resolved(&base, &hash)?;
+        let mut files = self.diff_between_resolved(&base, &hash, options)?;
         // A stash created with `--include-untracked` keeps those files in a
         // third parent. Inspecting the stash hash must show them too, in both
         // the Inspector and the full-diff modal.
         if let Some(third) = self.stash_untracked_parent(&hash) {
-            files.extend(self.commit_diff(&third)?);
+            files.extend(self.commit_diff_with_options(&third, options)?);
         }
         Ok(cap_total_lines(files, MAX_COMMIT_DIFF_LINES))
     }
@@ -79,15 +137,26 @@ impl GitRepo {
         file_path: &str,
         old_path: Option<&str>,
     ) -> Result<Option<FileDiff>> {
+        self.commit_file_diff_with_options(hash, file_path, old_path, &DiffOptions::default())
+    }
+
+    /// GIT-88: one file's patch from a commit with whitespace/context knobs.
+    pub fn commit_file_diff_with_options(
+        &self,
+        hash: &str,
+        file_path: &str,
+        old_path: Option<&str>,
+        options: &DiffOptions,
+    ) -> Result<Option<FileDiff>> {
         let (base, hash) = commit_base_and_hash(self, hash)?;
-        let diff = self.diff_one_path(&base, &hash, file_path, old_path)?;
+        let diff = self.diff_one_path(&base, &hash, file_path, old_path, options)?;
         if diff.is_some() {
             return Ok(diff);
         }
         match self.stash_untracked_parent(&hash) {
             Some(third) => {
                 let (third_base, third) = commit_base_and_hash(self, &third)?;
-                self.diff_one_path(&third_base, &third, file_path, old_path)
+                self.diff_one_path(&third_base, &third, file_path, old_path, options)
             }
             None => Ok(None),
         }
@@ -137,13 +206,28 @@ impl GitRepo {
         file_path: &str,
         old_path: Option<&str>,
     ) -> Result<Option<FileDiff>> {
+        self.get_compare_file_diff_with_options(
+            base, target, three_dot, file_path, old_path, &DiffOptions::default(),
+        )
+    }
+
+    /// GIT-88: one file's patch from a comparison with diff options.
+    pub fn get_compare_file_diff_with_options(
+        &self,
+        base: &str,
+        target: &str,
+        three_dot: bool,
+        file_path: &str,
+        old_path: Option<&str>,
+        options: &DiffOptions,
+    ) -> Result<Option<FileDiff>> {
         let (from, to) = compare_revisions(self, base, target, three_dot)?;
         // Identical endpoints have no patch. Without revisions `git diff`
         // would silently compare the index to the work tree instead.
         if from == to {
             return Ok(None);
         }
-        self.diff_one_path(&from, &to, file_path, old_path)
+        self.diff_one_path(&from, &to, file_path, old_path, options)
     }
 
     /// Unified diffs for every changed file of a comparison ("All files").
@@ -154,8 +238,19 @@ impl GitRepo {
         target: &str,
         three_dot: bool,
     ) -> Result<Vec<FileDiff>> {
+        self.get_compare_diff_with_options(base, target, three_dot, &DiffOptions::default())
+    }
+
+    /// GIT-88: capped full comparison diff with whitespace/context knobs.
+    pub fn get_compare_diff_with_options(
+        &self,
+        base: &str,
+        target: &str,
+        three_dot: bool,
+        options: &DiffOptions,
+    ) -> Result<Vec<FileDiff>> {
         let (from, to) = compare_revisions(self, base, target, three_dot)?;
-        let files = self.diff_between_resolved(&from, &to)?;
+        let files = self.diff_between_resolved(&from, &to, options)?;
         Ok(cap_total_lines(files, MAX_COMMIT_DIFF_LINES))
     }
 
@@ -167,6 +262,7 @@ impl GitRepo {
         to: &str,
         file_path: &str,
         old_path: Option<&str>,
+        options: &DiffOptions,
     ) -> Result<Option<FileDiff>> {
         // An empty pathspec after `--` means "the whole repository"; never let
         // a bad caller turn a single-file request into a full diff.
@@ -187,6 +283,7 @@ impl GitRepo {
             "--src-prefix=a/".into(),
             "--dst-prefix=b/".into(),
         ];
+        options.apply_to(&mut args);
         args.extend(diff_revisions(from, to)?);
         args.push("--".into());
         if let Some(old) = old_path {
@@ -208,15 +305,30 @@ impl GitRepo {
     /// `WORKTREE` are accepted so callers can describe the three-way state
     /// without needing plumbing commands.
     pub fn diff_between(&self, from: &str, to: &str) -> Result<Vec<FileDiff>> {
+        self.diff_between_with_options(from, to, &DiffOptions::default())
+    }
+
+    /// GIT-88: tree-ish diff with whitespace/context knobs.
+    pub fn diff_between_with_options(
+        &self,
+        from: &str,
+        to: &str,
+        options: &DiffOptions,
+    ) -> Result<Vec<FileDiff>> {
         let from = resolve_revision(self, from)?;
         let to = resolve_revision(self, to)?;
-        self.diff_between_resolved(&from, &to)
+        self.diff_between_resolved(&from, &to, options)
     }
 
     /// Run a diff between already-verified tokens. A root commit's base is the
     /// empty *tree*, not a commit, so this path must not peel it with
     /// `^{commit}` again.
-    fn diff_between_resolved(&self, from: &str, to: &str) -> Result<Vec<FileDiff>> {
+    fn diff_between_resolved(
+        &self,
+        from: &str,
+        to: &str,
+        options: &DiffOptions,
+    ) -> Result<Vec<FileDiff>> {
         // Identical states produce no diff. Short-circuit before running
         // `git diff` — with no revisions that command would compare the index
         // to the worktree instead.
@@ -237,6 +349,7 @@ impl GitRepo {
             "--src-prefix=a/".into(),
             "--dst-prefix=b/".into(),
         ];
+        options.apply_to(&mut args);
         args.extend(diff_revisions(&from, &to)?);
         // Terminate the revision list so no value can be read as an option or
         // as a pathspec that happens to look like a revision.
@@ -247,6 +360,108 @@ impl GitRepo {
         let text = String::from_utf8_lossy(&output.stdout);
         parse_unified_diff(self, &text)
     }
+
+    /// Full text of one file at a revision (GIT-88 "View Full File"). The rev
+    /// goes through `rev-parse --verify --end-of-options` and the path is
+    /// validated lexically before it is embedded in `<oid>:<path>`.
+    pub fn get_file_content_at_rev(&self, rev: &str, file_path: &str) -> Result<FileBlobContent> {
+        let rev = rev.trim();
+        if rev.is_empty() || rev.starts_with('-') || rev.as_bytes().contains(&0) {
+            return Err(GitError::new(
+                GitErrorKind::InvalidPath,
+                "Enter a revision that does not start with a dash.",
+            ));
+        }
+        let path = safe_blob_path(file_path)?;
+        // Resolve to a full OID so neither the rev nor the path can be read as
+        // a Git option or an ambiguous ref/path name.
+        let oid = resolve_commit(self, rev)?;
+        let spec = format!("{oid}:{path}");
+
+        let size = run_git_text(self.root(), ["cat-file", "-s", spec.as_str()])?
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| {
+                GitError::new(
+                    GitErrorKind::Other,
+                    "Could not determine the size of the file at this revision.",
+                )
+            })?;
+
+        // `cat-file blob` streams the whole object; only the first 2 MiB are
+        // retained for the UI. Oversized blobs report their true size but no
+        // text, so an accidental 1 GB blob cannot flood the IPC bridge.
+        let output = run_git(self.root(), ["cat-file", "blob", spec.as_str()])?;
+        let bytes = &output.stdout;
+        let shown = if bytes.len() > MAX_FILE_BLOB_BYTES {
+            &bytes[..MAX_FILE_BLOB_BYTES]
+        } else {
+            bytes
+        };
+        let is_binary = shown.contains(&0);
+        let truncated = size > MAX_FILE_BLOB_BYTES as u64 || bytes.len() > MAX_FILE_BLOB_BYTES;
+        let content = if is_binary {
+            None
+        } else {
+            Some(String::from_utf8_lossy(shown).into_owned())
+        };
+
+        Ok(FileBlobContent {
+            path,
+            rev: rev.to_string(),
+            content,
+            is_binary,
+            truncated,
+            size_bytes: size,
+        })
+    }
+}
+
+/// Free-function form of the command, taking an explicit repository path.
+pub fn get_file_content_at_rev(
+    repo_path: &Path,
+    rev: &str,
+    file_path: &str,
+) -> Result<FileBlobContent> {
+    GitRepo::open(repo_path)?.get_file_content_at_rev(rev, file_path)
+}
+
+/// Accept only safe repo-relative paths. Unlike a work-tree read there is no
+/// filesystem canonicalization here (the file may have been deleted at HEAD),
+/// so the checks are deliberately lexical: no absolute path, `..`, NUL, `.git`
+/// component or leading dash can reach the `<oid>:<path>` object expression.
+fn safe_blob_path(path: &str) -> Result<String> {
+    let invalid = |message: &str| GitError::new(GitErrorKind::InvalidPath, message.to_string());
+    if path.is_empty() {
+        return Err(invalid("Refusing to load an empty file path."));
+    }
+    if path.as_bytes().contains(&0) {
+        return Err(invalid("Refusing a path containing a NUL byte."));
+    }
+    let raw = Path::new(path);
+    if raw.is_absolute() || path.starts_with('-') {
+        return Err(invalid("Refusing an absolute path or one starting with '-'."));
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for component in raw.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                if part.eq_ignore_ascii_case(".git") {
+                    return Err(invalid("Refusing to read a path inside '.git'."));
+                }
+                parts.push(part.to_string_lossy().into_owned());
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(invalid("Refusing a path outside the repository."));
+            }
+        }
+    }
+    if parts.is_empty() || parts[0].starts_with('-') {
+        return Err(invalid("Refusing an empty path or one starting with '-'."));
+    }
+    // Git's object expression uses forward slashes on every platform.
+    Ok(parts.join("/"))
 }
 
 fn is_special_token(value: &str) -> bool {
@@ -2115,5 +2330,145 @@ mod tests {
         assert_eq!(kept, MAX_COMMIT_DIFF_LINES);
         assert!(files[3].truncated);
         assert!(files[3].hunks.is_empty());
+    }
+
+    // --- GIT-88: diff options and full-file view ----------------------------
+
+    #[test]
+    fn diff_options_clamp_context_and_pass_flags() {
+        let mut args = vec!["diff".to_string()];
+        DiffOptions {
+            ignore_whitespace: Some(true),
+            context_lines: Some(50_000),
+        }
+        .apply_to(&mut args);
+        assert_eq!(args, vec!["diff", "-w", "-U10000"]);
+
+        let mut args = Vec::new();
+        DiffOptions::default().apply_to(&mut args);
+        assert!(args.is_empty());
+    }
+
+    #[test]
+    fn ignore_whitespace_hides_a_whitespace_only_edit() {
+        let t = TestRepo::new();
+        t.write("text.txt", b"alpha\nbeta\ngamma\n");
+        t.commit("base");
+        // Trailing whitespace on one line: a real diff, but `-w` hides it.
+        t.write("text.txt", b"alpha\nbeta   \ngamma\n");
+        let change = t.commit("whitespace edit").hash;
+
+        let shown = t.repo.commit_diff(&change).expect("default diff");
+        assert_eq!(shown.len(), 1);
+        assert!(!patch_text(&shown).is_empty());
+
+        let with_ws = DiffOptions {
+            ignore_whitespace: Some(true),
+            ..DiffOptions::default()
+        };
+        let hidden = t
+            .repo
+            .commit_diff_with_options(&change, &with_ws)
+            .expect("ignore whitespace");
+        assert!(hidden.is_empty(), "a whitespace-only edit must disappear");
+
+        let still_shown = t
+            .repo
+            .commit_diff_with_options(&change, &DiffOptions::default())
+            .expect("default via with_options");
+        assert_eq!(still_shown.len(), 1);
+
+        // The same option applies to the working-tree diff.
+        t.write("text.txt", b"alpha\nbeta\t\ngamma\n");
+        let worktree = t.repo.working_diff(false).expect("working diff");
+        assert!(worktree.iter().any(|f| f.path == "text.txt"));
+        let hidden_worktree = t
+            .repo
+            .working_diff_with_options(false, &with_ws)
+            .expect("working diff -w");
+        assert!(!hidden_worktree.iter().any(|f| f.path == "text.txt"));
+    }
+
+    #[test]
+    fn context_lines_change_the_hunk_size() {
+        let t = TestRepo::new();
+        let original: String = (0..40).map(|i| format!("line {i}\n")).collect();
+        t.write("many.txt", original.as_bytes());
+        t.commit("base");
+        let mut changed: String = (0..40).map(|i| format!("line {i}\n")).collect();
+        changed.push_str("appended line\n");
+        t.write("many.txt", changed.as_bytes());
+        let head = t.commit("append").hash;
+
+        let one = t
+            .repo
+            .commit_diff_with_options(
+                &head,
+                &DiffOptions {
+                    context_lines: Some(1),
+                    ..DiffOptions::default()
+                },
+            )
+            .expect("context 1");
+        let ten = t
+            .repo
+            .commit_diff_with_options(
+                &head,
+                &DiffOptions {
+                    context_lines: Some(10),
+                    ..DiffOptions::default()
+                },
+            )
+            .expect("context 10");
+
+        let count = |files: &[FileDiff]| -> usize {
+            files.iter().map(|f| f.hunks.iter().map(|h| h.lines.len()).sum::<usize>()).sum()
+        };
+        let small = count(&one);
+        let large = count(&ten);
+        assert!(small > 0 && large > small, "context 1={small}, context 10={large}");
+        assert!(small <= 3, "one line of context: {small}");
+        assert!(large >= 10, "ten lines of context: {large}");
+    }
+
+    #[test]
+    fn file_content_at_rev_returns_exact_text_and_flags_binary() {
+        let t = TestRepo::new();
+        t.write("note.txt", b"first\nsecond\nthird\n");
+        t.write("image.bin", b"\x00\x01\x02");
+        let old = t.commit("base").hash;
+        t.write("note.txt", b"changed at HEAD\n");
+        t.commit("edit");
+
+        let blob = t
+            .repo
+            .get_file_content_at_rev(&old, "note.txt")
+            .expect("note at old rev");
+        assert_eq!(blob.path, "note.txt");
+        assert_eq!(blob.rev, old);
+        assert_eq!(blob.content.as_deref(), Some("first\nsecond\nthird\n"));
+        assert!(!blob.is_binary);
+        assert!(!blob.truncated);
+        assert_eq!(blob.size_bytes, 19);
+
+        let binary = t
+            .repo
+            .get_file_content_at_rev(&old, "image.bin")
+            .expect("binary at old rev");
+        assert!(binary.is_binary);
+        assert!(binary.content.is_none());
+        assert_eq!(binary.size_bytes, 3);
+
+        // Strict validation: no traversal, absolute paths, leading dashes or
+        // option-looking revisions reach git.
+        for bad in ["../note.txt", "/etc/passwd", "--help", "a/../note.txt", ""] {
+            assert!(t.repo.get_file_content_at_rev(&old, bad).is_err(), "{bad}");
+        }
+        assert!(t.repo.get_file_content_at_rev("--all", "note.txt").is_err());
+        assert!(t.repo.get_file_content_at_rev(&old, "missing.txt").is_err());
+
+        // The free-function form used by hosts agrees with the method.
+        let via_free = get_file_content_at_rev(&t.dir, &old, "note.txt").expect("free function");
+        assert_eq!(via_free, blob);
     }
 }

@@ -2124,3 +2124,75 @@ body.is-resizing * {
 .conflict-actions { gap: 4px; margin-left: 2px; }
 .conflict-actions button { white-space: nowrap; }
 .conflict-file-item.is-resolved { opacity: 0.62; cursor: default; }
+
+/* GIT-88: diff option toolbar and whole-file view */
+.diff-options-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.diff-option-pill {
+  background: var(--surface-3, #21262d);
+  border: 1px solid var(--border, #30363d);
+  border-radius: 999px;
+  color: var(--text, #c9d1d9);
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 11px;
+  padding: 3px 10px;
+  white-space: nowrap;
+}
+.diff-option-pill.is-active {
+  background: rgba(88, 166, 255, 0.18);
+  border-color: #58a6ff;
+  color: #79c0ff;
+}
+.diff-option-pill:disabled { opacity: 0.45; cursor: not-allowed; }
+.diff-option-context {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-muted, #8b949e);
+  font-size: 11px;
+}
+.diff-option-context select {
+  background: var(--surface-3, #21262d);
+  border: 1px solid var(--border, #30363d);
+  border-radius: 4px;
+  color: var(--text, #c9d1d9);
+  font-family: inherit;
+  font-size: 11px;
+  padding: 2px 4px;
+}
+.diff-hunk-actions--disabled button { opacity: 0.5; cursor: not-allowed; }
+.full-file-view {
+  overflow: auto;
+  height: 100%;
+  background: var(--bg, #0d1117);
+  font-family: var(--font-mono, ui-monospace, Menlo, monospace);
+  font-size: 12px;
+}
+.full-file-message { padding: 16px; color: var(--text-muted, #8b949e); }
+.full-file-header {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border, #30363d);
+  color: var(--text-muted, #8b949e);
+}
+.full-file-path { color: var(--text, #c9d1d9); }
+.full-file-truncated { color: #e3b341; }
+.full-file-code { margin: 0; padding: 6px 0; }
+.full-file-line { display: flex; min-height: 18px; line-height: 18px; }
+.full-file-line-number {
+  flex: 0 0 52px;
+  width: 52px;
+  padding: 0 8px;
+  text-align: right;
+  color: var(--text-faint, #6e7681);
+  user-select: none;
+}
+.full-file-line-content { white-space: pre; padding-right: 16px; }

@@ -10,6 +10,12 @@ import {
 } from './diffLayout';
 import { highlightSyntaxLine, type SyntaxKind } from './syntaxHighlight';
 import { patchRequest, type PatchRequest } from './patchBuilder';
+import {
+  DiffOptionsToolbar,
+  IGNORE_WHITESPACE_STAGE_TIP,
+  useDiffOptions,
+  type DiffPreferences,
+} from './diffOptions';
 
 export interface DiffViewProps {
   files: FileDiff[];
@@ -45,6 +51,18 @@ export interface DiffViewProps {
   staged?: boolean;
   /** Receives a ready-to-send patch; App owns the RPC and confirmation. */
   onApplyPatch?: (request: PatchRequest) => void;
+  /**
+   * GIT-88 options toolbar. `prefs` / `onPrefsChange` may be supplied by a
+   * parent that owns fetching; otherwise the shared persisted prefs are used.
+   */
+  showOptionsToolbar?: boolean;
+  prefs?: DiffPreferences;
+  onPrefsChange?: (next: Partial<DiffPreferences>) => void;
+  /** Optional "View Full File" pill state (driven by FullDiffModal). */
+  showViewFullFile?: boolean;
+  viewFullFile?: boolean;
+  fullFileDisabled?: boolean;
+  onViewFullFileChange?: (enabled: boolean) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -471,6 +489,7 @@ function HunkView({
   selected,
   onApplyPatch,
   onToggleLine,
+  disabledReason,
 }: {
   hunk: DiffHunk;
   path: string;
@@ -481,6 +500,8 @@ function HunkView({
   selected?: ReadonlySet<number>;
   onApplyPatch?: (request: PatchRequest) => void;
   onToggleLine?: (index: number, shift: boolean) => void;
+  /** GIT-88: why hunk/line mutations are unavailable (shown as a tooltip). */
+  disabledReason?: string;
 }): React.ReactElement {
   const rows = React.useMemo(() => pairSplitRows(hunk.lines ?? []), [hunk.lines]);
   const wordMap = React.useMemo(() => buildWordDiffMap(rows), [rows]);
@@ -502,7 +523,29 @@ function HunkView({
       ),
     );
   };
-  const actions = canMutate && onApplyPatch && (
+  const actions = disabledReason ? (
+    <div className="diff-hunk-actions diff-hunk-actions--disabled" style={{ whiteSpace: 'normal' }} title={disabledReason}>
+      <button
+        type="button"
+        className="diff-hunk-action"
+        style={ACTION_STYLE}
+        disabled
+        title={disabledReason}
+      >
+        {staged ? 'Unstage hunk' : 'Stage hunk'}
+      </button>
+      <button
+        type="button"
+        className="diff-hunk-action diff-hunk-action--danger"
+        style={DANGER_STYLE}
+        disabled
+        title={disabledReason}
+      >
+        Discard hunk
+      </button>
+      <span style={{ color: 'var(--text-faint, #6e7681)', fontSize: 10 }}>{disabledReason}</span>
+    </div>
+  ) : canMutate && onApplyPatch && (
     <div className="diff-hunk-actions" style={{ whiteSpace: 'normal' }}>
       {staged ? (
         <>
@@ -663,7 +706,25 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
     mode: mutationMode = 'commit',
     staged = false,
     onApplyPatch,
+    showOptionsToolbar = false,
+    prefs: providedPrefs,
+    onPrefsChange,
+    showViewFullFile = false,
+    viewFullFile = false,
+    fullFileDisabled = false,
+    onViewFullFileChange,
   } = props;
+  // GIT-88: prefs can be controlled by a parent that refetches diffs, or use
+  // the shared persisted values so all mounted viewers stay in sync.
+  const [storedPrefs, updatePrefs] = useDiffOptions();
+  const prefs = providedPrefs ?? storedPrefs;
+  const handlePrefsChange = React.useCallback(
+    (next: Partial<DiffPreferences>) => {
+      if (onPrefsChange) onPrefsChange(next);
+      else updatePrefs(next);
+    },
+    [onPrefsChange, updatePrefs],
+  );
   // Uncontrolled DiffView defaults to unified: a saved "split" preference from
   // the full-diff modal must not leak into narrow sidebars with no toggle.
   const [storedMode, setStoredMode] = useDiffViewMode();
@@ -747,9 +808,21 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
 
   return (
     <div className="diff-view" style={{ overflow: 'auto', height: '100%' }}>
-      {showViewToggle && (
+      {(showViewToggle || showOptionsToolbar) && (
         <div className="diff-view-toolbar">
-          <DiffViewModeToggle mode={mode} onChange={handleModeChange} />
+          {showViewToggle && <DiffViewModeToggle mode={mode} onChange={handleModeChange} />}
+          {showOptionsToolbar && (
+            <DiffOptionsToolbar
+              ignoreWhitespace={prefs.ignoreWhitespace}
+              contextLines={prefs.contextLines}
+              onIgnoreWhitespaceChange={(ignoreWhitespace) => handlePrefsChange({ ignoreWhitespace })}
+              onContextLinesChange={(contextLines) => handlePrefsChange({ contextLines })}
+              showViewFullFile={showViewFullFile}
+              viewFullFile={viewFullFile}
+              viewFullFileDisabled={fullFileDisabled}
+              onViewFullFileChange={onViewFullFileChange}
+            />
+          )}
         </div>
       )}
       {safeFiles.map((file, fileIndex) => {
@@ -865,8 +938,19 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
 
             {!collapsedPaths?.has(file.path) &&
               (file.hunks ?? []).map((hunk, hunkIndex) => {
+                // `-w` patches cannot be reliably applied with `git apply
+                // --cached`, so stage/discard actions are disabled until the
+                // toggle is turned off (GIT-88).
+                const patchable = canMutateFile(file);
+                const disabledReason =
+                  mutationMode === 'working' && prefs.ignoreWhitespace && patchable
+                    ? IGNORE_WHITESPACE_STAGE_TIP
+                    : undefined;
                 const canMutate =
-                  mutationMode === 'working' && Boolean(onApplyPatch) && canMutateFile(file);
+                  mutationMode === 'working' &&
+                  Boolean(onApplyPatch) &&
+                  patchable &&
+                  !prefs.ignoreWhitespace;
                 // Include the side and repo so stale indices from the staged
                 // view or a previous repository can never match this hunk.
                 const key = `${repoPath ?? ''}:${String(staged)}:${file.path}:${fileIndex}:${hunkIndex}:${hunk.header}:${hunk.lines?.length ?? 0}`;
@@ -882,6 +966,7 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
                     selected={selectedLines[key]}
                     onApplyPatch={canMutate ? handleApply : undefined}
                     onToggleLine={canMutate ? (index, shift) => toggleLine(key, index, shift, hunk) : undefined}
+                    disabledReason={disabledReason}
                   />
                 );
               })}

@@ -4,18 +4,25 @@ import {
   getCommitFileDiff,
   getCompareDiff,
   getCompareFileDiff,
+  getFileContentAtRev,
   getWorkingDiff,
   getWorkingFileDiff,
 } from '../api';
 import { OpenFileButton } from '../OpenFileButton';
 import { swapCompare, withThreeDot, type CompareRequest } from '../compare';
-import type { FileDiff, FileDiffSummary } from '../types';
+import type { DiffOptions, FileBlobContent, FileDiff, FileDiffSummary } from '../types';
 import {
   DiffView,
   DiffViewModeToggle,
   statusBadge,
   useDiffViewMode,
 } from './DiffView';
+import {
+  apiDiffOptions,
+  DiffOptionsToolbar,
+  FullFileView,
+  useDiffOptions,
+} from './diffOptions';
 import type { PatchRequest } from './patchBuilder';
 
 /** Where lazily requested patches come from (GIT-64, compare in GIT-75). */
@@ -74,6 +81,19 @@ const BADGE_COLORS: Record<string, { background: string; text: string }> = {
 };
 
 const fileId = (index: number): string => `full-diff-file-${index}`;
+
+/** Revision whose blob backs "View Full File" (null for working-tree diffs). */
+export function fullFileRevision(source: FullDiffSource | null | undefined): string | null {
+  if (!source) return null;
+  if (source.kind === 'commit') return source.hash;
+  if (source.kind === 'compare') return source.target;
+  return null;
+}
+
+/** Full file is only meaningful for files that still exist and are text. */
+export function canViewFullFile(summary: FileDiffSummary | null | undefined): boolean {
+  return Boolean(summary && summary.status !== 'deleted' && !summary.isBinary);
+}
 
 interface ErrorLike {
   message?: unknown;
@@ -143,6 +163,16 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
   // closing the modal and works identically in Tauri and VS Code webviews.
   const [viewMode, setViewMode] = useDiffViewMode();
 
+  // GIT-88: diff options shape every fetched patch; full-file state is local
+  // to the open modal and never persisted as a default.
+  const [prefs, setPrefs] = useDiffOptions();
+  const options: DiffOptions = React.useMemo(() => apiDiffOptions(prefs), [prefs]);
+  const [viewFullFile, setViewFullFile] = React.useState(false);
+  const [fullBlob, setFullBlob] = React.useState<FileBlobContent | null>(null);
+  const [fullLoading, setFullLoading] = React.useState(false);
+  const [fullError, setFullError] = React.useState<string | null>(null);
+  const fullRequestRef = React.useRef(0);
+
   const modalRef = React.useRef<HTMLDivElement | null>(null);
   const closeRef = React.useRef<HTMLButtonElement | null>(null);
   const previousFocus = React.useRef<HTMLElement | null>(null);
@@ -176,6 +206,11 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
     setAllPatches(null);
     setAllLoading(false);
     setAllError(null);
+    setViewFullFile(false);
+    setFullBlob(null);
+    setFullError(null);
+    setFullLoading(false);
+    fullRequestRef.current += 1;
     closeRef.current?.focus();
     return () => {
       previousFocus.current?.focus?.();
@@ -198,7 +233,13 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
       try {
         const patch =
           source.kind === 'commit'
-            ? await getCommitFileDiff(source.repoPath, source.hash, summary.path, summary.oldPath)
+            ? await getCommitFileDiff(
+                source.repoPath,
+                source.hash,
+                summary.path,
+                summary.oldPath,
+                options,
+              )
             : source.kind === 'compare'
               ? await getCompareFileDiff(
                   source.repoPath,
@@ -207,12 +248,14 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
                   source.threeDot,
                   summary.path,
                   summary.oldPath,
+                  options,
                 )
               : await getWorkingFileDiff(
                   source.repoPath,
                   source.staged,
                   summary.path,
                   summary.oldPath,
+                  options,
                 );
         if (requestId !== pathRequestRef.current.get(summary.path)) return;
         setPatches((previous) => ({
@@ -235,7 +278,7 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
         }
       }
     },
-    [source, patches, loadingPaths],
+    [source, patches, loadingPaths, options],
   );
   loadPatchRef.current = loadPatch;
 
@@ -318,6 +361,36 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
   const loadAllRef = React.useRef<(force?: boolean) => Promise<void>>(loadAll);
   loadAllRef.current = loadAll;
 
+  // GIT-88: changing whitespace/context options invalidates every cached
+  // patch, since the same file can now produce a completely different hunk
+  // set. The first render uses the persisted defaults and needs no refetch.
+  const firstOptionsRef = React.useRef(true);
+  React.useEffect(() => {
+    if (firstOptionsRef.current) {
+      firstOptionsRef.current = false;
+      return;
+    }
+    if (!open) return;
+    const { selectedPath: selected, safeFiles: summaries, allPatches: hadAll } = latestRef.current;
+    pathRequestRef.current.clear();
+    allRequestRef.current += 1;
+    setPatches({});
+    setErrors({});
+    setLoadingPaths(new Set());
+    setAllPatches(null);
+    setAllLoading(false);
+    setAllError(null);
+    setCollapsed(new Set());
+    if (selected === null && hadAll) {
+      void loadAllRef.current(true);
+      return;
+    }
+    const summary =
+      summaries.find((candidate) => candidate.path === selected) ?? summaries[0] ?? null;
+    setSelectedPath(summary?.path ?? null);
+    if (summary) void loadPatchRef.current(summary, true);
+  }, [options, open]);
+
   // Switching comparison direction or mode invalidates every cached patch:
   // the same path can have a completely different diff on the new side.
   const resetPatches = React.useCallback(() => {
@@ -398,6 +471,31 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
     (selectedPath === null && !allPatches && allLoading);
   const patchError = selectedPath ? errors[selectedPath] : null;
   const compare = source?.kind === 'compare' ? source : null;
+
+  // GIT-88: full-file view is offered on commit/compare diffs for files that
+  // still exist at the selected revision (deleted/binary files are disabled).
+  const selectedSummary = safeFiles.find((file) => file.path === selectedPath) ?? null;
+  const fullFileRev = fullFileRevision(source);
+  const fullFileEnabled = Boolean(fullFileRev && canViewFullFile(selectedSummary));
+  const showFullFile = viewFullFile && fullFileEnabled;
+
+  React.useEffect(() => {
+    if (!open || !showFullFile || !fullFileRev || !selectedPath || !repoPath) return;
+    const requestId = ++fullRequestRef.current;
+    setFullLoading(true);
+    setFullError(null);
+    setFullBlob(null);
+    void getFileContentAtRev(repoPath, fullFileRev, selectedPath)
+      .then((blob) => {
+        if (requestId === fullRequestRef.current) setFullBlob(blob);
+      })
+      .catch((reason: unknown) => {
+        if (requestId === fullRequestRef.current) setFullError(formatError(reason));
+      })
+      .finally(() => {
+        if (requestId === fullRequestRef.current) setFullLoading(false);
+      });
+  }, [open, showFullFile, fullFileRev, selectedPath, repoPath]);
 
   // Scroll the right pane to the file selected in the left pane.
   React.useEffect(() => {
@@ -508,6 +606,16 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
           {selectedPath && (
             <OpenFileButton repoPath={repoPath} relativePath={selectedPath} />
           )}
+          <DiffOptionsToolbar
+            ignoreWhitespace={prefs.ignoreWhitespace}
+            contextLines={prefs.contextLines}
+            onIgnoreWhitespaceChange={(ignoreWhitespace) => setPrefs({ ignoreWhitespace })}
+            onContextLinesChange={(contextLines) => setPrefs({ contextLines })}
+            showViewFullFile={Boolean(fullFileRev)}
+            viewFullFile={viewFullFile}
+            viewFullFileDisabled={!fullFileEnabled}
+            onViewFullFileChange={setViewFullFile}
+          />
           <DiffViewModeToggle mode={viewMode} onChange={setViewMode} />
           <div className="full-diff-stats" aria-label="Diff summary">
             <span title="Changed files">
@@ -593,14 +701,17 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
                 Could not load all files: {allError}
               </div>
             )}
-            {!mainLoading && !patchError && visibleFiles.length === 0 && (
+            {!showFullFile && !mainLoading && !patchError && visibleFiles.length === 0 && (
               <div className="full-diff-empty">
                 {selectedPath === null
                   ? 'Only files whose patch has been loaded are shown. Select a file (or “All files”) to load its diff.'
                   : 'No patch is available for this file.'}
               </div>
             )}
-            {(mainLoading || visibleFiles.length > 0) && (
+            {showFullFile ? (
+              <FullFileView blob={fullBlob} loading={fullLoading} error={fullError} />
+            ) : (
+              (mainLoading || visibleFiles.length > 0) && (
               <DiffView
                 files={visibleFiles}
                 loading={mainLoading}
@@ -613,6 +724,7 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
                 staged={source?.kind === 'working' ? source.staged : false}
                 onApplyPatch={source?.kind === 'working' ? onApplyPatch : undefined}
               />
+              )
             )}
           </main>
         </div>

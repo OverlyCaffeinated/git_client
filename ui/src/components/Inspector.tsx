@@ -2,6 +2,7 @@ import * as React from 'react';
 import { getCommitDetail, getCommitDiff, getCommitFileDiff, getCommitFiles } from '../api';
 import type { CommitSummary, FileDiff, FileDiffSummary, RepoSnapshot } from '../types';
 import { DiffView, statusBadge } from './DiffView';
+import { apiDiffOptions, useDiffOptions } from './diffOptions';
 
 export interface InspectorProps {
   snapshot: RepoSnapshot;
@@ -128,6 +129,15 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
   const allRequestRef = React.useRef(0);
   const inIndex = commit !== null;
 
+  // GIT-88: commit patches follow the shared diff options; cached patches are
+  // dropped whenever whitespace/context preferences change.
+  const [diffPrefs] = useDiffOptions();
+  const options = React.useMemo(() => apiDiffOptions(diffPrefs), [diffPrefs]);
+
+  React.useEffect(() => {
+    patchCache.current.clear();
+  }, [options]);
+
   React.useEffect(() => {
     setSelectedFile(null);
     setCopied(false);
@@ -188,7 +198,13 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
       setPatchLoading(true);
       setPatchError(null);
       try {
-        const file = await getCommitFileDiff(repoPath, commitHash, summary.path, summary.oldPath);
+        const file = await getCommitFileDiff(
+          repoPath,
+          commitHash,
+          summary.path,
+          summary.oldPath,
+          options,
+        );
         if (requestId !== patchRequestRef.current) return;
         const resolved = file ?? placeholderFile(summary);
         patchCache.current.set(key, resolved);
@@ -201,7 +217,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
         if (requestId === patchRequestRef.current) setPatchLoading(false);
       }
     },
-    [],
+    [options],
   );
   const loadPatchRef = React.useRef(loadPatch);
   loadPatchRef.current = loadPatch;
@@ -257,7 +273,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
         setError(formatError(reason));
       });
     return invalidate;
-  }, [hash, snapshot?.path]);
+  }, [hash, snapshot?.path, options]);
 
   const handleFileClick = (summary: FileDiffSummary): void => {
     setSelectedFile(summary.path);
@@ -273,7 +289,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
     const requestId = ++allRequestRef.current;
     setAllLoading(true);
     setAllError(null);
-    getCommitDiff(snapshot.path, hash)
+    getCommitDiff(snapshot.path, hash, options)
       .then((result) => {
         if (requestId !== allRequestRef.current) return;
         setAllFiles(Array.isArray(result) ? result : []);
@@ -622,7 +638,13 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
 
         {(summaries.length > 0 || loading) && (
           <div style={{ maxHeight: 360, overflow: 'auto', border: '1px solid var(--border, #30363d)', borderRadius: 6 }}>
-            <DiffView files={visibleFiles} loading={diffLoading} repoPath={snapshot.path} viewMode="unified" />
+            <DiffView
+              files={visibleFiles}
+              loading={diffLoading}
+              repoPath={snapshot.path}
+              viewMode="unified"
+              showOptionsToolbar
+            />
           </div>
         )}
       </section>

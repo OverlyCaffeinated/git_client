@@ -24,8 +24,8 @@ use serde_json::Value;
 
 use git_core::{
     root_and_fingerprint, BranchOptions, CommitOptions, ConflictResolution, CreateWorktreeOptions,
-    GitError, GitErrorKind, GitRepo, HistoryOptions, PatchTarget, RebasePlanEntry, RepoWatcher,
-    ResetMode, Result, SnapshotOptions, WatcherState,
+    DiffOptions, GitError, GitErrorKind, GitRepo, HistoryOptions, PatchTarget, RebasePlanEntry,
+    RepoWatcher, ResetMode, Result, SnapshotOptions, WatcherState,
 };
 
 /// Removes an id from the in-flight set when a worker finishes (or panics), so
@@ -477,7 +477,14 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
         "get_commit_diff" => {
             let path = param_string(params, "path")?;
             let hash = param_string(params, "hash")?;
-            to_value(GitRepo::open(&path)?.commit_diff(&hash)?)
+            let options = param_opt_value::<DiffOptions>(params, "options")?.unwrap_or_default();
+            to_value(GitRepo::open(&path)?.commit_diff_with_options(&hash, &options)?)
+        }
+        "get_file_content_at_rev" => {
+            let path = param_string(params, "path")?;
+            let rev = param_string(params, "rev")?;
+            let file_path = param_string(params, "filePath")?;
+            to_value(GitRepo::open(&path)?.get_file_content_at_rev(&rev, &file_path)?)
         }
         "get_commit_files" => {
             let path = param_string(params, "path")?;
@@ -489,7 +496,13 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             let hash = param_string(params, "hash")?;
             let file_path = param_string(params, "filePath")?;
             let old_path = param_opt_value::<String>(params, "oldPath")?;
-            to_value(GitRepo::open(&path)?.commit_file_diff(&hash, &file_path, old_path.as_deref())?)
+            let options = param_opt_value::<DiffOptions>(params, "options")?.unwrap_or_default();
+            to_value(GitRepo::open(&path)?.commit_file_diff_with_options(
+                &hash,
+                &file_path,
+                old_path.as_deref(),
+                &options,
+            )?)
         }
         "get_compare_files" => {
             let path = param_string(params, "path")?;
@@ -505,12 +518,14 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             let three_dot = param_bool(params, "threeDot")?;
             let file_path = param_string(params, "filePath")?;
             let old_path = param_opt_value::<String>(params, "oldPath")?;
-            to_value(GitRepo::open(&path)?.get_compare_file_diff(
+            let options = param_opt_value::<DiffOptions>(params, "options")?.unwrap_or_default();
+            to_value(GitRepo::open(&path)?.get_compare_file_diff_with_options(
                 &base,
                 &target,
                 three_dot,
                 &file_path,
                 old_path.as_deref(),
+                &options,
             )?)
         }
         "get_compare_diff" => {
@@ -518,22 +533,28 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             let base = param_string(params, "base")?;
             let target = param_string(params, "target")?;
             let three_dot = param_bool(params, "threeDot")?;
-            to_value(GitRepo::open(&path)?.get_compare_diff(&base, &target, three_dot)?)
+            let options = param_opt_value::<DiffOptions>(params, "options")?.unwrap_or_default();
+            to_value(GitRepo::open(&path)?.get_compare_diff_with_options(
+                &base, &target, three_dot, &options,
+            )?)
         }
         "get_working_diff" => {
             let path = param_string(params, "path")?;
             let staged = param_bool(params, "staged")?;
-            to_value(GitRepo::open(&path)?.working_diff(staged)?)
+            let options = param_opt_value::<DiffOptions>(params, "options")?.unwrap_or_default();
+            to_value(GitRepo::open(&path)?.working_diff_with_options(staged, &options)?)
         }
         "get_working_file_diff" => {
             let path = param_string(params, "path")?;
             let staged = param_bool(params, "staged")?;
             let file_path = param_string(params, "filePath")?;
             let old_path = param_opt_value::<String>(params, "oldPath")?;
-            to_value(GitRepo::open(&path)?.working_file_diff(
+            let options = param_opt_value::<DiffOptions>(params, "options")?.unwrap_or_default();
+            to_value(GitRepo::open(&path)?.working_file_diff_with_options(
                 staged,
                 &file_path,
                 old_path.as_deref(),
+                &options,
             )?)
         }
         "get_history_page" => {

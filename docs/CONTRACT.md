@@ -740,14 +740,15 @@ for the decision and rationale.
 | `get_snapshot` | `getSnapshot` | `path`, `opts` (optional) | `RepoSnapshot` |
 | `get_status` | `getStatus` | `path` | `WorkingTreeStatus` |
 | `check_external_changes` | `checkExternalChanges` | `path` | `boolean` |
-| `get_commit_diff` | `getCommitDiff` | `path`, `hash` | `FileDiff[]` |
+| `get_commit_diff` | `getCommitDiff` | `path`, `hash`, `options` (optional) | `FileDiff[]` |
+| `get_file_content_at_rev` | `getFileContentAtRev` | `path`, `rev`, `filePath` | `FileBlobContent` |
 | `get_commit_files` | `getCommitFiles` | `path`, `hash` | `FileDiffSummary[]` |
-| `get_commit_file_diff` | `getCommitFileDiff` | `path`, `hash`, `filePath`, `oldPath` | `FileDiff \| null` |
+| `get_commit_file_diff` | `getCommitFileDiff` | `path`, `hash`, `filePath`, `oldPath`, `options` (optional) | `FileDiff \| null` |
 | `get_compare_files` | `getCompareFiles` | `path`, `base`, `target`, `threeDot` | `FileDiffSummary[]` |
-| `get_compare_file_diff` | `getCompareFileDiff` | `path`, `base`, `target`, `threeDot`, `filePath`, `oldPath` | `FileDiff \| null` |
-| `get_compare_diff` | `getCompareDiff` | `path`, `base`, `target`, `threeDot` | `FileDiff[]` |
-| `get_working_diff` | `getWorkingDiff` | `path`, `staged` | `FileDiff[]` |
-| `get_working_file_diff` | `getWorkingFileDiff` | `path`, `staged`, `filePath`, `oldPath` | `FileDiff \| null` |
+| `get_compare_file_diff` | `getCompareFileDiff` | `path`, `base`, `target`, `threeDot`, `filePath`, `oldPath`, `options` (optional) | `FileDiff \| null` |
+| `get_compare_diff` | `getCompareDiff` | `path`, `base`, `target`, `threeDot`, `options` (optional) | `FileDiff[]` |
+| `get_working_diff` | `getWorkingDiff` | `path`, `staged`, `options` (optional) | `FileDiff[]` |
+| `get_working_file_diff` | `getWorkingFileDiff` | `path`, `staged`, `filePath`, `oldPath`, `options` (optional) | `FileDiff \| null` |
 | `get_history_page` | `getHistoryPage` | `path`, `opts` | `HistoryPage` |
 | `get_commit_detail` | `getCommitDetail` | `path`, `hash` | `CommitSummary \| null` |
 | `get_branch_delete_info` | `getBranchDeleteInfo` | `path`, `name` | `BranchDeleteInfo` |
@@ -799,6 +800,45 @@ latter is `null` except for renames), so names containing globs, colons, spaces
 or leading dashes stay exact. The full `getCommitDiff` / `getWorkingDiff`
 endpoints remain only for explicit "load all" actions and are capped at
 `MAX_COMMIT_DIFF_LINES` in total.
+
+### Diff viewer options and full-file view (GIT-88)
+
+All six diff commands above accept an optional `options` object (absent/`null`
+keeps the historical behaviour), so existing callers need no changes:
+
+```ts
+interface DiffOptions {
+  ignoreWhitespace?: boolean | null; // pass -w (--ignore-all-space) when true
+  contextLines?: number | null;      // pass -U<n>, clamped to 0..=10000 in Rust
+}
+```
+
+The four commit/compare diff methods and the two working-tree diff methods have
+`*_with_options` counterparts in `git-core/src/diff.rs` and `staging.rs`; the
+old signatures delegate with `DiffOptions::default()`. Rust never receives a
+raw user string for `-U`: the `u32` is clamped with `.min(10_000)` before the
+flag is appended to the argv. When ignore-whitespace is active on the staging
+diff the UI disables hunk/line stage & discard actions, since `-w` patches
+cannot be reliably applied with `git apply --cached`.
+
+`get_file_content_at_rev(path, rev, filePath)` serves the "View Full File"
+toggle. The rev is trimmed, rejected when empty/leading-dash/NUL and resolved
+with `rev-parse --verify --end-of-options <rev>^{commit}`; the path is a safe
+repo-relative path (no absolute path, `..`, NUL, `.git` component or leading
+dash). The blob is sized with `git cat-file -s <oid>:<path>` and capped at 2 MiB:
+oversized blobs report their true `sizeBytes` with `truncated: true`, NUL bytes
+set `isBinary: true`, and `content` is `null` for binary/oversized blobs.
+
+```ts
+interface FileBlobContent {
+  path: string;
+  rev: string;
+  content: string | null;
+  isBinary: boolean;
+  truncated: boolean;
+  sizeBytes: number;
+}
+```
 
 ```ts
 interface FileDiffSummary {
