@@ -11,12 +11,12 @@ use tauri::State;
 
 use git_core::{
     root_and_fingerprint, BlameResult, BranchDeleteInfo, BranchOptions, CommitOptions,
-    CommitSummary, ConflictFileContent, ConflictResolution, CreateWorktreeOptions, DiffOptions,
-    FileBlobContent, FileDiff, FileDiffSummary, FileHistoryPage, GitCommandLogEntry, GitError,
-    GitErrorKind, GitRepo, HistoryOptions, HistoryPage, OperationOutcome, PatchTarget,
-    PullStrategy, PushOptions, RebasePlanEntry, RebaseTodo, ReflogEntry, RemoteInfo, RepoSnapshot,
-    RepoValidation, RepoWatcher, ResetMode, Result, SnapshotOptions, TagDetails, WatcherState,
-    WorkingTreeStatus,
+    CommitSignature, CommitSummary, ConflictFileContent, ConflictResolution,
+    CreateWorktreeOptions, DiffOptions, FileBlobContent, FileDiff, FileDiffSummary, FileHistoryPage,
+    GitCommandLogEntry, GitError, GitErrorKind, GitRepo, HistoryOptions, HistoryPage,
+    OperationOutcome, PatchTarget, PullStrategy, PushOptions, RebasePlanEntry, RebaseTodo,
+    ReflogEntry, RemoteInfo, RepoCommitConfig, RepoSnapshot, RepoValidation, RepoWatcher, ResetMode,
+    Result, SnapshotOptions, TagDetails, WatcherState, WorkingTreeStatus,
 };
 
 fn repo(path: &str) -> Result<GitRepo> {
@@ -1052,6 +1052,39 @@ pub async fn get_command_log(
 #[tauri::command]
 pub async fn clear_command_log() -> Result<()> {
     blocking(|| git_core::clear_command_log()).await
+}
+
+// --- GIT-98: commit signing, identity and message guides --------------------
+
+/// GIT-98: effective identity / template / gpgsign settings. Read-only, so it
+/// never takes a watcher baseline.
+#[tauri::command]
+pub async fn get_repo_commit_config(path: String) -> Result<RepoCommitConfig> {
+    blocking(move || git_core::get_repo_commit_config(Path::new(&path))).await
+}
+
+/// GIT-98: write the repository-local identity. Like other ref/config mutations
+/// it refreshes `WatcherState` so the next poll cannot report our own change.
+#[tauri::command]
+pub async fn set_repo_identity(
+    path: String,
+    name: String,
+    email: String,
+    state: State<'_, WatcherState>,
+) -> Result<()> {
+    blocking_with_clean(&state, move || {
+        let root = repo(&path)?.root().to_path_buf();
+        git_core::set_repo_identity(&root, &name, &email)?;
+        Ok((root, ()))
+    })
+    .await
+}
+
+/// GIT-98: signature verification for one commit. Read-only; the core sets
+/// `GIT_TERMINAL_PROMPT=0` so no keyserver prompt can block the webview.
+#[tauri::command]
+pub async fn get_commit_signature(path: String, oid: String) -> Result<CommitSignature> {
+    blocking(move || git_core::get_commit_signature(Path::new(&path), &oid)).await
 }
 
 // Ensure GitError is part of the public command surface's error type.

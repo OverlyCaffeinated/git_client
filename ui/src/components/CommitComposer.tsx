@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
-import { getCommitDetail } from '../api';
-import type { CommitSummary } from '../types';
+import { getCommitDetail, setRepoIdentity } from '../api';
+import type { CommitSummary, RepoCommitConfig } from '../types';
 
 export interface CommitComposerProps {
   stagedCount: number;
@@ -35,6 +35,10 @@ export interface CommitComposerProps {
   headHash?: string | null;
   /** HEAD's message when the current history window already contains it. */
   headCommit?: CommitSummary | null;
+  /** GIT-98: effective identity / template / gpgsign for this repository. */
+  commitConfig?: RepoCommitConfig | null;
+  /** GIT-98: let App reload the config after a successful identity save. */
+  onIdentitySaved?: () => void;
   /** Resolves true only when the commit (or amend) actually succeeded. */
   onCommit(summary: string, description: string, amend: boolean): Promise<boolean>;
 }
@@ -43,6 +47,154 @@ const WARN_AT = 50;
 const LIMIT = 72;
 const PUSHED_WARNING =
   'The last commit has already been pushed to upstream. Amending will rewrite history and require a force push.';
+
+/** GIT-98: 50-char subject target, 72-char hard wrap for the body. */
+export type CounterState = 'ok' | 'warn' | 'over';
+
+export function subjectCounterState(length: number): CounterState {
+  if (length > LIMIT) return 'over';
+  if (length > WARN_AT) return 'warn';
+  return 'ok';
+}
+
+/**
+ * GIT-98: read a commit.template as plain text. Git strips `#` comment lines
+ * itself when a template is used as a commit message file, but this composer
+ * submits `-m` strings, so strip them here (otherwise they would be committed)
+ * and split the first non-comment line into the subject.
+ */
+export function parseCommitTemplate(template: string): {
+  summary: string;
+  description: string;
+} {
+  const lines = template
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .filter((line) => !/^\s*#/.test(line));
+  // Drop leading/trailing blank lines but keep interior blank paragraphs.
+  let start = 0;
+  let end = lines.length;
+  while (start < end && !lines[start].trim()) start += 1;
+  while (end > start && !lines[end - 1].trim()) end -= 1;
+  const kept = lines.slice(start, end);
+  const body = kept.slice(1);
+  let bodyStart = 0;
+  while (bodyStart < body.length && !body[bodyStart].trim()) bodyStart += 1;
+  return {
+    summary: kept[0]?.trim() ?? '',
+    description: body.slice(bodyStart).join('\n'),
+  };
+}
+
+/** GIT-98: short identity label shown in the composer footer. */
+export function identityLabel(config: RepoCommitConfig | null | undefined): string {
+  const name = config?.userName?.trim();
+  const email = config?.userEmail?.trim();
+  if (!name || !email) return 'Git identity not configured';
+  return `Committing as ${name} <${email}>`;
+}
+
+export function SubjectCounter({ length }: { length: number }): React.ReactElement {
+  const state = subjectCounterState(length);
+  const color =
+    state === 'over' ? '#dc2626' : state === 'warn' ? '#d97706' : 'var(--muted, #6b7280)';
+  return (
+    <span
+      className="commit-subject-counter"
+      data-counter-state={state}
+      style={{ ...styles.counter, color }}
+      aria-live="polite"
+    >
+      {length} / {WARN_AT}
+      {state === 'over' ? ' — considered too long' : ''}
+    </span>
+  );
+}
+
+export function IdentityPill({
+  config,
+  onEdit,
+}: {
+  config: RepoCommitConfig | null | undefined;
+  onEdit(): void;
+}): React.ReactElement {
+  const configured = Boolean(config?.userName?.trim() && config?.userEmail?.trim());
+  return (
+    <button
+      type="button"
+      className={`identity-pill${configured ? '' : ' identity-pill--missing'}`}
+      onClick={onEdit}
+      title="Edit the identity used for the next commit (repository-local config)"
+      aria-label={identityLabel(config)}
+    >
+      <span aria-hidden="true" className="identity-pill-icon">✎</span>
+      {identityLabel(config)}
+      {config?.gpgSignEnabled && (
+        <span className="identity-pill-key" aria-label="GPG signing enabled" title="Commits will be signed (commit.gpgsign=true)">
+          🔑
+        </span>
+      )}
+    </button>
+  );
+}
+
+export interface EditIdentityPopoverProps {
+  name: string;
+  email: string;
+  saving?: boolean;
+  error?: string | null;
+  onChangeName(name: string): void;
+  onChangeEmail(email: string): void;
+  onSave(): void;
+  onCancel(): void;
+}
+
+export function EditIdentityPopover({
+  name,
+  email,
+  saving = false,
+  error = null,
+  onChangeName,
+  onChangeEmail,
+  onSave,
+  onCancel,
+}: EditIdentityPopoverProps): React.ReactElement {
+  return (
+    <div className="identity-popover" role="dialog" aria-label="Edit Local Identity">
+      <div className="identity-popover-title">Edit Local Identity</div>
+      <label className="identity-popover-label">
+        Name
+        <input
+          aria-label="Local Git name"
+          value={name}
+          disabled={saving}
+          onChange={(event) => onChangeName(event.target.value)}
+        />
+      </label>
+      <label className="identity-popover-label">
+        Email
+        <input
+          aria-label="Local Git email"
+          value={email}
+          disabled={saving}
+          onChange={(event) => onChangeEmail(event.target.value)}
+        />
+      </label>
+      {error && <div className="identity-popover-error" role="alert">{error}</div>}
+      <div className="identity-popover-actions">
+        <button type="button" disabled={saving} onClick={onCancel}>Cancel</button>
+        <button
+          type="button"
+          className="identity-popover-save"
+          disabled={saving || !name.trim() || !email.trim()}
+          onClick={onSave}
+        >
+          {saving ? 'Saving…' : 'Save'}
+        </button>
+      </div>
+    </div>
+  );
+}
 
 const styles: Record<string, CSSProperties> = {
   root: {
@@ -181,11 +333,21 @@ export function CommitComposer({
   repoPath = null,
   headHash = null,
   headCommit = null,
+  commitConfig = null,
+  onIdentitySaved,
   onCommit,
 }: CommitComposerProps) {
   const [summary, setSummary] = useState('');
   const [description, setDescription] = useState('');
   const [amend, setAmend] = useState(false);
+  // GIT-98: identity editor + one-time template prefill state.
+  const [savedIdentity, setSavedIdentity] = useState<{ name: string; email: string } | null>(null);
+  const [identityEditorOpen, setIdentityEditorOpen] = useState(false);
+  const [editName, setEditName] = useState('');
+  const [editEmail, setEditEmail] = useState('');
+  const [identitySaving, setIdentitySaving] = useState(false);
+  const [identityError, setIdentityError] = useState<string | null>(null);
+  const appliedTemplateRef = useRef<string | null>(null);
   // The draft typed before amend mode was enabled is restored when the user
   // toggles back off, so pre-filling HEAD's message never destroys their work.
   const draftBeforeAmend = useRef<{ summary: string; description: string } | null>(null);
@@ -211,6 +373,85 @@ export function CommitComposer({
     draftBeforeAmend.current = null;
   }, [repoPath, headHash, headUnborn]);
 
+  // A saved identity is shown immediately; once App reloads the config the
+  // prop becomes authoritative and the local override can be dropped.
+  useEffect(() => {
+    setSavedIdentity(null);
+  }, [repoPath, commitConfig?.userName, commitConfig?.userEmail]);
+
+  const template = commitConfig?.commitTemplate?.trim() ? commitConfig.commitTemplate : null;
+  const templateKey = `${repoPath ?? ''}\u0000${template ?? ''}`;
+  // Auto-prefill only once per (repo, template), and only while the composer
+  // is empty and not amending — never over text the user already typed.
+  useEffect(() => {
+    if (!template || amend || submitting) return;
+    if (summary.trim() || description.trim()) return;
+    if (appliedTemplateRef.current === templateKey) return;
+    appliedTemplateRef.current = templateKey;
+    const parsed = parseCommitTemplate(template);
+    if (!parsed.summary && !parsed.description) return;
+    setSummary(parsed.summary);
+    setDescription(parsed.description);
+  }, [template, templateKey, amend, submitting]);
+
+  const loadTemplate = () => {
+    if (!template || amend) return;
+    appliedTemplateRef.current = templateKey;
+    const parsed = parseCommitTemplate(template);
+    setSummary(parsed.summary);
+    setDescription(parsed.description);
+  };
+
+  const displayConfig: RepoCommitConfig | null = commitConfig
+    ? {
+        ...commitConfig,
+        userName: savedIdentity?.name ?? commitConfig.userName,
+        userEmail: savedIdentity?.email ?? commitConfig.userEmail,
+      }
+    : savedIdentity
+      ? {
+          userName: savedIdentity.name,
+          userEmail: savedIdentity.email,
+          isLocalIdentity: true,
+          commitTemplate: null,
+          gpgSignEnabled: false,
+        }
+      : null;
+
+  const openIdentityEditor = () => {
+    setEditName(displayConfig?.userName ?? '');
+    setEditEmail(displayConfig?.userEmail ?? '');
+    setIdentityError(null);
+    setIdentityEditorOpen(true);
+  };
+
+  const saveIdentity = async () => {
+    const name = editName.trim();
+    const email = editEmail.trim();
+    if (!name || !email) {
+      setIdentityError('Enter both a name and an email.');
+      return;
+    }
+    if (!repoPath) {
+      setIdentityError('Open a repository before changing its identity.');
+      return;
+    }
+    setIdentitySaving(true);
+    setIdentityError(null);
+    try {
+      await setRepoIdentity(repoPath, name, email);
+      setSavedIdentity({ name, email });
+      setIdentityEditorOpen(false);
+      onIdentitySaved?.();
+    } catch (reason) {
+      setIdentityError(
+        reason instanceof Error ? reason.message : 'Could not save the local identity.',
+      );
+    } finally {
+      setIdentitySaving(false);
+    }
+  };
+
   const trimmedSummary = summary.trim();
   const canCommit =
     trimmedSummary.length > 0 &&
@@ -228,9 +469,6 @@ export function CommitComposer({
   if (!identityOk) guidance.push('Configure git user.name and user.email to enable committing.');
   if (!amend && stagedCount === 0) guidance.push('Stage at least one file before committing.');
   if (trimmedSummary.length === 0) guidance.push('Enter a short commit summary.');
-
-  const counterColor =
-    summary.length > LIMIT ? '#dc2626' : summary.length > WARN_AT ? '#d97706' : 'var(--muted, #6b7280)';
 
   /** Fill only the fields the user left blank with HEAD's subject and body. */
   const applyHeadMessage = (commit: CommitSummary | null) => {
@@ -327,6 +565,19 @@ export function CommitComposer({
         </div>
       )}
 
+      {/* GIT-98: a template is offered while the composer is empty; it is also
+          auto-prefilled once when the config first arrives (see effect above). */}
+      {!amend && template && !summary && !description && (
+        <button
+          type="button"
+          className="commit-load-template"
+          onClick={loadTemplate}
+          title="Pre-fill the message from this repository's commit.template (comment lines are stripped)"
+        >
+          Load Template
+        </button>
+      )}
+
       <div>
         <label style={styles.label} htmlFor="commit-summary">
           Summary <span aria-hidden="true">*</span>
@@ -343,11 +594,8 @@ export function CommitComposer({
           aria-required="true"
         />
         <div style={styles.counterRow}>
-          <span style={{ ...styles.counter, color: counterColor }} aria-live="polite">
-            {summary.length}/{LIMIT}
-            {summary.length > LIMIT ? ' — considered too long' : ''}
-          </span>
-          <span style={styles.hintText}>Keep it under {LIMIT} characters</span>
+          <SubjectCounter length={summary.length} />
+          <span style={styles.hintText}>Subject ≤ {WARN_AT}; wrap the body at {LIMIT}</span>
         </div>
       </div>
 
@@ -355,14 +603,24 @@ export function CommitComposer({
         <label style={styles.label} htmlFor="commit-description">
           Description <span style={{ fontWeight: 400 }}>(optional)</span>
         </label>
-        <textarea
-          id="commit-description"
-          style={styles.textarea}
-          value={description}
-          placeholder="Add more detail about this change…"
-          disabled={submitting}
-          onChange={(event) => setDescription(event.target.value)}
-        />
+        {/* GIT-98: a subtle 72-column guide sits behind the monospace body. */}
+        <div className="commit-body-guide">
+          <textarea
+            id="commit-description"
+            style={{
+              ...styles.textarea,
+              fontFamily: 'var(--font-mono, ui-monospace, Menlo, monospace)',
+              lineHeight: 1.5,
+              whiteSpace: 'pre',
+              overflowX: 'auto',
+            }}
+            value={description}
+            placeholder="Add more detail about this change…"
+            disabled={submitting}
+            onChange={(event) => setDescription(event.target.value)}
+          />
+          <span className="commit-body-guide-line" aria-hidden="true" data-guide-column={LIMIT} />
+        </div>
       </div>
 
       {!canCommit && guidance.length > 0 && (
@@ -392,6 +650,23 @@ export function CommitComposer({
             ? 'Amend commit'
             : `Commit (${stagedCount} staged)`}
       </button>
+
+      {/* GIT-98: identity footer — clicking the pill edits only local config. */}
+      <div className="commit-composer-footer">
+        <IdentityPill config={displayConfig} onEdit={openIdentityEditor} />
+        {identityEditorOpen && (
+          <EditIdentityPopover
+            name={editName}
+            email={editEmail}
+            saving={identitySaving}
+            error={identityError}
+            onChangeName={setEditName}
+            onChangeEmail={setEditEmail}
+            onSave={() => void saveIdentity()}
+            onCancel={() => setIdentityEditorOpen(false)}
+          />
+        )}
+      </div>
     </div>
   );
 }

@@ -82,6 +82,34 @@ pub struct CommitSummary {
     pub body: Option<String>,
 }
 
+/// GIT-98: effective commit-authoring configuration of one repository. The
+/// identity fields are the *effective* values (local override or global/system
+/// fallback); `is_local_identity` says whether a local override is present.
+/// `commit_template` is the plain-text content of `commit.template` (capped at
+/// 64 KiB), never a path or an executable. `gpg_sign_enabled` mirrors
+/// `git config --bool commit.gpgsign`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoCommitConfig {
+    pub user_name: Option<String>,
+    pub user_email: Option<String>,
+    pub is_local_identity: bool,
+    pub commit_template: Option<String>,
+    pub gpg_sign_enabled: bool,
+}
+
+/// GIT-98: signature verification metadata for one commit, read from git's
+/// `%G?` / `%GS` / `%GK` placeholders. `status` is one of `good`, `bad`,
+/// `untrusted`, `expired_key`, `expired_sig`, `revoked`, `no_key`, `unsigned`
+/// (or `unknown` for a code git adds in the future).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitSignature {
+    pub status: String,
+    pub signer: Option<String>,
+    pub key_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", tag = "type", content = "data")]
 pub enum Decoration {

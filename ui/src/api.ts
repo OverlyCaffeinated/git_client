@@ -11,6 +11,7 @@ import type {
   BranchDeleteInfo,
   BranchOptions,
   CommitOptions,
+  CommitSignature,
   CommitSummary,
   ConflictFileContent,
   ConflictResolution,
@@ -31,6 +32,7 @@ import type {
   RebaseTodo,
   ReflogEntry,
   RemoteInfo,
+  RepoCommitConfig,
   RepoSnapshot,
   RepoValidation,
   ResetMode,
@@ -442,3 +444,17 @@ export const getCommandLog = (
 
 export const clearCommandLog = (): Promise<void> =>
   host.invoke<void>('clear_command_log', {});
+
+/* GIT-98: commit signing, identity and message guides. All three commands use
+ * flat camelCase params on every host; only setRepoIdentity mutates config. */
+export const getRepoCommitConfig = (path: string): Promise<RepoCommitConfig> =>
+  host.invoke<RepoCommitConfig>('get_repo_commit_config', { path });
+
+export const setRepoIdentity = (
+  path: string,
+  name: string,
+  email: string,
+): Promise<void> => host.invoke<void>('set_repo_identity', { path, name, email });
+
+export const getCommitSignature = (path: string, oid: string): Promise<CommitSignature> =>
+  host.invoke<CommitSignature>('get_commit_signature', { path, oid });

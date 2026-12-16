@@ -23,6 +23,7 @@ import type {
   OperationOutcome,
   PullStrategy,
   RemoteInfo,
+  RepoCommitConfig,
   RepoSnapshot,
   ResetMode,
   ToastAction,
@@ -353,6 +354,8 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   // GIT-94: the command log console is closed by default so it adds no visual
   // clutter. Filters and fetched entries survive opening/closing the drawer.
+  // GIT-98: identity/template/gpgsign settings for the active repository.
+  const [commitConfig, setCommitConfig] = useState<RepoCommitConfig | null>(null);
   const [commandLogOpen, setCommandLogOpen] = useState(false);
   const [commandLogEntries, setCommandLogEntries] = useState<GitCommandLogEntry[]>([]);
   const [commandLogLoading, setCommandLogLoading] = useState(false);
@@ -876,6 +879,31 @@ export default function App() {
     pushToast,
     diffOptions,
   ]);
+
+  /* ---------- Commit authoring config (GIT-98) ---------- */
+  // The composer needs the effective identity, commit.template and gpgsign
+  // flag. A request id prevents a slower repo's config from overwriting the
+  // active tab's settings after a tab switch.
+  const commitConfigRequestRef = useRef(0);
+  const refreshCommitConfig = useCallback(async () => {
+    const path = repoPath;
+    if (!path) {
+      setCommitConfig(null);
+      return;
+    }
+    const request = ++commitConfigRequestRef.current;
+    try {
+      const config = await api.getRepoCommitConfig(path);
+      if (request === commitConfigRequestRef.current) setCommitConfig(config);
+    } catch {
+      // Config is advisory: identity errors from commit() remain authoritative.
+      if (request === commitConfigRequestRef.current) setCommitConfig(null);
+    }
+  }, [repoPath]);
+
+  useEffect(() => {
+    void refreshCommitConfig();
+  }, [refreshCommitConfig]);
 
   /* ---------- Git command log console (GIT-94) ---------- */
   // A sequence id keeps a slower, older fetch from overwriting the results of
@@ -2912,6 +2940,8 @@ export default function App() {
                     repoPath={repoPath}
                     headHash={headHash}
                     headCommit={headCommit}
+                    commitConfig={commitConfig}
+                    onIdentitySaved={() => void refreshCommitConfig()}
                     onCommit={handleCommit}
                   />
                   {effectiveSelection && (

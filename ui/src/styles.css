@@ -3058,3 +3058,109 @@ body.is-resizing * {
   font-size: 10px;
   overflow-wrap: anywhere;
 }
+
+/* ---- GIT-98: signature badges, 50/72 guides, identity editor ------------ */
+.signature-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.signature-badge--good {
+  background: var(--green-soft);
+  color: var(--green);
+  border-color: var(--green);
+}
+.signature-badge--unverified {
+  background: var(--amber-soft);
+  color: var(--amber);
+  border-color: var(--amber);
+}
+.signature-badge--bad {
+  background: var(--red-soft);
+  color: var(--red);
+  border-color: var(--red);
+}
+.commit-author { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.commit-load-template {
+  align-self: flex-start;
+  padding: 3px 9px;
+  border: 1px solid var(--border, #d1d5db);
+  border-radius: 6px;
+  background: var(--button-bg, transparent);
+  color: var(--accent, #2f7fd4);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.commit-body-guide {
+  position: relative;
+  font-family: var(--font-mono, ui-monospace, Menlo, monospace);
+  font-size: 13px;
+}
+.commit-body-guide-line {
+  position: absolute;
+  left: calc(72ch + 10px);
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--border, #d1d5db);
+  opacity: 0.4;
+  pointer-events: none;
+}
+.commit-composer-footer { position: relative; display: flex; align-items: center; gap: 8px; padding-top: 2px; }
+.identity-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 3px 9px;
+  border: 1px solid var(--border, #d1d5db);
+  border-radius: 12px;
+  background: var(--button-bg, transparent);
+  color: var(--muted, #6b7280);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.identity-pill--missing { color: var(--amber, #d97706); border-style: dashed; }
+.identity-pill-icon { opacity: 0.7; }
+.identity-pill-key { margin-left: 2px; }
+.identity-popover {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 250px;
+  padding: 11px;
+  border: 1px solid var(--border, #d1d5db);
+  border-radius: 8px;
+  background: var(--panel-bg, var(--bg-row, #161b22));
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
+}
+.identity-popover-title { font-size: 12px; font-weight: 650; }
+.identity-popover-label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted, #6b7280); }
+.identity-popover-label input { padding: 5px 7px; font-size: 12px; }
+.identity-popover-error { color: var(--red, #f85149); font-size: 11px; }
+.identity-popover-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.identity-popover-actions button { padding: 4px 10px; font-size: 11px; cursor: pointer; }
+.identity-popover-save {
+  border: 0;
+  border-radius: 5px;
+  background: var(--accent-strong, #2f7fd4);
+  color: #fff;
+  font-weight: 650;
+}
+.identity-popover-save:disabled { opacity: 0.5; cursor: not-allowed; }

@@ -79,6 +79,38 @@ export interface CommitSummary {
   body: string | null;
 }
 
+/** GIT-98: effective commit-authoring settings for the open repository. */
+export interface RepoCommitConfig {
+  /** Effective `user.name` (local override or global/system fallback). */
+  userName: string | null;
+  /** Effective `user.email` (local override or global/system fallback). */
+  userEmail: string | null;
+  /** True when either identity field is overridden in `--local` config. */
+  isLocalIdentity: boolean;
+  /** UTF-8 content of `commit.template`, capped at 64 KiB by the core. */
+  commitTemplate: string | null;
+  /** `git config --bool commit.gpgsign` resolved to true. */
+  gpgSignEnabled: boolean;
+}
+
+/** GIT-98: git's `%G?` verification status plus the optional signer/key id. */
+export type CommitSignatureStatus =
+  | 'good'
+  | 'bad'
+  | 'untrusted'
+  | 'expired_key'
+  | 'expired_sig'
+  | 'revoked'
+  | 'no_key'
+  | 'unsigned'
+  | 'unknown';
+
+export interface CommitSignature {
+  status: CommitSignatureStatus;
+  signer: string | null;
+  keyId: string | null;
+}
+
 /**
  * `Decoration` is ADJACENTLY tagged in Rust:
  * `#[serde(rename_all = "camelCase", tag = "type", content = "data")]`.

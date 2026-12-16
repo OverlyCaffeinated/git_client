@@ -6,16 +6,19 @@
 //! line-based format.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::diff::parse_unified_diff;
 use crate::error::{GitError, GitErrorKind, Result};
 use crate::model::{
-    CommitSummary, Decoration, FileDiff, FileHistoryEntry, FileHistoryPage, FileStatus,
-    HistoryOptions, HistoryPage, HistoryScope,
+    CommitSignature, CommitSummary, Decoration, FileDiff, FileHistoryEntry, FileHistoryPage,
+    FileStatus, HistoryOptions, HistoryPage, HistoryScope,
 };
-use crate::util::{parse_git_timestamp, run_git, run_git_checked, short_hash};
+use crate::util::{
+    parse_git_timestamp, run_git, run_git_checked, run_git_with_env, short_hash,
+};
 use crate::GitRepo;
 
 const RECORD_SEP: char = '\u{1e}';
@@ -354,6 +357,68 @@ pub fn get_file_history(
 /// Free-function form of the command, taking an explicit repository path.
 pub fn get_file_diff_at_commit(repo_path: &Path, oid: &str, file_path: &str) -> Result<FileDiff> {
     GitRepo::open(repo_path)?.get_file_diff_at_commit(oid, file_path)
+}
+
+// --- GIT-98: commit signature verification ----------------------------------
+
+/// Map git's `%G?` single-letter signature code to the wire status used by
+/// both hosts and the UI. Unknown future codes stay honest instead of being
+/// reported as a verified signature.
+fn signature_status(code: char) -> &'static str {
+    match code {
+        'G' => "good",
+        'B' => "bad",
+        'U' => "untrusted",
+        'X' => "expired_key",
+        'Y' => "expired_sig",
+        'R' => "revoked",
+        'E' => "no_key",
+        'N' => "unsigned",
+        _ => "unknown",
+    }
+}
+
+/// Git renders an absent `%GS`/`%GK` atom as an empty field.
+fn signature_field(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// Parse `git log -1 --format=%G?%x00%GS%x00%GK` output. Git appends one
+/// newline after the format; trimming it keeps empty trailing fields empty
+/// instead of turning them into "\n" signer/key values.
+fn parse_signature(stdout: &[u8]) -> CommitSignature {
+    let text = String::from_utf8_lossy(stdout);
+    let body = text.trim_end_matches(['\n', '\r']);
+    let mut fields = body.split('\0');
+    let code = fields
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .next()
+        .unwrap_or('?');
+
+    CommitSignature {
+        status: signature_status(code).to_string(),
+        signer: signature_field(fields.next().unwrap_or("")),
+        key_id: signature_field(fields.next().unwrap_or("")),
+    }
+}
+
+/// GIT-98: signature status/signer/key of one commit. The OID is resolved
+/// before it reaches git, and `GIT_TERMINAL_PROMPT=0` (already set by the
+/// shared command builder) is repeated here so a missing GPG agent/keyserver
+/// can never turn this read into an interactive prompt.
+pub fn get_commit_signature(repo_path: &Path, oid: &str) -> Result<CommitSignature> {
+    let root = GitRepo::open(repo_path)?.root().to_path_buf();
+    let oid = resolve_history_oid(&root, oid)?;
+    let output = run_git_with_env(
+        &root,
+        ["log", "-1", "--format=%G?%x00%GS%x00%GK", oid.as_str()],
+        &[("GIT_TERMINAL_PROMPT", OsString::from("0"))],
+    )?;
+    Ok(parse_signature(&output.stdout))
 }
 
 /// Verify a user-supplied OID without letting it become a git option or an
@@ -2071,5 +2136,56 @@ mod tests {
                 .any(|hunk| hunk.lines.iter().any(|line| line.content == "from feature")),
             "merge diff missing added file: {diff:?}"
         );
+    }
+
+    // --- GIT-98: signature parsing and unsigned commits ---------------------
+
+    #[test]
+    fn parse_signature_covers_every_git_status_code() {
+        for (code, status) in [
+            ('G', "good"),
+            ('B', "bad"),
+            ('U', "untrusted"),
+            ('X', "expired_key"),
+            ('Y', "expired_sig"),
+            ('R', "revoked"),
+            ('E', "no_key"),
+            ('N', "unsigned"),
+        ] {
+            let line = format!("{code}\0Ada Lovelace\0ABCDEF0123456789\n");
+            let parsed = parse_signature(line.as_bytes());
+            assert_eq!(parsed.status, status, "code {code}");
+            assert_eq!(parsed.signer.as_deref(), Some("Ada Lovelace"));
+            assert_eq!(parsed.key_id.as_deref(), Some("ABCDEF0123456789"));
+        }
+        // Unknown future codes must never be silently presented as "good".
+        assert_eq!(parse_signature(b"?\0\0\n").status, "unknown");
+    }
+
+    #[test]
+    fn parse_signature_treats_empty_signer_and_key_as_null() {
+        let parsed = parse_signature(b"N\0\0\n");
+        assert_eq!(parsed.status, "unsigned");
+        assert_eq!(parsed.signer, None);
+        assert_eq!(parsed.key_id, None);
+    }
+
+    #[test]
+    fn unsigned_commit_returns_unsigned_signature() {
+        let repo = init("signature");
+        let hash = commit_file(&repo.path, "a.txt", "unsigned commit");
+        let signature = get_commit_signature(&repo.path, &hash).expect("signature");
+        assert_eq!(signature.status, "unsigned");
+        assert_eq!(signature.signer, None);
+        assert_eq!(signature.key_id, None);
+
+        let err = get_commit_signature(&repo.path, "--all").expect_err("option injection");
+        assert_eq!(err.kind, GitErrorKind::Other);
+        let missing = get_commit_signature(&repo.path, "no-such-commit").expect_err("unknown oid");
+        assert_eq!(missing.kind, GitErrorKind::BranchNotFound);
+
+        // A short hash is accepted but always resolved to a full OID first.
+        let short = get_commit_signature(&repo.path, &hash[..8]).expect("short oid");
+        assert_eq!(short.status, "unsigned");
     }
 }
