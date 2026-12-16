@@ -26,6 +26,7 @@ export type ShortcutId =
   | 'toggleShortcuts'
   | 'toggleLeftSidebar'
   | 'toggleRightSidebar'
+  | 'toggleCommandLog'
   | 'palette'
   | 'paletteFallback'
   | 'escape';
@@ -45,6 +46,7 @@ export const SHORTCUT_IDS: readonly ShortcutId[] = [
   'toggleShortcuts',
   'toggleLeftSidebar',
   'toggleRightSidebar',
+  'toggleCommandLog',
   'palette',
   'paletteFallback',
   'escape',
@@ -67,6 +69,8 @@ const VSCODE_DISABLED: ReadonlySet<ShortcutId> = new Set<ShortcutId>([
   'closeTab',
   'newBranch',
   'jumpHead',
+  // Ctrl/Cmd+Shift+L is "select all occurrences" in the VS Code workbench.
+  'toggleCommandLog',
   'palette',
 ]);
 
@@ -151,4 +155,23 @@ export function isPaneToggleShortcut(
     return 'toggleRightSidebar';
   }
   return null;
+}
+
+/**
+ * Ctrl/Cmd+Shift+L toggles the Git command log drawer (GIT-94). It is a
+ * distinct chord (not a single-key mod action) so it can be checked before the
+ * `!shiftKey` guard in the keyboard hook. VS Code owns Ctrl+Shift+L for
+ * "select all occurrences", so policy disables the chord in that host and the
+ * command palette / toolbar button become the way in.
+ */
+export function isCommandLogShortcut(
+  event: KeyState,
+  hostKind: ShortcutHostKind,
+  isMac = detectMacPlatform(),
+): boolean {
+  if (!isShortcutEnabled(hostKind, 'toggleCommandLog')) return false;
+  const mod = isMac ? !!event.metaKey : !!event.ctrlKey;
+  const otherMod = isMac ? !!event.ctrlKey : !!event.metaKey;
+  if (!mod || otherMod || !event.shiftKey || event.altKey) return false;
+  return event.key.toLowerCase() === 'l' || event.code === 'KeyL';
 }

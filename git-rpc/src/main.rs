@@ -988,6 +988,17 @@ fn dispatch(method: &str, params: &serde_json::Map<String, Value>, watchers: &Wa
             let path = param_string(params, "path")?;
             to_value(GitRepo::open(&path)?.head_label()?)
         }
+        // GIT-94: the command log lives in process memory; no repository is
+        // opened and no watcher baseline is refreshed on either host.
+        "get_command_log" => {
+            let repo_path = param_opt_value::<String>(params, "repoPath")?;
+            let limit = param_opt_value::<usize>(params, "limit")?;
+            to_value(git_core::get_command_log(repo_path, limit)?)
+        }
+        "clear_command_log" => {
+            git_core::clear_command_log()?;
+            to_value(())
+        }
         _ => {
             eprintln!("git-rpc: unknown method: {method}");
             Err(protocol_error(format!("Unknown method: {method}")))

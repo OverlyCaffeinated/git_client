@@ -32,6 +32,10 @@ export interface TopBarProps {
   rightVisible?: boolean;
   onToggleLeftSidebar?: () => void;
   onToggleRightSidebar?: () => void;
+  /** GIT-94: toggles the collapsible git command log console. */
+  onToggleCommandLog?: () => void;
+  /** Whether the command log drawer is currently visible. */
+  commandLogOpen?: boolean;
 }
 
 /**
@@ -97,6 +101,8 @@ export function TopBar({
   rightVisible = true,
   onToggleLeftSidebar,
   onToggleRightSidebar,
+  onToggleCommandLog,
+  commandLogOpen = false,
 }: TopBarProps) {
   const {
     repoPath,
@@ -333,6 +339,19 @@ export function TopBar({
       )}
 
       <div className="topbar-actions">
+        {onToggleCommandLog && (
+          <button
+            className={`btn btn--ghost btn--small git-log-toggle${
+              commandLogOpen ? ' git-log-toggle--active' : ''
+            }`}
+            type="button"
+            onClick={onToggleCommandLog}
+            aria-pressed={commandLogOpen}
+            title="Toggle Git command log (Ctrl/Cmd+Shift+L)"
+          >
+            Git Log
+          </button>
+        )}
         {onPalette && (
           <button
             className="btn btn--icon palette-trigger"

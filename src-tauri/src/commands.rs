@@ -12,10 +12,10 @@ use tauri::State;
 use git_core::{
     root_and_fingerprint, BlameResult, BranchDeleteInfo, BranchOptions, CommitOptions,
     CommitSummary, ConflictFileContent, ConflictResolution, CreateWorktreeOptions, DiffOptions,
-    FileBlobContent, FileDiff, FileDiffSummary, FileHistoryPage, GitError, GitErrorKind, GitRepo,
-    HistoryOptions, HistoryPage, OperationOutcome, PatchTarget, RebasePlanEntry, RebaseTodo,
-    RepoSnapshot, RepoValidation, RepoWatcher, ResetMode, Result, SnapshotOptions, TagDetails,
-    WatcherState, WorkingTreeStatus,
+    FileBlobContent, FileDiff, FileDiffSummary, FileHistoryPage, GitCommandLogEntry, GitError,
+    GitErrorKind, GitRepo, HistoryOptions, HistoryPage, OperationOutcome, PatchTarget,
+    RebasePlanEntry, RebaseTodo, RepoSnapshot, RepoValidation, RepoWatcher, ResetMode, Result,
+    SnapshotOptions, TagDetails, WatcherState, WorkingTreeStatus,
 };
 
 fn repo(path: &str) -> Result<GitRepo> {
@@ -901,6 +901,24 @@ pub async fn prune_worktrees(path: String, state: State<'_, WatcherState>) -> Re
 #[tauri::command]
 pub async fn head_label(path: String) -> Result<String> {
     blocking(move || repo(&path)?.head_label()).await
+}
+
+/// GIT-94: the activity log is an in-memory ring buffer, not a repo mutation —
+/// no `WatcherState` baseline is taken. Both params stay flat camelCase on the
+/// wire (`repoPath`, `limit`) and the core clamps `limit` to 200 entries.
+#[tauri::command]
+pub async fn get_command_log(
+    repo_path: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<GitCommandLogEntry>> {
+    blocking(move || git_core::get_command_log(repo_path, limit)).await
+}
+
+/// GIT-94: clear the in-memory log. Like the read above, this never touches a
+/// repository and therefore needs no watcher refresh.
+#[tauri::command]
+pub async fn clear_command_log() -> Result<()> {
+    blocking(|| git_core::clear_command_log()).await
 }
 
 // Ensure GitError is part of the public command surface's error type.

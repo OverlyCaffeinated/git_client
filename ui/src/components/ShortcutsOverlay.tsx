@@ -78,6 +78,11 @@ function groupsFor(mod: string, hostKind: ShortcutHostKind): ShortcutGroup[] {
       items: [
         { id: 'toggleLeftSidebar', keys: [mod, '['], label: 'Toggle left sidebar' },
         { id: 'toggleRightSidebar', keys: [mod, ']'], label: 'Toggle right sidebar' },
+        {
+          id: 'toggleCommandLog',
+          keys: [mod, 'Shift', 'L'],
+          label: 'Toggle Git command log',
+        },
       ],
     },
     {

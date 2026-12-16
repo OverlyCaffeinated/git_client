@@ -5,6 +5,7 @@
 //! The whole crate returns one [`error::GitError`] type, which the UI translates
 //! into actionable notifications (GIT-25).
 
+pub mod activity;
 pub mod blame;
 pub mod branches;
 pub mod commit;
@@ -25,6 +26,9 @@ pub mod util;
 pub mod watcher;
 pub mod worktrees;
 
+// GIT-94: the activity ring buffer is process-global and needs no `GitRepo`
+// handle; both hosts expose these two functions as plain commands.
+pub use activity::{clear_command_log, get_command_log, GitCommandLogEntry};
 pub use blame::{get_file_blame, BlameCommitMeta, BlameLine, BlameResult};
 pub use conflicts::{get_conflict_file, resolve_conflict_file, ConflictFileContent, ConflictKind, ConflictResolution};
 pub use diff::{get_file_content_at_rev, DiffOptions, FileBlobContent};

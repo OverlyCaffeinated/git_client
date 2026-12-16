@@ -25,6 +25,7 @@ const read = (relative) => readFileSync(join(root, relative), 'utf8');
 
 const sources = {
   ui: read('ui/src/api.ts'),
+  activity: read('git-core/src/activity.rs'),
   blame: read('git-core/src/blame.rs'),
   tauri: read('src-tauri/src/commands.rs'),
   lib: read('src-tauri/src/lib.rs'),
@@ -438,6 +439,67 @@ if (!hasCamelCaseSerde(sources.model, 'TagDetails')) {
 }
 if (!/Tag management & annotated tag details \(GIT-92\)/.test(sources.doc)) {
   fail('docs/CONTRACT.md must document the GIT-92 tag details contract');
+}
+
+// GIT-94: the activity console crosses all three surfaces with flat camelCase
+// keys. These commands are in-memory only, so neither host may refresh the
+// watcher for them (unlike the mutation guards above).
+for (const [method, key] of [
+  ['get_command_log', 'repoPath'],
+  ['get_command_log', 'limit'],
+]) {
+  if (!ui.get(method)?.params.has(key)) fail(`${method}: UI does not send camelCase key '${key}' (GIT-94)`);
+  if (!tauri.get(method)?.has(key)) fail(`${method}: Tauri does not accept camelCase key '${key}' (GIT-94)`);
+  if (!rpc.get(method)?.has(key)) fail(`${method}: git-rpc does not read camelCase key '${key}' (GIT-94)`);
+}
+for (const [surface, source, methodName] of [
+  ['Tauri', sources.tauri, 'pub async fn get_command_log('],
+  ['git-rpc', sources.rpc, '"get_command_log" =>'],
+  ['Tauri', sources.tauri, 'pub async fn clear_command_log('],
+  ['git-rpc', sources.rpc, '"clear_command_log" =>'],
+]) {
+  const at = source.indexOf(methodName);
+  if (at === -1 || /blocking_with_clean/.test(source.slice(at, at + 700))) {
+    fail(`${methodName}: ${surface} must not refresh WatcherState (GIT-94)`);
+  }
+}
+requireFields(
+  sources.types,
+  'export interface GitCommandLogEntry {',
+  [
+    'id',
+    'timestampMs',
+    'repoPath',
+    'args',
+    'exitCode',
+    'durationMs',
+    'stdoutPreview',
+    'stderrPreview',
+    'isMutation',
+  ],
+  'GitCommandLogEntry (ui/src/types.ts)',
+);
+requireFields(
+  sources.activity,
+  'pub struct GitCommandLogEntry {',
+  [
+    'pub id',
+    'pub timestamp_ms',
+    'pub repo_path',
+    'pub args',
+    'pub exit_code',
+    'pub duration_ms',
+    'pub stdout_preview',
+    'pub stderr_preview',
+    'pub is_mutation',
+  ],
+  'GitCommandLogEntry (git-core/src/activity.rs)',
+);
+if (!hasCamelCaseSerde(sources.activity, 'GitCommandLogEntry')) {
+  fail('GitCommandLogEntry (git-core/src/activity.rs) must use #[serde(rename_all = "camelCase")]');
+}
+if (!/Git command log console \(GIT-94\)/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document the GIT-94 command log console');
 }
 
 // GIT-84: applying an interactive rebase can stop at a conflict or `edit`, so
