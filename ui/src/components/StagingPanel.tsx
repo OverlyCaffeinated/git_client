@@ -20,6 +20,8 @@ export interface StagingPanelProps {
   /** GIT-83: quick one-click resolutions from the conflict row. */
   onUseOurs(path: string): void;
   onUseTheirs(path: string): void;
+  /** GIT-86: show the commit history of one tracked file. */
+  onFileHistory?(path: string): void;
   /** GIT-87: blame a tracked working-tree file at HEAD. */
   onBlame?(path: string): void;
 }
@@ -248,6 +250,7 @@ interface FileRowProps {
   onResolve(): void;
   onUseOurs(): void;
   onUseTheirs(): void;
+  onFileHistory?(): void;
   onBlame?(): void;
 }
 
@@ -262,6 +265,7 @@ function FileRow({
   onResolve,
   onUseOurs,
   onUseTheirs,
+  onFileHistory,
   onBlame,
 }: FileRowProps) {
   const actionLabel = staged ? 'Unstage' : 'Stage';
@@ -269,6 +273,8 @@ function FileRow({
   const isFolder = change.path.endsWith('/');
   const isUntracked = change.status === 'untracked' || isFolder;
   const discardLabel = `${isUntracked ? 'Delete' : 'Discard'} ${change.path}`;
+  // An untracked file has never been committed, so its history is always empty.
+  const canHistory = !isUntracked && !!onFileHistory;
   return (
     <div style={styles.row} className="staging-row">
       <input
@@ -353,6 +359,18 @@ function FileRow({
           </button>
         </span>
       )}
+      {canHistory && (
+        <button
+          type="button"
+          style={styles.miniButton}
+          className="row-action--history"
+          onClick={onFileHistory}
+          aria-label={`File history for ${change.path}`}
+          title={`Show the commit history of ${change.path}`}
+        >
+          History
+        </button>
+      )}
       {onBlame && !isUntracked && (
         <button
           type="button"
@@ -386,6 +404,7 @@ interface FileSectionProps {
   onResolve(path: string): void;
   onUseOurs(path: string): void;
   onUseTheirs(path: string): void;
+  onFileHistory?(path: string): void;
   onBlame?(path: string): void;
 }
 
@@ -404,6 +423,7 @@ function FileSection({
   onResolve,
   onUseOurs,
   onUseTheirs,
+  onFileHistory,
   onBlame,
 }: FileSectionProps) {
   const prefix = staged ? 's:' : 'u:';
@@ -463,6 +483,7 @@ function FileSection({
                 onResolve={() => onResolve(change.path)}
                 onUseOurs={() => onUseOurs(change.path)}
                 onUseTheirs={() => onUseTheirs(change.path)}
+                onFileHistory={onFileHistory ? () => onFileHistory(change.path) : undefined}
                 onBlame={onBlame ? () => onBlame(change.path) : undefined}
               />
             );
@@ -486,6 +507,7 @@ export function StagingPanel({
   onResolve,
   onUseOurs,
   onUseTheirs,
+  onFileHistory,
   onBlame,
 }: StagingPanelProps) {
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
@@ -631,6 +653,7 @@ export function StagingPanel({
             onResolve={onResolve}
             onUseOurs={onUseOurs}
             onUseTheirs={onUseTheirs}
+            onFileHistory={onFileHistory}
             onBlame={onBlame}
           />
           <FileSection
@@ -648,6 +671,7 @@ export function StagingPanel({
             onResolve={onResolve}
             onUseOurs={onUseOurs}
             onUseTheirs={onUseTheirs}
+            onFileHistory={onFileHistory}
             onBlame={onBlame}
           />
         </>

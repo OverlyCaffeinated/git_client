@@ -530,7 +530,8 @@ export const getSnapshot = (path: string): Promise<RepoSnapshot> =>
   invoke('get_snapshot', { path });
 ```
 Also export `openRepository`, `validatePath`, `getCommitDiff`,
-`getCommitFiles`, `getCommitFileDiff`, `getWorkingDiff`, `getWorkingFileDiff`,
+`getCommitFiles`, `getCommitFileDiff`, `getFileHistory`, `getFileDiffAtCommit`,
+`getWorkingDiff`, `getWorkingFileDiff`,
 `getHistoryPage`, `getCommitDetail`, `getBranchDeleteInfo`,
 `checkoutBranch`, `createBranch`, `deleteBranch`, `mergeBranch`, `rebaseBranch`,
 `renameBranch`, `continueOperation`, `abortOperation`, `stageFiles`,
@@ -740,15 +741,18 @@ for the decision and rationale.
 | `get_snapshot` | `getSnapshot` | `path`, `opts` (optional) | `RepoSnapshot` |
 | `get_status` | `getStatus` | `path` | `WorkingTreeStatus` |
 | `check_external_changes` | `checkExternalChanges` | `path` | `boolean` |
-| `get_commit_diff` | `getCommitDiff` | `path`, `hash` | `FileDiff[]` |
+| `get_commit_diff` | `getCommitDiff` | `path`, `hash`, `options` (optional) | `FileDiff[]` |
+| `get_file_content_at_rev` | `getFileContentAtRev` | `path`, `rev`, `filePath` | `FileBlobContent` |
 | `get_commit_files` | `getCommitFiles` | `path`, `hash` | `FileDiffSummary[]` |
-| `get_commit_file_diff` | `getCommitFileDiff` | `path`, `hash`, `filePath`, `oldPath` | `FileDiff \| null` |
+| `get_commit_file_diff` | `getCommitFileDiff` | `path`, `hash`, `filePath`, `oldPath`, `options` (optional) | `FileDiff \| null` |
 | `get_file_blame` | `getFileBlame` | `path`, `filePath`, `rev` | `BlameResult` |
+| `get_file_history` | `getFileHistory` | `path`, `filePath`, `maxCount`, `skip` | `FileHistoryPage` |
+| `get_file_diff_at_commit` | `getFileDiffAtCommit` | `path`, `oid`, `filePath` | `FileDiff` |
 | `get_compare_files` | `getCompareFiles` | `path`, `base`, `target`, `threeDot` | `FileDiffSummary[]` |
-| `get_compare_file_diff` | `getCompareFileDiff` | `path`, `base`, `target`, `threeDot`, `filePath`, `oldPath` | `FileDiff \| null` |
-| `get_compare_diff` | `getCompareDiff` | `path`, `base`, `target`, `threeDot` | `FileDiff[]` |
-| `get_working_diff` | `getWorkingDiff` | `path`, `staged` | `FileDiff[]` |
-| `get_working_file_diff` | `getWorkingFileDiff` | `path`, `staged`, `filePath`, `oldPath` | `FileDiff \| null` |
+| `get_compare_file_diff` | `getCompareFileDiff` | `path`, `base`, `target`, `threeDot`, `filePath`, `oldPath`, `options` (optional) | `FileDiff \| null` |
+| `get_compare_diff` | `getCompareDiff` | `path`, `base`, `target`, `threeDot`, `options` (optional) | `FileDiff[]` |
+| `get_working_diff` | `getWorkingDiff` | `path`, `staged`, `options` (optional) | `FileDiff[]` |
+| `get_working_file_diff` | `getWorkingFileDiff` | `path`, `staged`, `filePath`, `oldPath`, `options` (optional) | `FileDiff \| null` |
 | `get_history_page` | `getHistoryPage` | `path`, `opts` | `HistoryPage` |
 | `get_commit_detail` | `getCommitDetail` | `path`, `hash` | `CommitSummary \| null` |
 | `get_branch_delete_info` | `getBranchDeleteInfo` | `path`, `name` | `BranchDeleteInfo` |
@@ -801,6 +805,45 @@ or leading dashes stay exact. The full `getCommitDiff` / `getWorkingDiff`
 endpoints remain only for explicit "load all" actions and are capped at
 `MAX_COMMIT_DIFF_LINES` in total.
 
+### Diff viewer options and full-file view (GIT-88)
+
+All six diff commands above accept an optional `options` object (absent/`null`
+keeps the historical behaviour), so existing callers need no changes:
+
+```ts
+interface DiffOptions {
+  ignoreWhitespace?: boolean | null; // pass -w (--ignore-all-space) when true
+  contextLines?: number | null;      // pass -U<n>, clamped to 0..=10000 in Rust
+}
+```
+
+The four commit/compare diff methods and the two working-tree diff methods have
+`*_with_options` counterparts in `git-core/src/diff.rs` and `staging.rs`; the
+old signatures delegate with `DiffOptions::default()`. Rust never receives a
+raw user string for `-U`: the `u32` is clamped with `.min(10_000)` before the
+flag is appended to the argv. When ignore-whitespace is active on the staging
+diff the UI disables hunk/line stage & discard actions, since `-w` patches
+cannot be reliably applied with `git apply --cached`.
+
+`get_file_content_at_rev(path, rev, filePath)` serves the "View Full File"
+toggle. The rev is trimmed, rejected when empty/leading-dash/NUL and resolved
+with `rev-parse --verify --end-of-options <rev>^{commit}`; the path is a safe
+repo-relative path (no absolute path, `..`, NUL, `.git` component or leading
+dash). The blob is sized with `git cat-file -s <oid>:<path>` and capped at 2 MiB:
+oversized blobs report their true `sizeBytes` with `truncated: true`, NUL bytes
+set `isBinary: true`, and `content` is `null` for binary/oversized blobs.
+
+```ts
+interface FileBlobContent {
+  path: string;
+  rev: string;
+  content: string | null;
+  isBinary: boolean;
+  truncated: boolean;
+  sizeBytes: number;
+}
+```
+
 ```ts
 interface FileDiffSummary {
   path: string;
@@ -809,6 +852,62 @@ interface FileDiffSummary {
   additions: number;
   deletions: number;
   isBinary: boolean;
+}
+```
+
+### Per-file history (GIT-86)
+
+Two read-only commands add a dedicated file-history viewer. Both are implemented
+in `git-core/src/history.rs` (free functions re-exported from `lib.rs`) and
+wired identically through the Tauri command list and the `git-rpc` dispatcher:
+
+```ts
+getFileHistory(path, filePath, maxCount?, skip?): Promise<FileHistoryPage>
+getFileDiffAtCommit(path, oid, filePath): Promise<FileDiff>
+```
+
+`getFileHistory` runs
+`git --literal-pathspecs log --follow --name-status -z --max-count=<limit+1>
+--skip=<skip> -- <file_path>` and parses the NUL-delimited name-status records.
+The `filePath` is validated as a repo-relative path (no `..`, no leading `-`,
+no NUL, no `.git` component), backslashes are normalized to `/`, and the global
+`--literal-pathspecs` plus the `--` separator keep spaces, tabs, quotes and glob
+characters literal. `%x1e`/`%x1f` bracket the commit metadata so a multi-word
+subject cannot shift the following fields. One extra record answers `hasMore`
+without a second walk; `maxCount` defaults to 50 and is clamped to 1..=5000.
+
+Each `FileHistoryEntry` is camelCase (`oid`, `shortOid`, `summary`, `authorName`,
+`authorEmail`, `timestamp` in milliseconds, `status` as `A`/`M`/`D`/`R`/`C`/`T`,
+`pathAtCommit`, `previousPath`). `pathAtCommit` is the path the file had *at that
+commit*: for a `git mv old.ts new.ts`, the rename entry has `pathAtCommit:
+"new.ts"` and `previousPath: "old.ts"`, while older commits report
+`pathAtCommit: "old.ts"`. The UI therefore fetches the patch with the path that
+was current at the selected commit.
+
+`getFileDiffAtCommit` verifies `oid` with
+`git rev-parse --verify --end-of-options <oid>^{commit}`, validates `filePath`,
+then runs `git show --format= --patch -M --root -- <file_path>` (with
+`-c core.quotePath=false`, `--literal-pathspecs`, `--no-color` and
+`--no-ext-diff`). `--root` includes root commits and the shared unified-diff
+parser builds the same `FileDiff` model used by every other diff endpoint. An
+untracked file yields an empty `FileHistoryPage` rather than an error, and the UI
+shows “No commit history for this file yet”.
+
+```ts
+interface FileHistoryEntry {
+  oid: string;
+  shortOid: string;
+  summary: string;
+  authorName: string;
+  authorEmail: string;
+  timestamp: number;
+  status: 'A' | 'M' | 'D' | 'R' | 'C' | 'T' | 'U';
+  pathAtCommit: string;
+  previousPath: string | null;
+}
+interface FileHistoryPage {
+  entries: FileHistoryEntry[];
+  hasMore: boolean;
 }
 ```
 

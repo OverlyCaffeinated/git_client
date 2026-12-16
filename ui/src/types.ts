@@ -131,6 +131,31 @@ export interface HistoryPage {
   anchor: string | null;
 }
 
+/** Single-letter status of one GIT-86 file-history entry. */
+export type FileHistoryStatus = 'A' | 'M' | 'D' | 'R' | 'C' | 'T' | 'U';
+
+/** One commit that touched a file (GIT-86), following renames backwards. */
+export interface FileHistoryEntry {
+  oid: string;
+  shortOid: string;
+  summary: string;
+  authorName: string;
+  authorEmail: string;
+  /** Unix timestamp in milliseconds. */
+  timestamp: number;
+  status: FileHistoryStatus;
+  /** Path the file had at this commit (use this for the diff at that commit). */
+  pathAtCommit: string;
+  /** Old path for a rename/copy; shown as `renamed from <previousPath>`. */
+  previousPath: string | null;
+}
+
+/** One page of per-file history; `hasMore` drives the Load more button. */
+export interface FileHistoryPage {
+  entries: FileHistoryEntry[];
+  hasMore: boolean;
+}
+
 /** On-demand details for the delete-branch confirmation dialog. */
 export interface BranchDeleteInfo {
   name: string;
@@ -295,6 +320,26 @@ export interface RepoSnapshot {
   historyLimit: number;
   /** HEAD OID for 'currentBranch'; pass as `HistoryOptions.anchorHash`. */
   historyAnchor: string | null;
+}
+
+/**
+ * Optional diff knobs (GIT-88). Every field is optional so older callers keep
+ * Git's defaults; `contextLines` is clamped to 0..=10000 in git-core.
+ */
+export interface DiffOptions {
+  ignoreWhitespace?: boolean | null;
+  contextLines?: number | null;
+}
+
+/** Whole-file text at a revision, used by the "View Full File" toggle. */
+export interface FileBlobContent {
+  path: string;
+  rev: string;
+  /** UTF-8 text, or null for binary/oversized blobs. */
+  content: string | null;
+  isBinary: boolean;
+  truncated: boolean;
+  sizeBytes: number;
 }
 
 export interface DiffLine {

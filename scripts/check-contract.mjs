@@ -31,6 +31,7 @@ const sources = {
   rpc: read('git-rpc/src/main.rs'),
   types: read('ui/src/types.ts'),
   model: read('git-core/src/model.rs'),
+  diff: read('git-core/src/diff.rs'),
   conflicts: read('git-core/src/conflicts.rs'),
   doc: read('docs/CONTRACT.md'),
 };
@@ -226,6 +227,12 @@ for (const [method, key] of [
   ['get_commit_files', 'hash'],
   ['get_commit_file_diff', 'filePath'],
   ['get_commit_file_diff', 'oldPath'],
+  // GIT-86: per-file history uses flat camelCase params on all three surfaces.
+  ['get_file_history', 'filePath'],
+  ['get_file_history', 'maxCount'],
+  ['get_file_history', 'skip'],
+  ['get_file_diff_at_commit', 'oid'],
+  ['get_file_diff_at_commit', 'filePath'],
   // GIT-87: blame takes one literal file path and a nullable revision on all
   // three surfaces (`rev: null` means HEAD).
   ['get_file_blame', 'filePath'],
@@ -300,6 +307,62 @@ for (const [method, key] of [
   if (!ui.get(method)?.params.has(key)) fail(`${method}: UI does not send camelCase key '${key}'`);
   if (!tauri.get(method)?.has(key)) fail(`${method}: Tauri does not accept camelCase key '${key}'`);
   if (!rpc.get(method)?.has(key)) fail(`${method}: git-rpc does not read camelCase key '${key}'`);
+}
+
+// GIT-88: the optional diff options object must reach all three surfaces on
+// every diff command, and the new full-file command must agree on its keys.
+for (const method of [
+  'get_commit_diff',
+  'get_commit_file_diff',
+  'get_compare_file_diff',
+  'get_compare_diff',
+  'get_working_diff',
+  'get_working_file_diff',
+]) {
+  if (!ui.get(method)?.params.has('options')) fail(`${method}: UI does not send camelCase key 'options' (GIT-88)`);
+  if (!tauri.get(method)?.has('options')) fail(`${method}: Tauri does not accept camelCase key 'options' (GIT-88)`);
+  if (!rpc.get(method)?.has('options')) fail(`${method}: git-rpc does not read camelCase key 'options' (GIT-88)`);
+}
+for (const [method, key] of [
+  ['get_file_content_at_rev', 'rev'],
+  ['get_file_content_at_rev', 'filePath'],
+]) {
+  if (!ui.get(method)?.params.has(key)) fail(`${method}: UI does not send camelCase key '${key}' (GIT-88)`);
+  if (!tauri.get(method)?.has(key)) fail(`${method}: Tauri does not accept camelCase key '${key}' (GIT-88)`);
+  if (!rpc.get(method)?.has(key)) fail(`${method}: git-rpc does not read camelCase key '${key}' (GIT-88)`);
+}
+requireFields(
+  sources.types,
+  'export interface DiffOptions {',
+  ['ignoreWhitespace', 'contextLines'],
+  'DiffOptions (ui/src/types.ts)',
+);
+requireFields(
+  sources.diff,
+  'pub struct DiffOptions {',
+  ['pub ignore_whitespace', 'pub context_lines'],
+  'DiffOptions (git-core/src/diff.rs)',
+);
+if (!hasCamelCaseSerde(sources.diff, 'DiffOptions')) {
+  fail('DiffOptions (git-core/src/diff.rs) must use #[serde(rename_all = "camelCase")]');
+}
+requireFields(
+  sources.types,
+  'export interface FileBlobContent {',
+  ['path', 'rev', 'content', 'isBinary', 'truncated', 'sizeBytes'],
+  'FileBlobContent (ui/src/types.ts)',
+);
+requireFields(
+  sources.diff,
+  'pub struct FileBlobContent {',
+  ['pub path', 'pub rev', 'pub content', 'pub is_binary', 'pub truncated', 'pub size_bytes'],
+  'FileBlobContent (git-core/src/diff.rs)',
+);
+if (!hasCamelCaseSerde(sources.diff, 'FileBlobContent')) {
+  fail('FileBlobContent (git-core/src/diff.rs) must use #[serde(rename_all = "camelCase")]');
+}
+if (!/Diff viewer options and full-file view \(GIT-88\)/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document the GIT-88 diff options and full-file view');
 }
 
 // GIT-77: worktree mutations must refresh WatcherState in BOTH hosts. Keep an
@@ -920,6 +983,50 @@ for (const variant of ['Completed', 'StoppedForEdit', 'Conflicts']) {
 }
 if (!/RepoSnapshot\.operation|GIT-84/.test(sources.doc) || !/Interactive rebase \(GIT-84\)/.test(sources.doc)) {
   fail('docs/CONTRACT.md must document the GIT-84 interactive rebase contract');
+}
+
+// GIT-86: the per-file history page/entry models cross both hosts verbatim.
+requireFields(
+  sources.types,
+  'export interface FileHistoryEntry {',
+  ['oid', 'shortOid', 'summary', 'authorName', 'authorEmail', 'timestamp', 'status', 'pathAtCommit', 'previousPath'],
+  'FileHistoryEntry (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct FileHistoryEntry {',
+  [
+    'pub oid',
+    'pub short_oid',
+    'pub summary',
+    'pub author_name',
+    'pub author_email',
+    'pub timestamp',
+    'pub status',
+    'pub path_at_commit',
+    'pub previous_path',
+  ],
+  'FileHistoryEntry (git-core/src/model.rs)',
+);
+requireFields(
+  sources.types,
+  'export interface FileHistoryPage {',
+  ['entries', 'hasMore'],
+  'FileHistoryPage (ui/src/types.ts)',
+);
+requireFields(
+  sources.model,
+  'pub struct FileHistoryPage {',
+  ['pub entries', 'pub has_more'],
+  'FileHistoryPage (git-core/src/model.rs)',
+);
+for (const structName of ['FileHistoryEntry', 'FileHistoryPage']) {
+  if (!hasCamelCaseSerde(sources.model, structName)) {
+    fail(`${structName} (git-core/src/model.rs) must use #[serde(rename_all = "camelCase")]`);
+  }
+}
+if (!/Per-file history \(GIT-86\)/.test(sources.doc) || !/FileHistoryPage/.test(sources.doc)) {
+  fail('docs/CONTRACT.md must document the GIT-86 per-file history contract');
 }
 
 if (problems.length > 0) {
