@@ -339,6 +339,8 @@ export default function App() {
   // GIT-85: quick-squash dialog state holds only the oldest target OID; the
   // range and upstream warning are derived from the active snapshot at render.
   const [squashOldestOid, setSquashOldestOid] = useState<string | null>(null);
+  // Mirrors the dialog's in-flight flag so Escape cannot dismiss it mid-squash.
+  const [squashBusy, setSquashBusy] = useState(false);
   // Destructive discards are always confirmed; the two buckets are derived
   // from the displayed status before the dialog opens (GIT-69).
   const [discardDialog, setDiscardDialog] = useState<DiscardOptions | null>(null);
@@ -619,6 +621,7 @@ export default function App() {
     setCheckoutCommitHash(null);
     setResetDialogHash(null);
     setSquashOldestOid(null);
+    setSquashBusy(false);
     setDiscardDialog(null);
     setMergeDialog(null);
     setRebaseDialog(null);
@@ -1773,7 +1776,7 @@ export default function App() {
     } else if (resetDialogHash) {
       setResetDialogHash(null);
     } else if (squashOldestOid) {
-      setSquashOldestOid(null);
+      if (!squashBusy) setSquashOldestOid(null);
     } else if (tagDialogHash) {
       setTagDialogHash(null);
     } else if (checkoutCommitHash) {
@@ -1822,6 +1825,7 @@ export default function App() {
     abortDialog,
     resetDialogHash,
     squashOldestOid,
+    squashBusy,
     tagDialogHash,
     checkoutCommitHash,
     stashDropReference,
@@ -1897,7 +1901,7 @@ export default function App() {
   const squashCommits = squashOldestOid
     ? (squashRange(snapshot?.commits ?? [], snapshot?.head?.commitHash, squashOldestOid) ?? [])
     : [];
-  const squashPushedWarning = (snapshot?.ahead ?? 0) < squashCommits.length;
+  const squashPushedWarning = hasUpstream && (snapshot?.ahead ?? 0) < squashCommits.length;
 
   const focusCommitSearch = useCallback(() => {
     const input = searchInputRef.current;
@@ -2387,6 +2391,7 @@ export default function App() {
           oldestOid={squashOldestOid}
           pushedWarning={squashPushedWarning}
           squash={api.squashCommits}
+          onBusyChange={setSquashBusy}
           onDone={handleSquashDone}
           onError={handleSquashError}
           onCancel={() => setSquashOldestOid(null)}

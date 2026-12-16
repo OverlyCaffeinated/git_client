@@ -97,13 +97,21 @@ export function squashActionState(
 ): CommitActionState {
   const range = squashRange(commits, headHash, targetHash);
   if (!range) return { visible: false, disabled: true };
-  // A merge strictly inside the range would be lost by a linear soft reset;
-  // the backend rejects it too, so disable the action up front.
-  const hasMerge = range.slice(0, -1).some((commit) => commit.parents.length > 1);
+  // The range is inclusive of the target: a merge there (or anywhere above it)
+  // would be lost by a linear soft reset, so disable the action up front just
+  // as the backend rejects it.
+  const oldest = range[range.length - 1];
+  const hasMerge = range.some((commit) => commit.parents.length > 1);
+  const isRoot = oldest.parents.length === 0;
+  const disabled = hasMerge || isRoot;
   return {
     visible: true,
-    disabled: hasMerge,
-    reason: hasMerge ? 'Cannot squash a range that contains merge commits.' : undefined,
+    disabled,
+    reason: hasMerge
+      ? 'Cannot squash a range that contains merge commits.'
+      : isRoot
+        ? 'Cannot squash a root commit.'
+        : undefined,
   };
 }
 

@@ -55,6 +55,7 @@ const markup = renderToStaticMarkup(
 assert.match(markup, /third change\nsecond change\nfirst change/);
 assert.match(markup, /Combine <strong>3<\/strong> commits/);
 assert.match(markup, /already be pushed to upstream/);
+assert.match(markup, /class="squash-warning" role="alert"/);
 
 const safeMarkup = renderToStaticMarkup(
   createElement(SquashCommitsDialog, { ...baseProps, open: true, pushedWarning: false }),

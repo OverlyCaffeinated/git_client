@@ -59,6 +59,8 @@ export interface SquashCommitsDialogProps {
   pushedWarning: boolean;
   /** Injected by App as `api.squashCommits`; a fake in the unit test. */
   squash: SquashFn;
+  /** Optional so App can suppress Escape while the API call is in flight. */
+  onBusyChange?(busy: boolean): void;
   onDone(oid: string): void;
   onError(message: string, details?: string): void;
   onCancel(): void;
@@ -72,6 +74,7 @@ export function SquashCommitsDialog({
   oldestOid,
   pushedWarning,
   squash,
+  onBusyChange,
   onDone,
   onError,
   onCancel,
@@ -92,13 +95,20 @@ export function SquashCommitsDialog({
     event.preventDefault();
     if (busy) return;
     setBusy(true);
-    await submitSquash(squash, repoPath, oldestOid, message, onDone, onError);
-    setBusy(false);
+    onBusyChange?.(true);
+    try {
+      await submitSquash(squash, repoPath, oldestOid, message, onDone, onError);
+    } finally {
+      setBusy(false);
+      onBusyChange?.(false);
+    }
   };
 
-  // Escape is handled globally (via useShortcuts -> App's onEscape).
+  // Escape is handled globally (via useShortcuts -> App's onEscape), which App
+  // guards using onBusyChange. Never let a backdrop click race that call.
   const handleBackdropClick = (event: ReactMouseEvent<HTMLDivElement>) => {
-    if (event.target === event.currentTarget) onCancel();
+    if (busy || event.target !== event.currentTarget) return;
+    onCancel();
   };
 
   return (
@@ -126,7 +136,7 @@ export function SquashCommitsDialog({
               ))}
             </ul>
             {pushedWarning && (
-              <p className="squash-warning">
+              <p className="squash-warning" role="alert">
                 <strong>Note:</strong> some of these commits may already be pushed to upstream.
                 Squashing rewrites history — coordinate with anyone using the branch.
               </p>

@@ -79,6 +79,23 @@ assert.equal(mergeState.visible, true);
 assert.equal(mergeState.disabled, true);
 assert.match(String(mergeState.reason), /merge/i);
 
+// The target itself is part of the range: a merge at the oldest position must
+// be rejected too (the backend's `rev-list --merges` now covers it).
+const mergeAsOldest = [
+  commit('tip', ['merge'], 'tip'),
+  commit('merge', ['c1', 'side'], 'merge side'),
+];
+const mergeOldestState = squashActionState(mergeAsOldest, 'tip', 'merge');
+assert.equal(mergeOldestState.visible, true);
+assert.equal(mergeOldestState.disabled, true);
+assert.match(String(mergeOldestState.reason), /merge/i);
+
+// A root commit has no parent to soft-reset onto, so disable it up front.
+const rootState = squashActionState(commits, 'c3', 'root');
+assert.equal(rootState.visible, true);
+assert.equal(rootState.disabled, true);
+assert.match(String(rootState.reason), /root/i);
+
 // Fixup needs staged changes; otherwise the action is visible but disabled.
 const noStaged = { staged: [], unstaged: [], untracked: [], hasConflicts: false } as WorkingTreeStatus;
 assert.deepEqual(fixupActionState(noStaged), {
