@@ -18,7 +18,8 @@ and publishes it.
   (`Cargo.lock`, `ui/package-lock.json`, `vscode-ext/package-lock.json`) are
   refreshed by the bump script.
 - For local VSIX packaging: `npx` (ships with Node) fetches `@vscode/vsce`.
-  A `VSCE_PAT` is only needed to publish to the Marketplace, not to package.
+  Publishing to the Marketplace uses GitHub Actions Trusted Publishing (OIDC),
+  not a stored token; see [Publishing to the Marketplace](#publishing-to-the-marketplace).
 
 ## Cutting a release
 
@@ -63,6 +64,10 @@ The `Release` workflow then:
    artifacts and calls `softprops/action-gh-release` **once** to attach them to
    the single Draft Release created by `publish-tauri`. Keeping this in one job
    avoids the draft race (and preserves the Tauri `releaseBody` warning).
+5. **publish-marketplace** — on non-prerelease tags, downloads the same five
+   `.vsix` artifacts and publishes all platform-specific packages to the Visual
+   Studio Marketplace in one `vsce publish --packagePath` call, authenticated
+   with Trusted Publishing (OIDC).
 
 All release-creation/upload steps are skipped when `dry_run` is enabled.
 
@@ -112,27 +117,48 @@ SSH / Dev Containers hosts. To build a VSIX yourself, see the VS Code section of
 [`README.md`](../README.md); no token is required for local packaging or
 file-based installation.
 
-## Optional: publish to the Marketplace
+## Publishing to the Marketplace
 
-The workflow only attaches `.vsix` files to the GitHub Release; it does **not**
-push to the Visual Studio Marketplace. To enable that later, add a repository
-secret `VSCE_PAT` (a Personal Access Token with Marketplace publish rights) and
-run the publish step for a single target:
+The `publish-marketplace` job publishes the five platform-specific `.vsix`
+artifacts to the Visual Studio Marketplace after the Draft Release is assembled.
+It uses [Trusted Publishing](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#publish-with-github-actions-and-trusted-publishing)
+(OIDC) rather than a Personal Access Token, because Azure DevOps global PATs
+are being retired.
+
+### One-time setup
+
+1. Create the publisher `OverlyCaffeinatedLLC` (or claim it) on the
+   [Marketplace publisher management page](https://marketplace.visualstudio.com/manage)
+   and verify that `overly-caffeinated-git` / `Overly Caffeinated Git` are
+   available. The publisher ID is immutable.
+2. On that publisher, open **Trusted Publishing** and create a policy with:
+   - **Repository owner:** `OverlyCaffeinated`
+   - **Repository:** `git_client`
+   - **Workflow:** `release.yml`
+   - **Environment:** leave empty
+3. The `publish-marketplace` job requests an OIDC token (`id-token: write`) and
+   runs `npx @vscode/vsce@4 publish --packagePath vsix-artifacts/*.vsix
+   --skip-duplicate --oidc` on Node 22. `@vscode/vsce` 4+ reads `TargetPlatform`
+   from each VSIX, so a single call publishes all five targets for the version.
+
+Prerelease tags (`vX.Y.Z-rc.1`) only produce a Draft Release: the Marketplace
+accepts `major.minor.patch` versions only and rejects semver prerelease strings,
+so `publish-marketplace` is skipped for those tags. To publish a pre-release
+later, package a plain `major.minor.patch` version with `vsce package
+--pre-release` and publish it with `--pre-release`.
+
+`vscode-ext/package.json` carries the `icon`, `README.md`, `CHANGELOG.md`,
+`LICENSE`, `repository`, `keywords`, and `galleryBanner` used for the listing.
+`vsce publish --packagePath` uploads the prebuilt VSIXs as-is, so there is no
+need to stage `bin/git-rpc` again. If you publish a single VSIX manually, use
+the same form against the artifact:
 
 ```bash
-cd vscode-ext
-npx --yes @vscode/vsce publish --target <target> --pat "$VSCE_PAT"
+npx --yes @vscode/vsce@4 publish --packagePath git-client-v0.2.0-linux-x64.vsix --oidc
 ```
 
-Stage `vscode-ext/bin/git-rpc` (`git-rpc.exe` on Windows) first, as shown in the
-VS Code section of [`README.md`](../README.md): `vsce publish` packages the
-directory as-is, so without the binary the published extension fails at runtime
-with "git-rpc binary not found".
-
-Keep `private: true` in `vscode-ext/package.json` until you are ready to make
-the extension public; Marketplace publishing also requires a non-private
-manifest and a `README.md`. The `repository` field and `LICENSE` are already
-present so local `vsce package` runs non-interactively.
+For a manual publish outside GitHub Actions, a short-lived Marketplace PAT can
+still be passed with `--pat` via `VSCE_PAT`, but Trusted Publishing is preferred.
 
 ## Testing the pipeline without a tag
 
