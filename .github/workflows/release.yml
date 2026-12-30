@@ -382,3 +382,41 @@ jobs:
           draft: true
           files: vsix-artifacts/*.vsix
           fail_on_unmatched_files: true
+
+  # Publishes the five platform-specific VSIXs built by publish-vscode to the
+  # Visual Studio Marketplace with Trusted Publishing (OIDC); no PAT secret is
+  # needed. Skipped for dry runs and semver prerelease tags, whose versions the
+  # Marketplace rejects (it only accepts major.minor.patch).
+  publish-marketplace:
+    name: Publish to VS Code Marketplace
+    needs: [verify, publish-tauri, publish-vscode, attach-vsix]
+    if: >-
+      ${{ !cancelled()
+          && needs.verify.result == 'success'
+          && needs.publish-vscode.result == 'success'
+          && needs.attach-vsix.result == 'success'
+          && inputs.dry_run != true
+          && !contains(inputs.tag || (github.ref_type == 'tag' && github.ref_name || ''), '-') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download VSIX artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: vsix-*
+          path: vsix-artifacts
+          merge-multiple: true
+
+      # @vscode/vsce >= 4.0.0 requires Node 22 for --oidc. The --packagePath
+      # form reads TargetPlatform from each VSIX manifest, so one invocation
+      # publishes all five targets for this version; --target cannot be
+      # combined with --packagePath.
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Publish platform-specific VSIXs
+        run: npx --yes @vscode/vsce@4 publish --packagePath vsix-artifacts/*.vsix --skip-duplicate --oidc

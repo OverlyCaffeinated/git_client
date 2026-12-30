@@ -157,8 +157,9 @@ Without the `vscode-ext/bin/git-rpc` copy, the installed VSIX fails at runtime
 with "git-rpc binary not found".
 
 Supported targets: `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`,
-`win32-x64`. Packaging does not need a token; `VSCE_PAT` is only for publishing
-to the Marketplace (see [`docs/RELEASING.md`](docs/RELEASING.md)).
+`win32-x64`. Packaging does not need a token; the Release workflow publishes
+these targets to the VS Code Marketplace with GitHub Actions Trusted Publishing
+(OIDC) — see [`docs/RELEASING.md`](docs/RELEASING.md).
 
 The root `package.json` is intentionally dependency-free: it only delegates
 `npm run dev/build/test` to `ui/`, so Tauri's hook commands work whether
@@ -169,7 +170,8 @@ The root `package.json` is intentionally dependency-free: it only delegates
 Pushing a version tag (`vX.Y.Z`) runs the `Release` GitHub Actions workflow,
 which verifies the version in all four manifests, tests the workspace, builds
 macOS (arm64 + x64), Linux and Windows **Tauri installers** plus platform-specific
-**`.vsix` extensions**, and attaches all of them to a Draft Release for review.
+**`.vsix` extensions**, attaches all of them to a Draft Release for review, and
+publishes the VSIXs to the VS Code Marketplace on non-prerelease tags.
 Every PR and push to `main` is checked by the `CI` workflow. See
 [`docs/RELEASING.md`](docs/RELEASING.md) for the full maintainer guide,
 including `scripts/bump-version.sh`, VSIX installation, optional Marketplace

@@ -4,11 +4,32 @@
   "description": "Git history, branches, diffs, staging and remotes inside VS Code — powered by the shared git-core and React UI.",
   "version": "0.2.0",
   "publisher": "overlycaffeinated",
-  "private": true,
   "license": "MIT",
+  "icon": "icon.png",
+  "preview": true,
+  "extensionKind": [
+    "workspace"
+  ],
+  "keywords": [
+    "git",
+    "scm",
+    "history",
+    "branch graph",
+    "diff",
+    "staging",
+    "commit",
+    "remotes"
+  ],
+  "galleryBanner": {
+    "color": "#181825",
+    "theme": "dark"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/OverlyCaffeinated/git_client.git"
+  },
+  "bugs": {
+    "url": "https://github.com/OverlyCaffeinated/git_client/issues"
   },
   "engines": {
     "vscode": "^1.90.0"
