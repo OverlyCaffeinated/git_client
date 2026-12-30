@@ -3,7 +3,7 @@
   "displayName": "Overly Caffeinated Git",
   "description": "Git history, branches, diffs, staging and remotes inside VS Code — powered by the shared git-core and React UI.",
   "version": "0.2.0",
-  "publisher": "overlycaffeinated",
+  "publisher": "OverlyCaffeinatedLLC",
   "license": "MIT",
   "icon": "icon.png",
   "preview": true,

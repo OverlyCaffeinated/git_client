@@ -127,7 +127,7 @@ are being retired.
 
 ### One-time setup
 
-1. Create the publisher `overlycaffeinated` (or claim it) on the
+1. Create the publisher `OverlyCaffeinatedLLC` (or claim it) on the
    [Marketplace publisher management page](https://marketplace.visualstudio.com/manage)
    and verify that `overly-caffeinated-git` / `Overly Caffeinated Git` are
    available. The publisher ID is immutable.
