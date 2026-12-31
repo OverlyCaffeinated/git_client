@@ -246,6 +246,14 @@ renderer can render a blank or crashing webview. If that happens, launch with:
 WEBKIT_DISABLE_DMABUF_RENDERER=1 nix run github:OverlyCaffeinated/git_client
 ```
 
+## Local self-hosted CI runner
+
+To run PR checks on local Linux hardware instead of GitHub-hosted runners, see
+[`docs/SELF_HOSTED_RUNNER.md`](docs/SELF_HOSTED_RUNNER.md). It provides an
+ephemeral, non-root Dockerized `actions/runner` with the Rust, Node, and
+WebKitGTK toolchains preinstalled, plus a `vars.CI_RUNNER` switch in `ci.yml`
+that defaults to `ubuntu-latest`.
+
 ## Releases
 
 Pushing a version tag (`vX.Y.Z`) runs the `Release` GitHub Actions workflow,
