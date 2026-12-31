@@ -1,4 +1,4 @@
-# Ship only runtime assets: dist/, media/, bin/, package.json and LICENSE.
+# Ship only runtime assets: dist/, media/, bin/, resources/, package.json, icon.png and LICENSE.
 # Source, tests and build tooling are not needed inside the .vsix.
 src/**
 tests/**

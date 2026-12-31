@@ -41,9 +41,28 @@
   "main": "./dist/extension.js",
   "activationEvents": [
     "onCommand:overlyCaffeinatedGit.open",
+    "onView:overlyCaffeinatedGit.sidebar",
     "onStartupFinished"
   ],
   "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "overlyCaffeinatedGit",
+          "title": "Overly Caffeinated Git",
+          "icon": "resources/activity-bar.svg"
+        }
+      ]
+    },
+    "views": {
+      "overlyCaffeinatedGit": [
+        {
+          "id": "overlyCaffeinatedGit.sidebar",
+          "name": "Repositories",
+          "type": "webview"
+        }
+      ]
+    },
     "commands": [
       {
         "command": "overlyCaffeinatedGit.open",
@@ -102,7 +121,7 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "esbuild tests/rpcClient.test.ts --bundle --platform=node --format=cjs --outfile=tests/.rpcClient.test.cjs --log-level=error && node tests/.rpcClient.test.cjs && esbuild tests/pathSafety.test.ts --bundle --platform=node --format=cjs --outfile=tests/.pathSafety.test.cjs --log-level=error && node tests/.pathSafety.test.cjs && esbuild tests/webviewPanel.test.ts --bundle --platform=node --format=cjs --alias:vscode=./tests/vscodeMock.ts --outfile=tests/.webviewPanel.test.cjs --log-level=error && node tests/.webviewPanel.test.cjs",
+    "test": "esbuild tests/rpcClient.test.ts --bundle --platform=node --format=cjs --outfile=tests/.rpcClient.test.cjs --log-level=error && node tests/.rpcClient.test.cjs && esbuild tests/pathSafety.test.ts --bundle --platform=node --format=cjs --outfile=tests/.pathSafety.test.cjs --log-level=error && node tests/.pathSafety.test.cjs && esbuild tests/webviewPanel.test.ts --bundle --platform=node --format=cjs --alias:vscode=./tests/vscodeMock.ts --outfile=tests/.webviewPanel.test.cjs --log-level=error && node tests/.webviewPanel.test.cjs && esbuild tests/sidebarView.test.ts --bundle --platform=node --format=cjs --alias:vscode=./tests/vscodeMock.ts --outfile=tests/.sidebarView.test.cjs --log-level=error && node tests/.sidebarView.test.cjs",
     "vscode:prepublish": "npm run build",
     "package": "npm run build"
   },

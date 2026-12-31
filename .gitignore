@@ -64,6 +64,7 @@ vscode-ext/bin/
 vscode-ext/tests/.rpcClient.test.cjs
 vscode-ext/tests/.pathSafety.test.cjs
 vscode-ext/tests/.webviewPanel.test.cjs
+vscode-ext/tests/.sidebarView.test.cjs
 
 # Tauri generated files (icons/config are source; gen/ is regenerated)
 src-tauri/gen/

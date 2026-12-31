@@ -130,7 +130,7 @@ function findAssets(mediaDir: string): WebviewAssets {
 }
 
 /** True for a folder that is itself (or lies inside) a Git work tree. */
-function isInsideGitRepository(folderPath: string): boolean {
+export function isInsideGitRepository(folderPath: string): boolean {
   try {
     let current = resolve(folderPath);
     while (true) {
@@ -143,6 +143,20 @@ function isInsideGitRepository(folderPath: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** Deduplicated workspace folders that are Git repositories (GIT-56 / GIT-107). */
+export function workspaceGitFolders(): string[] {
+  const folders = vscode.workspace.workspaceFolders ?? [];
+  const seen = new Set<string>();
+  const paths: string[] = [];
+  for (const folder of folders) {
+    const path = folder.uri.fsPath;
+    if (seen.has(path) || !isInsideGitRepository(path)) continue;
+    seen.add(path);
+    paths.push(path);
+  }
+  return paths;
 }
 
 export class GitClientPanel {
@@ -321,23 +335,10 @@ export class GitClientPanel {
     }
   }
 
-  private workspaceFolders(): string[] {
-    const folders = vscode.workspace.workspaceFolders ?? [];
-    const seen = new Set<string>();
-    const paths: string[] = [];
-    for (const folder of folders) {
-      const path = folder.uri.fsPath;
-      if (seen.has(path) || !isInsideGitRepository(path)) continue;
-      seen.add(path);
-      paths.push(path);
-    }
-    return paths;
-  }
-
   private sendWorkspaceFolders(): void {
     this.post({
       type: 'hostEvent',
-      event: { type: 'workspaceFolders', folders: this.workspaceFolders() },
+      event: { type: 'workspaceFolders', folders: workspaceGitFolders() },
     });
   }
 

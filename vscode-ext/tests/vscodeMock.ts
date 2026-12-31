@@ -51,6 +51,7 @@ export const Uri = {
 export class FakeWebview {
   cspSource = 'vscode-webview://root';
   html = '';
+  options: { enableScripts?: boolean } = {};
   readonly posted: Record<string, unknown>[] = [];
   private readonly messages = new EventEmitter();
 
@@ -123,6 +124,43 @@ export class FakePanel {
   }
 }
 
+export class FakeWebviewView {
+  readonly webview = new FakeWebview();
+  visible = true;
+  disposed = false;
+  private readonly onDispose = new EventEmitter();
+  private readonly onVisibility = new EventEmitter();
+
+  onDidDispose(listener: Listener, _thisArg?: unknown, disposables?: Disposable[]): Disposable {
+    this.onDispose.on('dispose', listener);
+    const disposable = { dispose: () => this.onDispose.off('dispose', listener) };
+    disposables?.push(disposable);
+    return disposable;
+  }
+
+  onDidChangeVisibility(
+    listener: Listener,
+    _thisArg?: unknown,
+    disposables?: Disposable[],
+  ): Disposable {
+    this.onVisibility.on('visibility', listener);
+    const disposable = { dispose: () => this.onVisibility.off('visibility', listener) };
+    disposables?.push(disposable);
+    return disposable;
+  }
+
+  setVisible(visible: boolean): void {
+    this.visible = visible;
+    this.onVisibility.emit('visibility');
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.onDispose.emit('dispose');
+  }
+}
+
 export interface FakeEditor {
   selection: unknown;
   readonly revealed: unknown[];
@@ -131,8 +169,19 @@ export interface FakeEditor {
 
 export const window = {
   panels: [] as FakePanel[],
+  views: [] as FakeWebviewView[],
+  registeredViews: new Map<string, { provider: unknown; options?: unknown }>(),
   warnings: [] as string[],
   editors: [] as FakeEditor[],
+  registeredViewProviders: new Map<string, unknown>(),
+  createOutputChannel(): { dispose(): void } {
+    return { dispose: () => undefined };
+  },
+  registerWebviewViewProvider(id: string, provider: unknown, options?: unknown): Disposable {
+    window.registeredViews.set(id, { provider, options });
+    window.registeredViewProviders.set(id, provider);
+    return { dispose: () => window.registeredViews.delete(id) };
+  },
   createWebviewPanel(): FakePanel {
     const panel = new FakePanel();
     window.panels.push(panel);
@@ -159,12 +208,26 @@ export const window = {
 };
 
 const configurationChanged = new EventEmitter();
+const workspaceFoldersChanged = new EventEmitter();
 
 export const workspace = {
   workspaceFolders: undefined as unknown,
   opened: [] as string[],
   /** Flat settings map read by `getConfiguration(section).get(key)`. */
   configuration: {} as Record<string, unknown>,
+  onDidChangeWorkspaceFolders(
+    listener: Listener,
+    _thisArg?: unknown,
+    disposables?: Disposable[],
+  ): Disposable {
+    workspaceFoldersChanged.on('change', listener);
+    const disposable = { dispose: () => workspaceFoldersChanged.off('change', listener) };
+    disposables?.push(disposable);
+    return disposable;
+  },
+  changeWorkspaceFolders(): void {
+    workspaceFoldersChanged.emit('change');
+  },
   onDidChangeConfiguration(
     listener: Listener,
     _thisArg?: unknown,
@@ -196,6 +259,9 @@ export const workspace = {
 
 export const commands = {
   executed: [] as { command: string; args: unknown[] }[],
+  registerCommand(command: string, _callback: (...args: unknown[]) => unknown): Disposable {
+    return { dispose: () => undefined };
+  },
   executeCommand(command: string, ...args: unknown[]): Promise<undefined> {
     commands.executed.push({ command, args });
     return Promise.resolve(undefined);

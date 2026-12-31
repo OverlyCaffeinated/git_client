@@ -38,9 +38,13 @@ management — powered by the same Rust `git-core` and React UI as the
 ## Getting started
 
 1. Open a folder containing a Git repository (or a multi-root workspace).
-2. Run **Overly Caffeinated Git: Open** from the Command Palette, or click the
-   Git branch icon in the **Source Control** title bar.
-3. Use **Open repository** to add another local repository as a tab.
+2. The **Overly Caffeinated Git** icon in the **Activity Bar** shows your
+   workspace repositories, current branch, and working-tree counts in the
+   sidebar. Select a repository or click **Open Full View** to launch the full
+   Git Client UI.
+3. You can also run **Overly Caffeinated Git: Open** from the Command Palette,
+   or click the Git branch icon in the **Source Control** title bar.
+4. Use **Open repository** to add another local repository as a tab.
 
 Every Git operation runs locally through the bundled `git-rpc` helper and your
 `git` executable. No telemetry is collected.
