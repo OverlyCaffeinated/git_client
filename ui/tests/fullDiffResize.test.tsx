@@ -12,6 +12,7 @@ import TestRenderer, { act } from 'react-test-renderer';
 import { FullDiffModal, type FullDiffModalProps } from '../src/components/FullDiffModal';
 import { host } from '../src/host';
 import {
+  FULL_DIFF_MAIN_MIN,
   FULL_DIFF_SIDEBAR_DEFAULT,
   FULL_DIFF_SIDEBAR_MAX,
   FULL_DIFF_SIDEBAR_MIN,
@@ -106,22 +107,31 @@ function fireWindow(type: string, event: unknown = {}): void {
   });
 }
 
-function pointerDown(handle: Node, clientX: number): void {
+function pointerDown(handle: Node, clientX: number, button = 0): void {
   act(() => {
     (handle.props.onPointerDown as (event: unknown) => void)({
       clientX,
+      button,
       preventDefault: () => {},
     });
   });
 }
 
-function mouseDown(handle: Node, clientX: number): void {
+function mouseDown(handle: Node, clientX: number, button = 0): void {
   act(() => {
     (handle.props.onMouseDown as (event: unknown) => void)({
       clientX,
+      button,
       preventDefault: () => {},
     });
   });
+}
+
+function assertNoDragListeners(): void {
+  for (const type of ['pointermove', 'pointerup', 'pointercancel', 'mousemove', 'mouseup']) {
+    assert.equal(listeners.get(type)?.size ?? 0, 0, `no ${type} drag listener remains`);
+  }
+  assert.equal(bodyClasses.has('is-resizing'), false, 'body is-resizing class removed');
 }
 
 function keyDown(handle: Node, key: string, shiftKey = false): {
@@ -293,28 +303,149 @@ function main(): void {
   assert.equal(listeners.get('pointermove')?.size, 0, 'unmount removes drag listeners');
   assert.equal(bodyClasses.has('is-resizing'), false);
 
-  /* 6. Responsive fitting clamps the rendered column without overwriting the
-        user's persisted preference, and restores it when the window widens. */
+  /* 6. Responsive fitting clamps the rendered column and aria-valuenow without
+        overwriting the user's persisted preference, and restores it when the
+        window widens. */
   fakeWindow.innerWidth = 1400;
   storage.set(FULL_DIFF_SIDEBAR_WIDTH_KEY, '600');
+  const fitted = 900 - FULL_DIFF_MAIN_MIN - HANDLE_WIDTH; // 534 keeps the main pane >= 360px
   renderer = mount();
   try {
     assert.equal(separator(renderer).props['aria-valuenow'], 600);
-    const fitted = 900 - 360 - HANDLE_WIDTH; // 534 keeps the main pane >= 360px
     fakeWindow.innerWidth = 900;
     fireWindow('resize');
     assert.equal(columns(renderer), `${fitted}px ${HANDLE_WIDTH}px minmax(0, 1fr)`);
-    assert.equal(separator(renderer).props['aria-valuenow'], 600, 'preference is preserved');
+    assert.equal(separator(renderer).props['aria-valuenow'], fitted, 'ARIA reports fitted width');
     assert.equal(storage.get(FULL_DIFF_SIDEBAR_WIDTH_KEY), '600', 'storage is untouched');
 
     fakeWindow.innerWidth = 1400;
     fireWindow('resize');
     assert.equal(columns(renderer), `600px ${HANDLE_WIDTH}px minmax(0, 1fr)`);
-
-    // Reopening the modal restores the same preference.
-    act(() => renderer.unmount());
-    renderer = mount();
     assert.equal(separator(renderer).props['aria-valuenow'], 600);
+
+    // Reopening in a narrow viewport fits again while keeping the preference.
+    act(() => renderer.unmount());
+    fakeWindow.innerWidth = 900;
+    renderer = mount();
+    assert.equal(separator(renderer).props['aria-valuenow'], fitted);
+    assert.equal(storage.get(FULL_DIFF_SIDEBAR_WIDTH_KEY), '600');
+    fakeWindow.innerWidth = 1400;
+    fireWindow('resize');
+    assert.equal(separator(renderer).props['aria-valuenow'], 600);
+  } finally {
+    act(() => renderer.unmount());
+    fakeWindow.innerWidth = 1400;
+  }
+
+  /* 7. Closing the modal mid-drag (while it renders null, not unmounted)
+        releases global listeners and the body-wide is-resizing class. */
+  storage.set(FULL_DIFF_SIDEBAR_WIDTH_KEY, '300');
+  renderer = mount();
+  try {
+    pointerDown(separator(renderer), 100);
+    assert.equal(bodyClasses.has('is-resizing'), true);
+    assert.match(separator(renderer).props.className, /pane-handle is-dragging/);
+    act(() => {
+      renderer.update(<FullDiffModal {...baseProps} open={false} />);
+    });
+    assert.equal(renderer.toJSON(), null);
+    assertNoDragListeners();
+
+    // Reopening gives a clean, draggable handle.
+    act(() => {
+      renderer.update(<FullDiffModal {...baseProps} open={true} />);
+    });
+    assert.equal(separator(renderer).props.className, 'pane-handle');
+    pointerDown(separator(renderer), 100);
+    assert.equal(bodyClasses.has('is-resizing'), true);
+    fireWindow('pointerup');
+    assertNoDragListeners();
+  } finally {
+    act(() => renderer.unmount());
+  }
+
+  /* 8. Only the primary (left) button starts a resize drag. */
+  storage.set(FULL_DIFF_SIDEBAR_WIDTH_KEY, '300');
+  renderer = mount();
+  try {
+    for (const button of [1, 2]) {
+      pointerDown(separator(renderer), 100, button);
+      assert.equal(separator(renderer).props.className, 'pane-handle');
+      assertNoDragListeners();
+      mouseDown(separator(renderer), 100, button);
+      assert.equal(separator(renderer).props.className, 'pane-handle');
+      assertNoDragListeners();
+    }
+    pointerDown(separator(renderer), 100, 0);
+    assert.match(separator(renderer).props.className, /pane-handle is-dragging/);
+    fireWindow('pointerup');
+    assertNoDragListeners();
+  } finally {
+    act(() => renderer.unmount());
+  }
+
+  /* 9. Dragging starts from the fitted width in a narrow viewport, so small
+        movements have an immediate effect instead of a dead zone. */
+  fakeWindow.innerWidth = 900;
+  storage.set(FULL_DIFF_SIDEBAR_WIDTH_KEY, '600');
+  renderer = mount();
+  try {
+    assert.equal(separator(renderer).props['aria-valuenow'], fitted);
+    // With the old startWidth=600 this 50px leftward drag had no visible effect.
+    pointerDown(separator(renderer), 100);
+    fireWindow('pointermove', { clientX: 50 });
+    assert.equal(separator(renderer).props['aria-valuenow'], fitted - 50);
+    assert.equal(columns(renderer), `${fitted - 50}px ${HANDLE_WIDTH}px minmax(0, 1fr)`);
+    assert.equal(storage.get(FULL_DIFF_SIDEBAR_WIDTH_KEY), String(fitted - 50));
+    fireWindow('pointercancel');
+    assertNoDragListeners();
+
+    pointerDown(separator(renderer), 100);
+    fireWindow('pointermove', { clientX: 120 });
+    assert.equal(separator(renderer).props['aria-valuenow'], fitted - 30);
+    assert.equal(storage.get(FULL_DIFF_SIDEBAR_WIDTH_KEY), String(fitted - 30));
+    // Dragging far right still respects the fitted cap (main pane >= 360px).
+    fireWindow('pointermove', { clientX: 1000 });
+    assert.equal(separator(renderer).props['aria-valuenow'], fitted);
+    assert.equal(columns(renderer), `${fitted}px ${HANDLE_WIDTH}px minmax(0, 1fr)`);
+    assert.equal(storage.get(FULL_DIFF_SIDEBAR_WIDTH_KEY), String(FULL_DIFF_SIDEBAR_MAX));
+    fireWindow('pointerup');
+    assertNoDragListeners();
+  } finally {
+    act(() => renderer.unmount());
+    fakeWindow.innerWidth = 1400;
+  }
+
+  /* 10. Keyboard stepping starts from the fitted width and persists the
+         clamped result; aria-valuenow always reports the fitted width. */
+  fakeWindow.innerWidth = 900;
+  storage.set(FULL_DIFF_SIDEBAR_WIDTH_KEY, '600');
+  renderer = mount();
+  try {
+    assert.equal(separator(renderer).props['aria-valuenow'], fitted);
+    keyDown(separator(renderer), 'ArrowLeft');
+    assert.equal(separator(renderer).props['aria-valuenow'], fitted - 16);
+    assert.equal(storage.get(FULL_DIFF_SIDEBAR_WIDTH_KEY), String(fitted - 16));
+    keyDown(separator(renderer), 'ArrowRight');
+    assert.equal(separator(renderer).props['aria-valuenow'], fitted);
+    assert.equal(storage.get(FULL_DIFF_SIDEBAR_WIDTH_KEY), String(fitted));
+    keyDown(separator(renderer), 'ArrowRight', true);
+    assert.equal(
+      separator(renderer).props['aria-valuenow'],
+      fitted,
+      'ARIA reports fitted width even when the preference exceeds it',
+    );
+    assert.equal(storage.get(FULL_DIFF_SIDEBAR_WIDTH_KEY), String(fitted + 48));
+    keyDown(separator(renderer), 'Home');
+    assert.equal(separator(renderer).props['aria-valuenow'], FULL_DIFF_SIDEBAR_MIN);
+    assert.equal(storage.get(FULL_DIFF_SIDEBAR_WIDTH_KEY), String(FULL_DIFF_SIDEBAR_MIN));
+    keyDown(separator(renderer), 'End');
+    assert.equal(
+      separator(renderer).props['aria-valuenow'],
+      fitted,
+      'ARIA reports fitted width even when stored preference is MAX',
+    );
+    assert.equal(storage.get(FULL_DIFF_SIDEBAR_WIDTH_KEY), String(FULL_DIFF_SIDEBAR_MAX));
   } finally {
     act(() => renderer.unmount());
     fakeWindow.innerWidth = 1400;

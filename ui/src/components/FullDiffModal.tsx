@@ -653,14 +653,23 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
   // A drag interrupted by unmount must never leave global listeners or the
   // body-wide col-resize cursor behind.
   React.useEffect(() => () => cleanupDrag(false), [cleanupDrag]);
+  // `!open` returns null without unmounting the component, so closing the modal
+  // mid-drag (e.g. Escape) must release the listeners and body class itself.
+  React.useEffect(() => {
+    if (!open) cleanupDrag();
+  }, [open, cleanupDrag]);
 
   const startResize = (
     event: React.PointerEvent<HTMLDivElement> | React.MouseEvent<HTMLDivElement>,
   ): void => {
+    if (event.button !== 0) return;
     if (dragCleanupRef.current) return;
     event.preventDefault();
     const startX = event.clientX;
-    const startWidth = sidebarWidth;
+    // Start from the fitted width: a narrow viewport may have reduced the
+    // rendered sidebar below the stored preference, and dragging from the
+    // preference would create a dead zone before the handle appears to move.
+    const startWidth = fittedSidebarWidth;
     const onMove = (move: PointerEvent | MouseEvent) => {
       const next = clamp(
         startWidth + (move.clientX - startX),
@@ -699,8 +708,10 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
   const onResizeKeyDown = (event: React.KeyboardEvent<HTMLDivElement>): void => {
     const step = event.shiftKey ? 48 : 16;
     let next: number;
-    if (event.key === 'ArrowLeft') next = sidebarWidth - step;
-    else if (event.key === 'ArrowRight') next = sidebarWidth + step;
+    // Step from the rendered (fitted) width so ArrowLeft has an immediate
+    // effect even when the stored preference exceeds the available viewport.
+    if (event.key === 'ArrowLeft') next = fittedSidebarWidth - step;
+    else if (event.key === 'ArrowRight') next = fittedSidebarWidth + step;
     else if (event.key === 'Home') next = FULL_DIFF_SIDEBAR_MIN;
     else if (event.key === 'End') next = FULL_DIFF_SIDEBAR_MAX;
     else return;
@@ -899,7 +910,7 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
             aria-label="Resize changed files sidebar"
             aria-valuemin={FULL_DIFF_SIDEBAR_MIN}
             aria-valuemax={FULL_DIFF_SIDEBAR_MAX}
-            aria-valuenow={sidebarWidth}
+            aria-valuenow={fittedSidebarWidth}
             title="Drag to resize · Double-click to reset"
             tabIndex={0}
             onPointerDown={startResize}
