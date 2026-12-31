@@ -165,6 +165,87 @@ The root `package.json` is intentionally dependency-free: it only delegates
 `npm run dev/build/test` to `ui/`, so Tauri's hook commands work whether
 `cargo tauri` is launched from the repository root or from `src-tauri/`.
 
+## Nix / NixOS
+
+A root `flake.nix` provides declarative packages, an app, an overlay, and a
+development shell. Full desktop packages target `x86_64-linux` and
+`aarch64-linux`; `git-rpc` and `devShells.default` are also available on
+darwin.
+
+Quick run without installing anything:
+
+```bash
+nix run github:OverlyCaffeinated/git_client
+```
+
+Other outputs:
+
+```bash
+nix build github:OverlyCaffeinated/git_client          # desktop app (git-app)
+nix build github:OverlyCaffeinated/git_client#git-rpc   # headless RPC helper
+```
+
+### NixOS
+
+```nix
+# /etc/nixos/flake.nix
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    git-client.url = "github:OverlyCaffeinated/git_client";
+  };
+
+  outputs = { self, nixpkgs, git-client }: {
+    nixosConfigurations.my-machine = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      specialArgs = { inherit git-client; };
+      modules = [
+        ({ pkgs, git-client, ... }: {
+          nixpkgs.overlays = [ git-client.overlays.default ];
+          environment.systemPackages = with pkgs; [
+            overly-caffeinated-git   # also available as `git-client`
+            git-rpc                  # only needed for the VS Code extension
+          ];
+        })
+      ];
+    };
+  };
+}
+```
+
+### Home Manager
+
+```nix
+# In your Home Manager flake inputs:
+git-client.url = "github:OverlyCaffeinated/git_client";
+git-client.inputs.nixpkgs.follows = "nixpkgs";
+
+# Expose `git-client.overlays.default` to the `pkgs` used by Home Manager,
+# then add the package:
+home.packages = with pkgs; [ overly-caffeinated-git ];
+```
+
+The desktop package installs a `Git Client` desktop entry
+(`com.overlycaffeinated.git`), hicolor icons, and appends Nix's `git` to
+`PATH` as a fallback so your own `git` (with its credential helpers and
+wrappers) keeps precedence.
+
+### Development shell
+
+```bash
+nix develop                          # Rust, Node.js 22, git, GTK/WebKitGTK, OpenSSL
+nix develop --command ./scripts/verify.sh
+```
+
+### Wayland / NVIDIA WebKitGTK note
+
+On some Wayland or NVIDIA GPU driver combinations WebKitGTK's DMA-BUF
+renderer can render a blank or crashing webview. If that happens, launch with:
+
+```bash
+WEBKIT_DISABLE_DMABUF_RENDERER=1 nix run github:OverlyCaffeinated/git_client
+```
+
 ## Releases
 
 Pushing a version tag (`vX.Y.Z`) runs the `Release` GitHub Actions workflow,
