@@ -1,0 +1,37 @@
+# GIT-104 — local ephemeral self-hosted GitHub Actions runner.
+# Copy .env.example to .env, fill in GITHUB_TOKEN and REPO_URL/ORG_URL, then:
+#   docker compose -f docker/github-runner/docker-compose.yml up -d --build
+# Single-replica by design: named cache volumes are shared by the service.
+services:
+  runner:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: git-client-github-runner:local
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    shm_size: 2gb
+    environment:
+      GITHUB_TOKEN: ${GITHUB_TOKEN:?Set GITHUB_TOKEN in docker/github-runner/.env}
+      REPO_URL: ${REPO_URL:-}
+      ORG_URL: ${ORG_URL:-}
+      GITHUB_API_URL: ${GITHUB_API_URL:-https://api.github.com}
+      RUNNER_NAME: ${RUNNER_NAME:-git-client-runner}
+      RUNNER_LABELS: ${RUNNER_LABELS:-self-hosted,linux}
+      RUNNER_WORKDIR: /home/runner/_work
+    volumes:
+      # Keep Cargo/npm downloads and compiled artifacts across ephemeral jobs.
+      - cargo-registry:/home/runner/.cargo/registry
+      - cargo-git:/home/runner/.cargo/git
+      - cargo-target:/home/runner/.cargo-target
+      - npm-cache:/home/runner/.npm
+      - runner-work:/home/runner/_work
+
+volumes:
+  cargo-registry:
+  cargo-git:
+  cargo-target:
+  npm-cache:
+  runner-work:

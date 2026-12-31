@@ -66,6 +66,12 @@ vscode-ext/tests/.webviewPanel.test.cjs
 # Tauri generated files (icons/config are source; gen/ is regenerated)
 src-tauri/gen/
 
+# Local secrets and self-hosted runner state (GIT-104)
+.env
+.env.*
+!.env.example
+docker/github-runner/_work/
+
 # Logs and debugging
 *.log
 npm-debug.log*
