@@ -808,6 +808,22 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 .settings-row input[type="number"] { width: 78px; padding: 4px 6px; font-size: 0.8462rem; }
 .settings-row select { padding: 4px 6px; font-size: 0.8462rem; }
 .settings-popover .btn { justify-content: center; }
+/* GIT-105: Desktop auto-update controls inside the settings popover. */
+.settings-update-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+.settings-update-note {
+  font-size: 0.7692rem;
+  color: var(--text-dim);
+  line-height: 1.35;
+}
+.settings-update-note--error {
+  color: var(--red, #ef4444);
+}
 /* GIT-101: Font size stepper inside the settings popover. */
 .font-scale-row { align-items: flex-start; padding-top: 2px; }
 .font-scale-controls { display: flex; align-items: center; gap: 4px; }
@@ -979,6 +995,7 @@ input::placeholder, textarea::placeholder { color: var(--text-dim); }
 }
 .operation-banner-link:hover { color: var(--text); }
 .operation-banner-actions { display: flex; gap: 8px; flex: 0 0 auto; }
+.update-banner { border-bottom-color: var(--accent); }
 .dialog-check {
   display: flex;
   align-items: center;

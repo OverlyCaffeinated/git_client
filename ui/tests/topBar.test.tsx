@@ -363,6 +363,48 @@ async function main(): Promise<void> {
     storage.delete(FONT_SCALE_STORAGE_KEY);
   }
 
+  /* 9. GIT-105: the settings popover shows "Check for Updates" on desktop only. */
+  const originalSupportsAutoUpdate = host.supportsAutoUpdate;
+  try {
+    host.supportsAutoUpdate = true;
+    act(() => {
+      renderer = TestRenderer.create(
+        <AppProvider>
+          <TopBar {...props} />
+        </AppProvider>,
+      );
+    });
+    click(renderer, renderer.root.find((node) => node.props['aria-label'] === 'Settings'));
+    assert.equal(
+      renderer.root.findAll(
+        (node) => node.type === 'button' && textOf(node.props.children).join('') === 'Check for Updates',
+      ).length,
+      1,
+      'desktop settings popover should expose Check for Updates',
+    );
+    act(() => renderer.unmount());
+
+    host.supportsAutoUpdate = false;
+    act(() => {
+      renderer = TestRenderer.create(
+        <AppProvider>
+          <TopBar {...props} />
+        </AppProvider>,
+      );
+    });
+    click(renderer, renderer.root.find((node) => node.props['aria-label'] === 'Settings'));
+    assert.equal(
+      renderer.root.findAll(
+        (node) => node.type === 'button' && textOf(node.props.children).join('') === 'Check for Updates',
+      ).length,
+      0,
+      'VS Code settings popover must hide Check for Updates',
+    );
+    act(() => renderer.unmount());
+  } finally {
+    host.supportsAutoUpdate = originalSupportsAutoUpdate;
+  }
+
   host.getStoredValue = originalGet;
   host.setStoredValue = originalSet;
   console.log('TopBar pull strategy + theme switcher + font size UI tests passed');

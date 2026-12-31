@@ -64,7 +64,8 @@ export type PaletteAction =
         | 'fontIncrease'
         | 'fontDecrease'
         | 'fontReset'
-        | 'updateSubmodules';
+        | 'updateSubmodules'
+        | 'checkForUpdates';
     }
   | { type: 'setScope'; scope: HistoryScope }
   /** GIT-99: only emitted when the host owns the desktop theme. */
@@ -346,6 +347,8 @@ export interface PaletteOptionalActions {
   submodules?: boolean;
   /** GIT-99: desktop-only theme commands; VS Code uses its native theme. */
   themeSwitcher?: boolean;
+  /** GIT-105: desktop-only auto-updater backed by GitHub Releases. */
+  autoUpdate?: boolean;
 }
 
 export interface PaletteBuildInput {
@@ -665,6 +668,18 @@ export function buildCommands(input: PaletteBuildInput): PaletteCommand[] {
         action: { type: 'setTheme', preference },
       });
     }
+  }
+
+  /* ---------- Desktop auto-update (GIT-105) ---------- */
+  if (optional.autoUpdate) {
+    push({
+      id: 'action:checkForUpdates',
+      category: 'action',
+      label: 'Check for Updates',
+      detail: 'Check GitHub Releases for a newer desktop version',
+      keywords: ['update', 'upgrade', 'release', 'version', 'check'],
+      action: { type: 'checkForUpdates' },
+    });
   }
 
   if (optional.stash) {

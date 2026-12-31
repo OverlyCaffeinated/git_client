@@ -94,6 +94,16 @@ import { SetUpstreamDialog } from './components/SetUpstreamDialog';
 import { buildCommands, type PaletteAction } from './components/paletteCore';
 import { decreaseFontScale, increaseFontScale, resetFontScale } from './fontSize';
 import { setThemePreference } from './theme';
+import {
+  checkForAppUpdate,
+  dismissUpdateBanner,
+  formatUpdateProgress,
+  getUpdateState,
+  installAvailableUpdate,
+  isUpdateBannerVisible,
+  relaunchAfterUpdate,
+  subscribeUpdate,
+} from './updater';
 import { stashMessage } from './components/stashes';
 import type { PatchRequest } from './components/patchBuilder';
 import { useShortcuts } from './hooks/useShortcuts';
@@ -355,6 +365,16 @@ export default function App() {
     storedBoolean(RIGHT_VISIBLE_KEY, (key) => host.getStoredValue(key)),
   );
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
+  // GIT-105: desktop auto-update state (inert on VS Code where supportsAutoUpdate is false).
+  const [updateState, setUpdateState] = useState(getUpdateState);
+  useEffect(() => subscribeUpdate(setUpdateState), []);
+  useEffect(() => {
+    if (!host.supportsAutoUpdate) return;
+    const timer = window.setTimeout(() => {
+      void checkForAppUpdate({ silent: true });
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, []);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   // GIT-96: clone/init dialogs create a repository not in any tab yet.
@@ -629,10 +649,11 @@ export default function App() {
           leftVisible,
           rightVisible,
         },
-        // GIT-95 / GIT-99: host- and repo-scoped optional palette commands.
+        // GIT-95 / GIT-99 / GIT-105: host- and repo-scoped optional palette commands.
         optional: {
           submodules: submodules.length > 0,
           themeSwitcher: host.supportsThemeSwitcher,
+          autoUpdate: host.supportsAutoUpdate,
         },
       });
     },
@@ -644,6 +665,7 @@ export default function App() {
       recentRepos,
       host.kind,
       host.supportsThemeSwitcher,
+      host.supportsAutoUpdate,
       modLabel,
       loading,
       syncing,
@@ -2448,6 +2470,15 @@ export default function App() {
   const openPalette = useCallback(() => setPaletteOpen(true), []);
   const closePalette = useCallback(() => setPaletteOpen(false), []);
 
+  const handleCheckForUpdates = useCallback(async () => {
+    const result = await checkForAppUpdate({ silent: false });
+    if (result.status === 'up-to-date') {
+      pushToast('info', 'Git Client is up to date.');
+    } else if (result.status === 'error') {
+      pushToast('error', result.error ?? 'Unable to check for updates.');
+    }
+  }, [pushToast]);
+
   /**
    * Palette rows call the very same handlers as the buttons they mirror — no
    * duplicate store logic and no bypass of the sync/commit guards.
@@ -2528,6 +2559,9 @@ export default function App() {
         case 'updateSubmodules':
           handleUpdateSubmodules(null);
           break;
+        case 'checkForUpdates':
+          void handleCheckForUpdates();
+          break;
         case 'openFullDiff':
           openWorkingDiff();
           break;
@@ -2598,6 +2632,7 @@ export default function App() {
       handleOpenInit,
       handleNewTab,
       handleCheckout,
+      handleCheckForUpdates,
       handleSelect,
       handleOpenWorktree,
       selectTab,
@@ -2890,6 +2925,69 @@ export default function App() {
         onToggleCommandLog={toggleCommandLog}
         commandLogOpen={commandLogOpen}
       />
+
+      {host.supportsAutoUpdate && isUpdateBannerVisible(updateState) && (
+        <div className="operation-banner update-banner" role="status" aria-live="polite">
+          <span className="operation-banner-icon" aria-hidden="true">
+            ↑
+          </span>
+          <div className="operation-banner-text">
+            {updateState.status === 'downloading' ? (
+              <>
+                <strong>Downloading update v{updateState.version}…</strong>
+                {formatUpdateProgress(updateState.downloadedBytes, updateState.totalBytes) && (
+                  <span>
+                    {formatUpdateProgress(updateState.downloadedBytes, updateState.totalBytes)}
+                  </span>
+                )}
+              </>
+            ) : updateState.status === 'installing' ? (
+              <strong>Installing update v{updateState.version}…</strong>
+            ) : updateState.status === 'ready' ? (
+              <>
+                <strong>Update v{updateState.version} installed</strong>
+                <span> — restart Git Client to finish updating.</span>
+              </>
+            ) : (
+              <>
+                <strong>Update available: v{updateState.version}</strong>
+                {updateState.currentVersion && (
+                  <span> (current: v{updateState.currentVersion})</span>
+                )}
+              </>
+            )}
+          </div>
+          <div className="operation-banner-actions">
+            {updateState.status === 'available' && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn--small btn--primary"
+                  onClick={() => void installAvailableUpdate()}
+                >
+                  Update &amp; Restart
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--small btn--ghost"
+                  onClick={dismissUpdateBanner}
+                >
+                  Later
+                </button>
+              </>
+            )}
+            {updateState.status === 'ready' && (
+              <button
+                type="button"
+                className="btn btn--small btn--primary"
+                onClick={() => void relaunchAfterUpdate()}
+              >
+                Restart Now
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {snapshot?.operation && (
         <div

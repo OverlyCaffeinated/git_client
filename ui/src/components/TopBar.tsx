@@ -27,6 +27,14 @@ import {
   subscribeTheme,
   type ThemePreference,
 } from '../theme';
+import {
+  checkForAppUpdate,
+  formatUpdateProgress,
+  getUpdateState,
+  installAvailableUpdate,
+  relaunchAfterUpdate,
+  subscribeUpdate,
+} from '../updater';
 import type { PullStrategy, RepoSnapshot } from '../types';
 
 /** The remote operation currently in flight for the active tab. */
@@ -212,6 +220,9 @@ export function TopBar({
   // GIT-101: keep the font size readout in sync with shortcuts/palette too.
   const [fontScaleState, setFontScaleState] = useState(getFontSizeState);
   useEffect(() => subscribeFontSize(setFontScaleState), []);
+  // GIT-105: keep the desktop updater status in sync with startup/palette checks.
+  const [updateState, setUpdateState] = useState(getUpdateState);
+  useEffect(() => subscribeUpdate(setUpdateState), []);
 
   useEffect(() => {
     setPathInput(repoPath ?? snapshot?.path ?? '');
@@ -762,6 +773,56 @@ export function TopBar({
                     onChange={(event) => setConfig({ restoreTabs: event.target.checked })}
                   />
                 </label>
+              )}
+              {host.supportsAutoUpdate && (
+                <div className="settings-update-group">
+                  {updateState.status === 'available' && updateState.version ? (
+                    <button
+                      className="btn btn--primary btn--small"
+                      type="button"
+                      onClick={() => void installAvailableUpdate()}
+                    >
+                      Update to v{updateState.version}
+                    </button>
+                  ) : updateState.status === 'ready' ? (
+                    <button
+                      className="btn btn--primary btn--small"
+                      type="button"
+                      onClick={() => void relaunchAfterUpdate()}
+                    >
+                      Restart to Finish Update
+                    </button>
+                  ) : (
+                    <button
+                      className="btn btn--ghost btn--small"
+                      type="button"
+                      disabled={
+                        updateState.status === 'checking' ||
+                        updateState.status === 'downloading' ||
+                        updateState.status === 'installing'
+                      }
+                      onClick={() => void checkForAppUpdate({ silent: false })}
+                    >
+                      {updateState.status === 'checking'
+                        ? 'Checking for Updates…'
+                        : updateState.status === 'downloading'
+                          ? `Downloading… ${formatUpdateProgress(updateState.downloadedBytes, updateState.totalBytes)}`.trim()
+                          : updateState.status === 'installing'
+                            ? 'Installing Update…'
+                            : 'Check for Updates'}
+                    </button>
+                  )}
+                  {updateState.status === 'up-to-date' && (
+                    <div className="settings-update-note" role="status">
+                      You&apos;re up to date.
+                    </div>
+                  )}
+                  {updateState.status === 'error' && updateState.error && (
+                    <div className="settings-update-note settings-update-note--error" role="alert">
+                      {updateState.error}
+                    </div>
+                  )}
+                </div>
               )}
               {openHostSettings && (
                 <button
