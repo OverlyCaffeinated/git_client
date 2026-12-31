@@ -61,6 +61,9 @@ export type PaletteAction =
         | 'toggleLeftSidebar'
         | 'toggleRightSidebar'
         | 'toggleCommandLog'
+        | 'fontIncrease'
+        | 'fontDecrease'
+        | 'fontReset'
         | 'updateSubmodules';
     }
   | { type: 'setScope'; scope: HistoryScope }
@@ -606,6 +609,35 @@ export function buildCommands(input: PaletteBuildInput): PaletteCommand[] {
     shortcut: hint('newTab', ['T'], hostKind, mod),
     keywords: ['repository'],
     action: { type: 'newTab' },
+  });
+  // GIT-101: single relative text-scale steps, available in both hosts. The
+  // keyboard hints are desktop-only so VS Code's zoom chords are not advertised.
+  push({
+    id: 'action:fontIncrease',
+    category: 'action',
+    label: 'Font Size: Increase',
+    detail: 'Increase interface text by 5% (up to 150%)',
+    shortcut: hint('fontIncrease', ['='], hostKind, mod),
+    keywords: ['font', 'text', 'size', 'scale', 'zoom', 'larger', 'accessibility'],
+    action: { type: 'fontIncrease' },
+  });
+  push({
+    id: 'action:fontDecrease',
+    category: 'action',
+    label: 'Font Size: Decrease',
+    detail: 'Decrease interface text by 5% (down to 85%)',
+    shortcut: hint('fontDecrease', ['-'], hostKind, mod),
+    keywords: ['font', 'text', 'size', 'scale', 'zoom', 'smaller', 'accessibility'],
+    action: { type: 'fontDecrease' },
+  });
+  push({
+    id: 'action:fontReset',
+    category: 'action',
+    label: 'Font Size: Reset',
+    detail: 'Restore the default 100% interface text size',
+    shortcut: hint('fontReset', ['0'], hostKind, mod),
+    keywords: ['font', 'text', 'size', 'scale', 'zoom', 'default', 'accessibility'],
+    action: { type: 'fontReset' },
   });
   push({
     id: 'action:shortcuts',

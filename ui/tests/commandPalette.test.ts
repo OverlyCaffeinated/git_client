@@ -208,6 +208,26 @@ function main(): void {
   assert.equal(vscodeCommands.find((item) => item.id === 'action:toggleLeftSidebar')?.shortcut, 'Ctrl[');
   assert.equal(vscodeCommands.find((item) => item.id === 'action:toggleRightSidebar')?.shortcut, 'Ctrl]');
 
+  /* ---------- GIT-101: font size commands ---------- */
+  for (const [id, label, shortcut] of [
+    ['action:fontIncrease', 'Font Size: Increase', '⌘ ='],
+    ['action:fontDecrease', 'Font Size: Decrease', '⌘ -'],
+    ['action:fontReset', 'Font Size: Reset', '⌘ 0'],
+  ] as const) {
+    const command = built.find((item) => item.id === id);
+    assert.equal(command?.label, label);
+    assert.equal(command?.shortcut, shortcut);
+    assert.equal(command?.disabled, undefined, 'text scaling works without a repository');
+    assert.deepEqual(command?.action, { type: id.replace('action:', '') });
+    assert.ok(searchCommands(built, label.toLowerCase()).some((item) => item.id === id));
+  }
+  assert.equal(vscodeCommands.find((item) => item.id === 'action:fontIncrease')?.shortcut, undefined,
+    'VS Code owns Mod+= / - / 0');
+  assert.equal(vscodeCommands.find((item) => item.id === 'action:fontDecrease')?.shortcut, undefined);
+  assert.equal(vscodeCommands.find((item) => item.id === 'action:fontReset')?.shortcut, undefined);
+  assert.ok(vscodeCommands.some((item) => item.id === 'action:fontIncrease'),
+    'font commands still work from the VS Code palette');
+
   /* ---------- Ranking and deterministic tie-breaks ---------- */
   const ranked = searchCommands(built, 'fe');
   assert.equal(ranked[0]?.label, 'Fetch', 'exact prefix wins over branch names');

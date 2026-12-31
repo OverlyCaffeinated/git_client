@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import {
   detectMacPlatform,
   isCommandLogShortcut,
+  isFontSizeShortcut,
   isPaletteShortcut,
   isPaneToggleShortcut,
   isShortcutEnabled,
@@ -24,6 +25,10 @@ export interface ShortcutHandlers {
   onToggleRightSidebar?: () => void;
   /** Ctrl/Cmd+Shift+L toggles the Git command log drawer (GIT-94). */
   onToggleCommandLog?: () => void;
+  /** GIT-101: Cmd/Ctrl+= / - / 0 step the UI text scale (Tauri only). */
+  onFontIncrease?: () => void;
+  onFontDecrease?: () => void;
+  onFontReset?: () => void;
   /** Focus the commit search field (Mod+F or `/`, GIT-73). */
   onSearch?: () => void;
   onEscape?: () => void;
@@ -50,9 +55,12 @@ function isEditableTarget(target: EventTarget | null): boolean {
  * Global keyboard shortcuts. Mod is Cmd on macOS and Ctrl elsewhere.
  *
  * Shortcuts never fire while the user is typing in an input, textarea, select,
- * or contenteditable element — with two intentional exceptions:
+ * or contenteditable element — with three intentional exceptions:
  *  - Esc always fires (so overlays can be closed and selections cleared),
  *    even when `enabled` is false.
+ *  - Ctrl/Cmd+= / - / 0 adjust the UI text scale on the desktop host even
+ *    while a modal is open or a field is focused (GIT-101); VS Code's own
+ *    zoom chords remain disabled in the webview by the shortcut policy.
  *  - Ctrl/Cmd+Enter inside the commit composer is handled by the composer
  *    itself, which stops propagation so this hook cannot double-submit.
  *
@@ -63,9 +71,9 @@ function isEditableTarget(target: EventTarget | null): boolean {
  * helper before the single-key switch.
  *
  * When `enabled` is false (either via the second argument or `handlers.enabled`,
- * e.g. when a modal or shortcuts overlay is open) every shortcut except Esc is
- * suppressed so background actions cannot fire behind a dialog. Esc remains
- * active so the active dialog can still be dismissed.
+ * e.g. when a modal or shortcuts overlay is open) every shortcut except Esc and
+ * the desktop font-scale chords is suppressed so background actions cannot fire
+ * behind a dialog. Esc remains active so the active dialog can still be dismissed.
  *
  * `hostKind` selects the shortcut policy. In a VS Code webview, Mod-based
  * single-key chords owned by the workbench are ignored entirely (no
@@ -96,6 +104,19 @@ export function useShortcuts(
           current.onEscape?.();
           return;
         }
+      }
+
+      // GIT-101: font-scale chords stay available while a modal is open or a
+      // field is focused. The policy helper already limits them to the desktop
+      // host (VS Code owns Mod+= / - / 0 for its own zoom), and they do not
+      // conflict with text entry.
+      const fontShortcut = isFontSizeShortcut(event, host, isMac);
+      if (fontShortcut) {
+        event.preventDefault();
+        if (fontShortcut === 'fontIncrease') current.onFontIncrease?.();
+        else if (fontShortcut === 'fontDecrease') current.onFontDecrease?.();
+        else current.onFontReset?.();
+        return;
       }
 
       // A modal (e.g. shortcuts cheat sheet or branch dialog) owns the keyboard while open.

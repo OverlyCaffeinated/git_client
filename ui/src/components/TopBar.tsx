@@ -9,6 +9,17 @@ import {
 import { PULL_CHOICES, choiceFor, pullTooltip } from './pullStrategy';
 import { PushSplitButton } from './pushMenu';
 import {
+  DEFAULT_FONT_SCALE_PERCENT,
+  MAX_FONT_SCALE_PERCENT,
+  MIN_FONT_SCALE_PERCENT,
+  decreaseFontScale,
+  fontScaleLabel,
+  getFontSizeState,
+  increaseFontScale,
+  resetFontScale,
+  subscribeFontSize,
+} from '../fontSize';
+import {
   THEME_LABELS,
   cycleThemePreference,
   getThemeState,
@@ -198,6 +209,9 @@ export function TopBar({
   // GIT-99: keep the icon/tooltip in sync with the module-level theme store.
   const [themeState, setThemeState] = useState(getThemeState);
   useEffect(() => subscribeTheme(setThemeState), []);
+  // GIT-101: keep the font size readout in sync with shortcuts/palette too.
+  const [fontScaleState, setFontScaleState] = useState(getFontSizeState);
+  useEffect(() => subscribeFontSize(setFontScaleState), []);
 
   useEffect(() => {
     setPathInput(repoPath ?? snapshot?.path ?? '');
@@ -294,6 +308,8 @@ export function TopBar({
   // VS Code reserves Ctrl/Cmd+Shift+L (select all occurrences), so do not
   // advertise a chord that is disabled there (GIT-94).
   const commandLogHint = host.kind === 'vscode' ? '' : ' (Ctrl/Cmd+Shift+L)';
+  // GIT-101: font scale chords are desktop-only (VS Code owns Mod+=/-/0).
+  const fontChord = (key: string) => (host.kind === 'tauri' ? ` (${chord(key)})` : '');
   // The desktop button cycles System -> Light -> Dark; VS Code never renders it.
   const nextTheme = nextThemePreference(themeState.preference);
   const themeButtonLabel = `Theme: ${THEME_LABELS[themeState.preference]} (switch to ${THEME_LABELS[nextTheme]})`;
@@ -699,6 +715,44 @@ export function TopBar({
                   <option value="allBranches">All branches</option>
                 </select>
               </label>
+              <div className="settings-row font-scale-row" role="group" aria-label="Font size">
+                <span>Font size</span>
+                <div className="font-scale-controls">
+                  <button
+                    className="btn btn--small font-scale-btn"
+                    type="button"
+                    onClick={decreaseFontScale}
+                    disabled={fontScaleState.percent <= MIN_FONT_SCALE_PERCENT}
+                    aria-label="Decrease font size"
+                    title={`Decrease font size${fontChord('-')}`}
+                  >
+                    −
+                  </button>
+                  <span className="font-scale-value" aria-live="polite">
+                    {fontScaleLabel(fontScaleState.percent)}
+                  </span>
+                  <button
+                    className="btn btn--small font-scale-btn"
+                    type="button"
+                    onClick={increaseFontScale}
+                    disabled={fontScaleState.percent >= MAX_FONT_SCALE_PERCENT}
+                    aria-label="Increase font size"
+                    title={`Increase font size${fontChord('=')}`}
+                  >
+                    +
+                  </button>
+                  <button
+                    className="btn btn--small"
+                    type="button"
+                    onClick={resetFontScale}
+                    disabled={fontScaleState.percent === DEFAULT_FONT_SCALE_PERCENT}
+                    aria-label="Reset font size"
+                    title={`Reset font size${fontChord('0')}`}
+                  >
+                    Reset
+                  </button>
+                </div>
+              </div>
               {host.kind === 'tauri' && (
                 <label className="settings-row">
                   <span>Restore open tabs on launch</span>

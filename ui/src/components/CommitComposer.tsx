@@ -252,7 +252,7 @@ const styles: Record<string, CSSProperties> = {
     padding: 14,
     borderTop: '1px solid var(--border, #e5e7eb)',
     color: 'var(--text, #1f2937)',
-    fontSize: 13,
+    fontSize: '1rem',
   },
   headingRow: {
     display: 'flex',
@@ -262,16 +262,16 @@ const styles: Record<string, CSSProperties> = {
   },
   heading: {
     margin: 0,
-    fontSize: 15,
+    fontSize: '1.1538rem',
     fontWeight: 650,
   },
   hintText: {
     color: 'var(--muted, #6b7280)',
-    fontSize: 11,
+    fontSize: '0.8462rem',
   },
   label: {
     display: 'block',
-    fontSize: 11,
+    fontSize: '0.8462rem',
     fontWeight: 600,
     color: 'var(--muted, #6b7280)',
     marginBottom: 4,
@@ -308,7 +308,7 @@ const styles: Record<string, CSSProperties> = {
     minHeight: 14,
   },
   counter: {
-    fontSize: 11,
+    fontSize: '0.8462rem',
     fontVariantNumeric: 'tabular-nums',
   },
   guidance: {
@@ -320,7 +320,7 @@ const styles: Record<string, CSSProperties> = {
     background: 'rgba(217,119,6,0.10)',
     border: '1px solid rgba(217,119,6,0.35)',
     color: 'var(--warn-text, #b45309)',
-    fontSize: 11.5,
+    fontSize: '0.8846rem',
     lineHeight: 1.45,
   },
   guidanceItem: {
@@ -331,7 +331,7 @@ const styles: Record<string, CSSProperties> = {
     display: 'flex',
     alignItems: 'center',
     gap: 7,
-    fontSize: 12,
+    fontSize: '0.9231rem',
     fontWeight: 600,
     cursor: 'pointer',
   },
@@ -345,7 +345,7 @@ const styles: Record<string, CSSProperties> = {
     background: 'rgba(217,119,6,0.14)',
     border: '1px solid rgba(217,119,6,0.55)',
     color: 'var(--warn-text, #b45309)',
-    fontSize: 12,
+    fontSize: '0.9231rem',
     fontWeight: 600,
     lineHeight: 1.5,
   },
@@ -357,7 +357,7 @@ const styles: Record<string, CSSProperties> = {
     background: 'var(--accent-strong, #2f7fd4)',
     color: '#fff',
     fontWeight: 650,
-    fontSize: 13,
+    fontSize: '1rem',
     cursor: 'pointer',
   },
   buttonDisabled: {

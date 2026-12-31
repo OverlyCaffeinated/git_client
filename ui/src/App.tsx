@@ -92,6 +92,7 @@ import { InteractiveRebaseModal } from './components/InteractiveRebaseModal';
 import { RemoteManagerModal } from './components/RemoteManagerModal';
 import { SetUpstreamDialog } from './components/SetUpstreamDialog';
 import { buildCommands, type PaletteAction } from './components/paletteCore';
+import { decreaseFontScale, increaseFontScale, resetFontScale } from './fontSize';
 import { setThemePreference } from './theme';
 import { stashMessage } from './components/stashes';
 import type { PatchRequest } from './components/patchBuilder';
@@ -2484,6 +2485,15 @@ export default function App() {
         case 'setTheme':
           setThemePreference(action.preference);
           break;
+        case 'fontIncrease':
+          increaseFontScale();
+          break;
+        case 'fontDecrease':
+          decreaseFontScale();
+          break;
+        case 'fontReset':
+          resetFontScale();
+          break;
         case 'interactiveRebase': {
           // Prefer the selected ancestor; otherwise rebase the range starting
           // at HEAD's parent (HEAD itself would yield an empty plan).
@@ -2835,6 +2845,9 @@ export default function App() {
       onToggleLeftSidebar: toggleLeftSidebar,
       onToggleRightSidebar: toggleRightSidebar,
       onToggleCommandLog: toggleCommandLog,
+      onFontIncrease: increaseFontScale,
+      onFontDecrease: decreaseFontScale,
+      onFontReset: resetFontScale,
       onEscape: handleEscape,
       onNavigate: moveSelection,
     },

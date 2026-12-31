@@ -166,7 +166,7 @@ function formatError(reason: unknown): string {
 
 const SECTION_TITLE_STYLE: React.CSSProperties = {
   margin: '0 0 8px',
-  fontSize: 11,
+  fontSize: '0.8462rem',
   letterSpacing: 0.6,
   textTransform: 'uppercase',
   color: 'var(--text-muted, #8b949e)',
@@ -539,7 +539,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
     return (
       <div
         className="inspector inspector-empty"
-        style={{ padding: 24, color: 'var(--text-muted, #8b949e)', fontSize: 13 }}
+        style={{ padding: 24, color: 'var(--text-muted, #8b949e)', fontSize: '1rem' }}
       >
         Select a commit in the timeline to inspect its details, parents and patch.
       </div>
@@ -567,7 +567,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
       {!displayCommit && (
         <div style={{ marginBottom: 16 }}>
           <h3 style={SECTION_TITLE_STYLE}>Commit</h3>
-          <p style={{ color: 'var(--text-muted, #8b949e)', fontSize: 12, margin: 0 }}>
+          <p style={{ color: 'var(--text-muted, #8b949e)', fontSize: '0.9231rem', margin: 0 }}>
             {detailLoading
               ? 'Loading commit details…'
               : detailError
@@ -584,7 +584,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
             title={hash}
             style={{
               fontFamily: 'var(--font-mono, ui-monospace, Menlo, monospace)',
-              fontSize: 12,
+              fontSize: '0.9231rem',
               color: 'var(--text, #c9d1d9)',
               wordBreak: 'break-all',
             }}
@@ -601,7 +601,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
               border: '1px solid var(--border, #30363d)',
               borderRadius: 5,
               padding: '2px 8px',
-              fontSize: 11,
+              fontSize: '0.8462rem',
               cursor: 'pointer',
             }}
           >
@@ -619,12 +619,12 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
           ) : tagDetailsError ? (
             <div
               role="alert"
-              style={{ fontSize: 12, color: 'var(--red, #ff7b72)', marginBottom: 18 }}
+              style={{ fontSize: '0.9231rem', color: 'var(--red, #ff7b72)', marginBottom: 18 }}
             >
               Could not load tag details: {tagDetailsError}
             </div>
           ) : (
-            <div style={{ fontSize: 12, color: 'var(--text-muted, #8b949e)', marginBottom: 18 }}>
+            <div style={{ fontSize: '0.9231rem', color: 'var(--text-muted, #8b949e)', marginBottom: 18 }}>
               {tagDetailsLoading ? 'Loading tag details…' : 'Tag details are unavailable.'}
             </div>
           )}
@@ -655,7 +655,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
                   border: '1px solid var(--border, #30363d)',
                   borderRadius: 12,
                   padding: '3px 10px',
-                  fontSize: 11,
+                  fontSize: '0.8462rem',
                   cursor: 'pointer',
                 }}
               >
@@ -678,7 +678,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
                 whiteSpace: 'pre-wrap',
                 wordBreak: 'break-word',
                 fontFamily: 'var(--font-ui, system-ui, sans-serif)',
-                fontSize: 13,
+                fontSize: '1rem',
                 lineHeight: 1.5,
                 color: 'var(--text, #c9d1d9)',
               }}
@@ -695,7 +695,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
                 gridTemplateColumns: 'max-content 1fr',
                 gap: '6px 14px',
                 margin: 0,
-                fontSize: 12,
+                fontSize: '0.9231rem',
               }}
             >
               <dt style={{ color: 'var(--text-muted, #8b949e)' }}>Author</dt>
@@ -705,7 +705,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
                   email={displayCommit.authorEmail}
                   signature={signature}
                 />
-                <div style={{ color: 'var(--text-faint, #6e7681)', fontSize: 11 }}>
+                <div style={{ color: 'var(--text-faint, #6e7681)', fontSize: '0.8462rem' }}>
                   {formatTime(displayCommit.authorTime)}
                 </div>
               </dd>
@@ -713,7 +713,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
               <dt style={{ color: 'var(--text-muted, #8b949e)' }}>Committer</dt>
               <dd style={{ margin: 0, color: 'var(--text, #c9d1d9)' }}>
                 {displayCommit.committerName || '—'} <span style={{ color: 'var(--text-faint, #6e7681)' }}>&lt;{displayCommit.committerEmail || '—'}&gt;</span>
-                <div style={{ color: 'var(--text-faint, #6e7681)', fontSize: 11 }}>
+                <div style={{ color: 'var(--text-faint, #6e7681)', fontSize: '0.8462rem' }}>
                   {formatTime(displayCommit.committerTime)}
                 </div>
               </dd>
@@ -723,7 +723,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
           <section style={{ marginBottom: 18 }}>
             <h3 style={SECTION_TITLE_STYLE}>Parents</h3>
             {displayCommit.parents.length === 0 ? (
-              <div style={{ fontSize: 12, color: 'var(--text-muted, #8b949e)' }}>
+              <div style={{ fontSize: '0.9231rem', color: 'var(--text-muted, #8b949e)' }}>
                 Root commit — no parents.
               </div>
             ) : (
@@ -741,7 +741,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
                       borderRadius: 5,
                       padding: '3px 8px',
                       fontFamily: 'var(--font-mono, ui-monospace, Menlo, monospace)',
-                      fontSize: 11,
+                      fontSize: '0.8462rem',
                       cursor: 'pointer',
                     }}
                   >
@@ -770,7 +770,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
               border: '1px solid var(--border, #30363d)',
               borderRadius: 5,
               padding: '2px 8px',
-              fontSize: 11,
+              fontSize: '0.8462rem',
               cursor: summaries.length === 0 ? 'not-allowed' : 'pointer',
               opacity: summaries.length === 0 ? 0.45 : 1,
               whiteSpace: 'nowrap',
@@ -790,7 +790,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
                 border: '1px solid var(--border-strong, #324054)',
                 borderRadius: 5,
                 padding: '2px 8px',
-                fontSize: 11,
+                fontSize: '0.8462rem',
                 cursor: summaries.length === 0 ? 'not-allowed' : 'pointer',
                 opacity: summaries.length === 0 ? 0.45 : 1,
                 whiteSpace: 'nowrap',
@@ -802,7 +802,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
         </div>
 
         {loading && (
-          <div style={{ fontSize: 12, color: 'var(--text-muted, #8b949e)' }}>
+          <div style={{ fontSize: '0.9231rem', color: 'var(--text-muted, #8b949e)' }}>
             Loading changed files…
           </div>
         )}
@@ -811,7 +811,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
           <div
             role="alert"
             style={{
-              fontSize: 12,
+              fontSize: '0.9231rem',
               color: 'var(--red, #ff7b72)',
               background: 'rgba(248, 81, 73, 0.1)',
               border: '1px solid rgba(248, 81, 73, 0.3)',
@@ -824,7 +824,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
         )}
 
         {!loading && !error && summaries.length === 0 && (
-          <div style={{ fontSize: 12, color: 'var(--text-muted, #8b949e)' }}>
+          <div style={{ fontSize: '0.9231rem', color: 'var(--text-muted, #8b949e)' }}>
             No changed files were reported for this commit.
           </div>
         )}
@@ -870,8 +870,8 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
                     <span
                       style={{
                         flex: '0 0 18px',
-                        width: 18,
-                        height: 18,
+                        width: '1.3846rem',
+                        height: '1.3846rem',
                         display: 'inline-flex',
                         alignItems: 'center',
                         justifyContent: 'center',
@@ -880,7 +880,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
                         color: color.text,
                         fontFamily: 'var(--font-mono, monospace)',
                         fontWeight: 700,
-                        fontSize: 11,
+                        fontSize: '0.8462rem',
                       }}
                     >
                       {badge}
@@ -893,12 +893,12 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
                         textOverflow: 'ellipsis',
                         whiteSpace: 'nowrap',
                         fontFamily: 'var(--font-mono, monospace)',
-                        fontSize: 11,
+                        fontSize: '0.8462rem',
                       }}
                     >
                       {pathLabel}
                     </span>
-                    <span style={{ fontFamily: 'var(--font-mono, monospace)', fontSize: 11, whiteSpace: 'nowrap' }}>
+                    <span style={{ fontFamily: 'var(--font-mono, monospace)', fontSize: '0.8462rem', whiteSpace: 'nowrap' }}>
                       <span style={{ color: 'var(--green, #7ee787)' }}>+{file.additions}</span>{' '}
                       <span style={{ color: 'var(--red, #ff7b72)' }}>−{file.deletions}</span>
                     </span>
@@ -920,7 +920,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
                         border: '1px solid var(--border, #30363d)',
                         borderRadius: 4,
                         padding: '2px 6px',
-                        fontSize: 10,
+                        fontSize: '0.7692rem',
                         cursor: 'pointer',
                       }}
                     >
@@ -948,7 +948,7 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
                         border: '1px solid var(--border-strong, #324054)',
                         borderRadius: 4,
                         padding: '2px 7px',
-                        fontSize: 11,
+                        fontSize: '0.8462rem',
                         cursor: file.isBinary ? 'not-allowed' : 'pointer',
                         opacity: file.isBinary ? 0.45 : 1,
                         whiteSpace: 'nowrap',
@@ -964,17 +964,17 @@ export const Inspector = (props: InspectorProps): React.ReactElement => {
         )}
 
         {patchError && (
-          <div role="alert" style={{ fontSize: 12, color: 'var(--red, #ff7b72)', marginBottom: 8 }}>
+          <div role="alert" style={{ fontSize: '0.9231rem', color: 'var(--red, #ff7b72)', marginBottom: 8 }}>
             Could not load this file's patch: {patchError}
           </div>
         )}
         {allError && (
-          <div role="alert" style={{ fontSize: 12, color: 'var(--red, #ff7b72)', marginBottom: 8 }}>
+          <div role="alert" style={{ fontSize: '0.9231rem', color: 'var(--red, #ff7b72)', marginBottom: 8 }}>
             Could not load all files: {allError}
           </div>
         )}
         {!diffLoading && selectedFile !== null && !patch && !patchError && (
-          <div style={{ fontSize: 12, color: 'var(--text-muted, #8b949e)', marginBottom: 8 }}>
+          <div style={{ fontSize: '0.9231rem', color: 'var(--text-muted, #8b949e)', marginBottom: 8 }}>
             No patch is available for this file.
           </div>
         )}

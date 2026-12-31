@@ -9,7 +9,7 @@ export interface TagDetailsCardProps {
 
 const TITLE_STYLE: CSSProperties = {
   margin: '0 0 8px',
-  fontSize: 11,
+  fontSize: '0.8462rem',
   letterSpacing: 0.6,
   textTransform: 'uppercase',
   color: 'var(--text-muted, #8b949e)',
@@ -37,7 +37,7 @@ export function TagDetailsCard({ details, onDelete }: TagDetailsCardProps): Reac
         {details.isAnnotated ? 'Annotated Tag Details' : 'Lightweight Tag'}
       </h3>
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-        <span className="tag-details-name" style={{ fontSize: 13, fontWeight: 600 }}>
+        <span className="tag-details-name" style={{ fontSize: '1rem', fontWeight: 600 }}>
           ◆ {details.name}
         </span>
         {details.isAnnotated && (
@@ -63,12 +63,12 @@ export function TagDetailsCard({ details, onDelete }: TagDetailsCardProps): Reac
           gridTemplateColumns: 'max-content 1fr',
           gap: '6px 14px',
           margin: '10px 0 0',
-          fontSize: 12,
+          fontSize: '0.9231rem',
         }}
       >
         <dt style={{ color: 'var(--text-muted, #8b949e)' }}>Target</dt>
         <dd style={{ margin: 0 }}>
-          <code style={{ fontFamily: 'var(--font-mono, monospace)', fontSize: 11 }}>
+          <code style={{ fontFamily: 'var(--font-mono, monospace)', fontSize: '0.8462rem' }}>
             {details.targetOid}
           </code>
         </dd>
@@ -98,7 +98,7 @@ export function TagDetailsCard({ details, onDelete }: TagDetailsCardProps): Reac
               whiteSpace: 'pre-wrap',
               wordBreak: 'break-word',
               fontFamily: 'var(--font-ui, system-ui, sans-serif)',
-              fontSize: 12,
+              fontSize: '0.9231rem',
               lineHeight: 1.5,
             }}
           >
@@ -106,7 +106,7 @@ export function TagDetailsCard({ details, onDelete }: TagDetailsCardProps): Reac
           </pre>
         </div>
       ) : (
-        <p style={{ margin: '10px 0 0', fontSize: 12, color: 'var(--text-muted, #8b949e)' }}>
+        <p style={{ margin: '10px 0 0', fontSize: '0.9231rem', color: 'var(--text-muted, #8b949e)' }}>
           Lightweight tags point straight at this object and have no tagger or message.
         </p>
       )}

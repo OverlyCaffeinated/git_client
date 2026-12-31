@@ -86,6 +86,14 @@ function groupsFor(mod: string, hostKind: ShortcutHostKind): ShortcutGroup[] {
       ],
     },
     {
+      title: 'Font size',
+      items: [
+        { id: 'fontIncrease', keys: [mod, '='], label: 'Increase interface text' },
+        { id: 'fontDecrease', keys: [mod, '-'], label: 'Decrease interface text' },
+        { id: 'fontReset', keys: [mod, '0'], label: 'Reset interface text to 100%' },
+      ],
+    },
+    {
       title: 'Commit',
       items: [{ id: 'commit', keys: [mod, 'Enter'], label: 'Open Changes and focus summary' }],
     },
@@ -144,18 +152,18 @@ const styles: Record<string, CSSProperties> = {
     border: '1px solid var(--border, #232c38)',
     background: 'var(--bg-row, #151c25)',
     color: 'var(--text-muted, #9aa8b8)',
-    fontSize: 18,
+    fontSize: '1.3846rem',
     lineHeight: 1,
     cursor: 'pointer',
   },
   title: {
     margin: 0,
-    fontSize: 20,
+    fontSize: '1.5385rem',
     fontWeight: 700,
   },
   subtitle: {
     margin: '6px 0 20px',
-    fontSize: 12,
+    fontSize: '0.9231rem',
     color: 'var(--text-muted, #9aa8b8)',
   },
   grid: {
@@ -165,7 +173,7 @@ const styles: Record<string, CSSProperties> = {
   },
   groupTitle: {
     margin: '0 0 8px',
-    fontSize: 11,
+    fontSize: '0.8462rem',
     fontWeight: 700,
     textTransform: 'uppercase',
     letterSpacing: '0.08em',
@@ -184,7 +192,7 @@ const styles: Record<string, CSSProperties> = {
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 12,
-    fontSize: 12.5,
+    fontSize: '0.9615rem',
   },
   label: {
     color: 'var(--text, #e6edf3)',
@@ -207,18 +215,18 @@ const styles: Record<string, CSSProperties> = {
     background: 'var(--bg-input, #090d12)',
     color: 'var(--text, #e6edf3)',
     fontFamily: 'inherit',
-    fontSize: 11,
+    fontSize: '0.8462rem',
     fontWeight: 600,
   },
   plus: {
     color: 'var(--text-muted, #9aa8b8)',
-    fontSize: 10,
+    fontSize: '0.7692rem',
   },
   footer: {
     marginTop: 22,
     paddingTop: 14,
     borderTop: '1px solid var(--border, #232c38)',
-    fontSize: 11,
+    fontSize: '0.8462rem',
     color: 'var(--text-muted, #9aa8b8)',
   },
 };
