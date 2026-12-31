@@ -2479,6 +2479,23 @@ export default function App() {
     }
   }, [pushToast]);
 
+  // Banner actions run their state-machine transitions and surface any failure
+  // as a toast: an install error hides the banner, and a relaunch error keeps
+  // it visible while `status === 'ready'`, so neither can fail silently.
+  const handleInstallUpdate = useCallback(async () => {
+    const result = await installAvailableUpdate();
+    if (result.status === 'error' && result.error) {
+      pushToast('error', result.error);
+    }
+  }, [pushToast]);
+
+  const handleRelaunchAfterUpdate = useCallback(async () => {
+    const result = await relaunchAfterUpdate();
+    if (result.error) {
+      pushToast('error', result.error);
+    }
+  }, [pushToast]);
+
   /**
    * Palette rows call the very same handlers as the buttons they mirror — no
    * duplicate store logic and no bypass of the sync/commit guards.
@@ -2890,8 +2907,12 @@ export default function App() {
     host.kind,
   );
 
+  const showUpdateBanner = host.supportsAutoUpdate && isUpdateBannerVisible(updateState);
+  const operation = snapshot?.operation;
+  const showBanners = showUpdateBanner || !!operation;
+
   return (
-    <div className={`app-shell${snapshot?.operation ? ' app-shell--operation' : ''}`}>
+    <div className={`app-shell${showBanners ? ' app-shell--operation' : ''}`}>
       <TabBar
         tabs={tabs}
         activeTabId={activeTabId}
@@ -2926,129 +2947,136 @@ export default function App() {
         commandLogOpen={commandLogOpen}
       />
 
-      {host.supportsAutoUpdate && isUpdateBannerVisible(updateState) && (
-        <div className="operation-banner update-banner" role="status" aria-live="polite">
-          <span className="operation-banner-icon" aria-hidden="true">
-            ↑
-          </span>
-          <div className="operation-banner-text">
-            {updateState.status === 'downloading' ? (
-              <>
-                <strong>Downloading update v{updateState.version}…</strong>
-                {formatUpdateProgress(updateState.downloadedBytes, updateState.totalBytes) && (
-                  <span>
-                    {formatUpdateProgress(updateState.downloadedBytes, updateState.totalBytes)}
-                  </span>
+      {showBanners && (
+        <div className="app-banners">
+          {showUpdateBanner && (
+            <div className="operation-banner update-banner" role="status" aria-live="polite">
+              <span className="operation-banner-icon" aria-hidden="true">
+                ↑
+              </span>
+              <div className="operation-banner-text">
+                {updateState.status === 'downloading' ? (
+                  <>
+                    <strong>Downloading update v{updateState.version}…</strong>
+                    {formatUpdateProgress(updateState.downloadedBytes, updateState.totalBytes) && (
+                      <span>
+                        {formatUpdateProgress(updateState.downloadedBytes, updateState.totalBytes)}
+                      </span>
+                    )}
+                  </>
+                ) : updateState.status === 'installing' ? (
+                  <strong>Installing update v{updateState.version}…</strong>
+                ) : updateState.status === 'ready' ? (
+                  <>
+                    <strong>Update v{updateState.version} installed</strong>
+                    <span> — restart Git Client to finish updating.</span>
+                  </>
+                ) : (
+                  <>
+                    <strong>Update available: v{updateState.version}</strong>
+                    {updateState.currentVersion && (
+                      <span> (current: v{updateState.currentVersion})</span>
+                    )}
+                  </>
                 )}
-              </>
-            ) : updateState.status === 'installing' ? (
-              <strong>Installing update v{updateState.version}…</strong>
-            ) : updateState.status === 'ready' ? (
-              <>
-                <strong>Update v{updateState.version} installed</strong>
-                <span> — restart Git Client to finish updating.</span>
-              </>
-            ) : (
-              <>
-                <strong>Update available: v{updateState.version}</strong>
-                {updateState.currentVersion && (
-                  <span> (current: v{updateState.currentVersion})</span>
+              </div>
+              <div className="operation-banner-actions">
+                {updateState.status === 'available' && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn--small btn--primary"
+                      onClick={() => void handleInstallUpdate()}
+                    >
+                      Update &amp; Restart
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--small btn--ghost"
+                      onClick={dismissUpdateBanner}
+                    >
+                      Later
+                    </button>
+                  </>
                 )}
-              </>
-            )}
-          </div>
-          <div className="operation-banner-actions">
-            {updateState.status === 'available' && (
-              <>
+                {updateState.status === 'ready' && (
+                  <button
+                    type="button"
+                    className="btn btn--small btn--primary"
+                    onClick={() => void handleRelaunchAfterUpdate()}
+                  >
+                    Restart Now
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {operation && (
+            <div
+              className={`operation-banner${hasConflicts ? ' operation-banner--conflict' : ''}`}
+              role="status"
+            >
+              <span className="operation-banner-icon" aria-hidden="true">
+                {hasConflicts ? '⚠' : '⏳'}
+              </span>
+              <div className="operation-banner-text">
+                <strong>{operationLabel(operation)} in progress</strong>
+                {hasConflicts ? (
+                  <>
+                    <span>
+                      {' '}
+                      — {operationConflictCount} conflicted file
+                      {operationConflictCount === 1 ? '' : 's'}. Resolve them in Changes, then
+                      continue.
+                    </span>
+                    <button
+                      type="button"
+                      className="operation-banner-link"
+                      onClick={() => {
+                        // Conflicts are resolved in the right pane: reveal it.
+                        setRightVisible(true);
+                        setRightTab('changes');
+                        // Status may still be pending after a tab/repo switch: ask
+                        // for it now so the conflicted files actually appear.
+                        ensureStatus();
+                        openResolver(conflictedPaths()[0]);
+                      }}
+                      title="Open the three-way resolver on the first conflicted file"
+                    >
+                      Resolve Conflicts →
+                    </button>
+                  </>
+                ) : statusLoading ? (
+                  <span> — checking working tree…</span>
+                ) : (
+                  <span> — working tree is clear. Continue to finish or Abort to undo.</span>
+                )}
+              </div>
+              <div className="operation-banner-actions">
                 <button
                   type="button"
                   className="btn btn--small btn--primary"
-                  onClick={() => void installAvailableUpdate()}
+                  disabled={hasConflicts || statusLoading || operationBusy}
+                  onClick={handleContinue}
+                  title={
+                    hasConflicts ? 'Resolve conflicts in Changes first' : 'Continue the operation'
+                  }
                 >
-                  Update &amp; Restart
+                  Continue
                 </button>
                 <button
                   type="button"
-                  className="btn btn--small btn--ghost"
-                  onClick={dismissUpdateBanner}
+                  className="btn btn--small btn--danger"
+                  disabled={operationBusy}
+                  onClick={() => setAbortDialog(true)}
+                  title="Abort the in-progress operation"
                 >
-                  Later
+                  Abort
                 </button>
-              </>
-            )}
-            {updateState.status === 'ready' && (
-              <button
-                type="button"
-                className="btn btn--small btn--primary"
-                onClick={() => void relaunchAfterUpdate()}
-              >
-                Restart Now
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
-      {snapshot?.operation && (
-        <div
-          className={`operation-banner${hasConflicts ? ' operation-banner--conflict' : ''}`}
-          role="status"
-        >
-          <span className="operation-banner-icon" aria-hidden="true">
-            {hasConflicts ? '⚠' : '⏳'}
-          </span>
-          <div className="operation-banner-text">
-            <strong>{operationLabel(snapshot.operation)} in progress</strong>
-            {hasConflicts ? (
-              <>
-                <span>
-                  {' '}
-                  — {operationConflictCount} conflicted file
-                  {operationConflictCount === 1 ? '' : 's'}. Resolve them in Changes, then continue.
-                </span>
-                <button
-                  type="button"
-                  className="operation-banner-link"
-                  onClick={() => {
-                    // Conflicts are resolved in the right pane: reveal it.
-                    setRightVisible(true);
-                    setRightTab('changes');
-                    // Status may still be pending after a tab/repo switch: ask
-                    // for it now so the conflicted files actually appear.
-                    ensureStatus();
-                    openResolver(conflictedPaths()[0]);
-                  }}
-                  title="Open the three-way resolver on the first conflicted file"
-                >
-                  Resolve Conflicts →
-                </button>
-              </>
-            ) : statusLoading ? (
-              <span> — checking working tree…</span>
-            ) : (
-              <span> — working tree is clear. Continue to finish or Abort to undo.</span>
-            )}
-          </div>
-          <div className="operation-banner-actions">
-            <button
-              type="button"
-              className="btn btn--small btn--primary"
-              disabled={hasConflicts || statusLoading || operationBusy}
-              onClick={handleContinue}
-              title={hasConflicts ? 'Resolve conflicts in Changes first' : 'Continue the operation'}
-            >
-              Continue
-            </button>
-            <button
-              type="button"
-              className="btn btn--small btn--danger"
-              disabled={operationBusy}
-              onClick={() => setAbortDialog(true)}
-              title="Abort the in-progress operation"
-            >
-              Abort
-            </button>
-          </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

@@ -69,7 +69,13 @@ async function runTests(): Promise<void> {
     formatUpdateError(new Error('invalid pubkey: empty')),
     /not configured in this build/i,
   );
+  assert.match(
+    formatUpdateError(new Error('Invalid encoding in minisign data')),
+    /not configured in this build/i,
+  );
   assert.equal(formatUpdateError(new Error('Network offline')), 'Network offline');
+  assert.equal(formatUpdateError(undefined, 'Unable to install the update.'), 'Unable to install the update.');
+  assert.equal(formatUpdateError(new Error(''), 'Unable to restart the application.'), 'Unable to restart the application.');
 
   // 2. Unsupported host (VS Code): check is a no-op.
   await disposeUpdater();
@@ -198,10 +204,123 @@ async function runTests(): Promise<void> {
   assert.equal(isUpdateBannerVisible(readyAfterFail), true);
 
   shouldFailRelaunch = false;
-  await relaunchAfterUpdate();
+  const retriedRelaunch = await relaunchAfterUpdate();
   assert.equal(retryRelaunchCalls, 2);
+  assert.equal(retriedRelaunch.status, 'ready');
+  assert.equal(retriedRelaunch.error, null);
 
-  // 8. Command palette only exposes Check for Updates when autoUpdate is enabled.
+  // 8. Download/install rejection surfaces an error state and closes the handle.
+  await disposeUpdater();
+  const failedInstall = makeMockUpdate({
+    version: '0.4.2',
+    installError: new Error('Invalid encoding in minisign data'),
+  });
+  setUpdaterHostForTests({
+    supportsAutoUpdate: true,
+    checkForUpdate: async () => failedInstall.update,
+  });
+  await checkForAppUpdate({ silent: false });
+  const installFailed = await installAvailableUpdate();
+  assert.equal(installFailed.status, 'error');
+  assert.match(installFailed.error ?? '', /not configured in this build/i);
+  assert.equal(failedInstall.closedCount(), 1);
+  assert.equal(isUpdateBannerVisible(installFailed), false);
+
+  // 9. A check while downloading/ready is ignored; `ready` is preserved.
+  await disposeUpdater();
+  let releaseDownload!: () => void;
+  let downloadChecks = 0;
+  const slowDownload = makeMockUpdate({
+    version: '0.4.2',
+    events: [{ event: 'started', contentLength: 100 }],
+  });
+  const originalDownload = slowDownload.update.downloadAndInstall;
+  slowDownload.update.downloadAndInstall = async (onProgress) => {
+    await new Promise<void>((resolve) => {
+      releaseDownload = resolve;
+    });
+    await originalDownload(onProgress);
+  };
+  setUpdaterHostForTests({
+    supportsAutoUpdate: true,
+    checkForUpdate: async () => {
+      downloadChecks += 1;
+      return slowDownload.update;
+    },
+  });
+  await checkForAppUpdate({ silent: false });
+  const downloadPromise = installAvailableUpdate();
+  const ignoredDuringDownload = await checkForAppUpdate({ silent: false });
+  assert.equal(ignoredDuringDownload.status, 'downloading');
+  assert.equal(downloadChecks, 1);
+  releaseDownload();
+  await downloadPromise;
+
+  await disposeUpdater();
+  const readyMock = makeMockUpdate({ version: '0.4.3' });
+  setUpdaterHostForTests({
+    supportsAutoUpdate: true,
+    checkForUpdate: async () => readyMock.update,
+    relaunchApp: async () => {
+      throw new Error('relaunch denied');
+    },
+  });
+  await checkForAppUpdate({ silent: false });
+  const readyAfterInstall = await installAvailableUpdate();
+  assert.equal(readyAfterInstall.status, 'ready');
+  assert.equal(readyMock.closedCount(), 1, 'Rust Update handle should close after install');
+  const stillReady = await checkForAppUpdate({ silent: false });
+  assert.equal(stillReady.status, 'ready');
+  assert.equal(stillReady.version, '0.4.3');
+  assert.equal(stillReady.error, 'relaunch denied');
+
+  // 10. Concurrent checks: manual check upgrades an in-flight silent check;
+  // duplicate manual checks are ignored.
+  await disposeUpdater();
+  let releaseCheck!: () => void;
+  let checkCount = 0;
+  setUpdaterHostForTests({
+    supportsAutoUpdate: true,
+    checkForUpdate: () =>
+      new Promise((resolve) => {
+        checkCount += 1;
+        releaseCheck = () => resolve(null);
+      }),
+  });
+  const silentPromise = checkForAppUpdate({ silent: true });
+  const observedStatuses: string[] = [];
+  const unsubscribeUpgrade = subscribeUpdate((next) => observedStatuses.push(next.status));
+  const manualPromise = checkForAppUpdate({ silent: false });
+  const duplicatePromise = checkForAppUpdate({ silent: false });
+  assert.equal(checkCount, 1, 'manual check should upgrade rather than start a second request');
+  assert.ok(observedStatuses.includes('checking'), 'upgrade should notify UI of checking status');
+  releaseCheck();
+  const upgraded = await manualPromise;
+  assert.equal(upgraded.status, 'checking');
+  assert.equal((await duplicatePromise).status, 'checking');
+  assert.equal((await silentPromise).status, 'up-to-date');
+  assert.ok(observedStatuses.includes('up-to-date'), 'upgraded check should report final result');
+  unsubscribeUpgrade();
+
+  // 11. A failed re-check releases any previously pending Rust Update handle.
+  await disposeUpdater();
+  const stale = makeMockUpdate({ version: '0.5.0' });
+  let nextCheckFails = false;
+  setUpdaterHostForTests({
+    supportsAutoUpdate: true,
+    checkForUpdate: async () => {
+      if (nextCheckFails) throw new Error('network down');
+      return stale.update;
+    },
+  });
+  await checkForAppUpdate({ silent: false });
+  nextCheckFails = true;
+  const failedRecheck = await checkForAppUpdate({ silent: false });
+  assert.equal(failedRecheck.status, 'error');
+  assert.equal(failedRecheck.error, 'network down');
+  assert.equal(stale.closedCount(), 1);
+
+  // 12. Command palette only exposes Check for Updates when autoUpdate is enabled.
   const desktopCommands = buildCommands({
     snapshot: null,
     tabs: [],

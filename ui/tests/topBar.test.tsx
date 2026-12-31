@@ -16,6 +16,12 @@ import { host } from '../src/host';
 import { AppProvider, SETTINGS_STORAGE_KEY } from '../src/store';
 import { applyTheme, disposeTheme, getThemeState, setThemePreference } from '../src/theme';
 import type { PullStrategy, RepoSnapshot } from '../src/types';
+import {
+  checkForAppUpdate,
+  disposeUpdater,
+  installAvailableUpdate,
+  setUpdaterHostForTests,
+} from '../src/updater';
 
 // The provider's polling/visibility effects touch window/document. Keep them
 // inert so the test exercises only the pull menu's own state transitions.
@@ -403,6 +409,59 @@ async function main(): Promise<void> {
     act(() => renderer.unmount());
   } finally {
     host.supportsAutoUpdate = originalSupportsAutoUpdate;
+  }
+
+  /* 10. GIT-105 review follow-up: Settings shows the error note while status is
+        'ready' (e.g. relaunch failed), and clears it after a successful retry. */
+  const originalSupportsAutoUpdate2 = host.supportsAutoUpdate;
+  try {
+    host.supportsAutoUpdate = true;
+    let relaunchFails = true;
+    setUpdaterHostForTests({
+      supportsAutoUpdate: true,
+      checkForUpdate: async () => ({
+        currentVersion: '0.2.2',
+        version: '0.3.0',
+        async downloadAndInstall() {},
+        async close() {},
+      }),
+      relaunchApp: async () => {
+        if (relaunchFails) throw new Error('relaunch denied');
+      },
+    });
+    await checkForAppUpdate({ silent: false });
+    const afterInstall = await installAvailableUpdate();
+    assert.equal(afterInstall.status, 'ready');
+    assert.equal(afterInstall.error, 'relaunch denied');
+
+    act(() => {
+      renderer = TestRenderer.create(
+        <AppProvider>
+          <TopBar {...props} />
+        </AppProvider>,
+      );
+    });
+    click(renderer, renderer.root.find((node) => node.props['aria-label'] === 'Settings'));
+    const errorNote = () =>
+      renderer.root.findAll(
+        (node) => typeof node.props.className === 'string' && node.props.className.includes('settings-update-note--error'),
+      );
+    assert.equal(errorNote().length, 1, 'Settings should show relaunch error while ready');
+    assert.equal(textOf(errorNote()[0]).join(''), 'relaunch denied');
+
+    relaunchFails = false;
+    const restart = renderer.root.find(
+      (node) => node.type === 'button' && textOf(node.props.children).join('') === 'Restart to Finish Update',
+    );
+    act(() => {
+      (restart.props.onClick as () => void)();
+    });
+    await Promise.resolve();
+    assert.equal(errorNote().length, 0, 'successful relaunch should clear the error note');
+    act(() => renderer.unmount());
+  } finally {
+    host.supportsAutoUpdate = originalSupportsAutoUpdate2;
+    await disposeUpdater();
   }
 
   host.getStoredValue = originalGet;

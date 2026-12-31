@@ -198,6 +198,7 @@ export function TopBar({
     config,
     setConfig,
     openHostSettings,
+    pushToast,
   } = useApp();
   const [pathInput, setPathInput] = useState(repoPath ?? snapshot?.path ?? '');
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -223,6 +224,17 @@ export function TopBar({
   // GIT-105: keep the desktop updater status in sync with startup/palette checks.
   const [updateState, setUpdateState] = useState(getUpdateState);
   useEffect(() => subscribeUpdate(setUpdateState), []);
+
+  // Surface install / relaunch failures from Settings as toasts too, not just
+  // inside the popover (which may be closed before the async action settles).
+  const handleInstallUpdate = async () => {
+    const result = await installAvailableUpdate();
+    if (result.status === 'error' && result.error) pushToast('error', result.error);
+  };
+  const handleRelaunchAfterUpdate = async () => {
+    const result = await relaunchAfterUpdate();
+    if (result.error) pushToast('error', result.error);
+  };
 
   useEffect(() => {
     setPathInput(repoPath ?? snapshot?.path ?? '');
@@ -780,7 +792,7 @@ export function TopBar({
                     <button
                       className="btn btn--primary btn--small"
                       type="button"
-                      onClick={() => void installAvailableUpdate()}
+                      onClick={() => void handleInstallUpdate()}
                     >
                       Update to v{updateState.version}
                     </button>
@@ -788,7 +800,7 @@ export function TopBar({
                     <button
                       className="btn btn--primary btn--small"
                       type="button"
-                      onClick={() => void relaunchAfterUpdate()}
+                      onClick={() => void handleRelaunchAfterUpdate()}
                     >
                       Restart to Finish Update
                     </button>
@@ -817,7 +829,7 @@ export function TopBar({
                       You&apos;re up to date.
                     </div>
                   )}
-                  {updateState.status === 'error' && updateState.error && (
+                  {updateState.error && (
                     <div className="settings-update-note settings-update-note--error" role="alert">
                       {updateState.error}
                     </div>

@@ -53,6 +53,7 @@ ui/tests/.gitignore.test.cjs
 ui/tests/.fullDiffResize.test.cjs
 ui/tests/.fontSize.test.cjs
 ui/tests/.updater.test.cjs
+ui/tests/.updateBanner.test.cjs
 ui/tests/.graphLayout.test.cjs
 
 # VS Code extension build output (generated from ui/dist-vscode)

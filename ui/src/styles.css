@@ -479,9 +479,16 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
   background: var(--bg);
 }
 
-/* The in-progress banner (GIT-76) takes its own row above the workspace. */
+/* Optional banners (GIT-76 in-progress operation / GIT-105 update) share one
+   auto-height grid row above the workspace. */
 .app-shell--operation {
   grid-template-rows: 2.6154rem 4.3077rem auto minmax(0, 1fr);
+}
+
+.app-banners {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
 
 /* ---------- Repository tabs (GIT-45) ---------- */

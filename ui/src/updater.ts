@@ -50,6 +50,8 @@ let activeHost: Pick<HostBridge, 'supportsAutoUpdate' | 'checkForUpdate' | 'rela
   defaultHost;
 let state: UpdateState = { ...INITIAL_STATE };
 let pendingUpdate: AppUpdate | null = null;
+/** Tracks the in-flight check so a manual check can upgrade a silent one. */
+let activeCheck: { silent: boolean } | null = null;
 const listeners = new Set<UpdateListener>();
 
 function emit(next: UpdateState): void {
@@ -85,16 +87,17 @@ export function formatUpdateProgress(
 }
 
 /** Convert raw updater errors into concise, user-facing copy. */
-export function formatUpdateError(error: unknown): string {
+export function formatUpdateError(
+  error: unknown,
+  fallback = 'Unable to check for updates.',
+): string {
   const raw =
-    error instanceof Error
-      ? error.message
-      : typeof error === 'string'
-        ? error
-        : 'Unable to check for updates.';
+    error instanceof Error ? error.message : typeof error === 'string' ? error : fallback;
   const normalized = raw.trim();
-  if (!normalized) return 'Unable to check for updates.';
-  if (/pubkey|public key/i.test(normalized)) {
+  if (!normalized) return fallback;
+  // With an empty `pubkey`, tauri-plugin-updater decodes "" via minisign_verify
+  // and reports "Invalid encoding in minisign data" rather than naming the key.
+  if (/pubkey|public key|invalid encoding in minisign data/i.test(normalized)) {
     return 'Auto-updates are not configured in this build (missing signing public key).';
   }
   return normalized;
@@ -134,7 +137,10 @@ export interface CheckUpdateOptions {
 /**
  * Check GitHub Releases for a newer desktop version.
  *
- * Concurrent checks or checks while a download/install is active are ignored.
+ * Concurrent checks or checks while a download/install is active are ignored,
+ * as is a check when an update is already installed and waiting for restart.
+ * A manual check during the silent startup check upgrades that in-flight check
+ * so its result is reported to the user.
  */
 export async function checkForAppUpdate(
   options: CheckUpdateOptions = {},
@@ -143,14 +149,28 @@ export async function checkForAppUpdate(
   if (!activeHost.supportsAutoUpdate || !activeHost.checkForUpdate) {
     return state;
   }
+  if (state.status === 'checking' && activeCheck) {
+    if (activeCheck.silent && !silent) {
+      activeCheck.silent = false;
+      emit({
+        ...state,
+        status: 'checking',
+        error: null,
+        dismissedVersion: null,
+      });
+    }
+    return state;
+  }
   if (
-    state.status === 'checking' ||
     state.status === 'downloading' ||
-    state.status === 'installing'
+    state.status === 'installing' ||
+    state.status === 'ready'
   ) {
     return state;
   }
 
+  const check: { silent: boolean } = { silent };
+  activeCheck = check;
   const previousDismissed = silent ? state.dismissedVersion : null;
   if (!silent) {
     emit({
@@ -170,7 +190,7 @@ export async function checkForAppUpdate(
     if (!update) {
       emit({
         ...INITIAL_STATE,
-        status: silent ? 'idle' : 'up-to-date',
+        status: check.silent ? 'idle' : 'up-to-date',
       });
       return state;
     }
@@ -185,23 +205,24 @@ export async function checkForAppUpdate(
       downloadedBytes: 0,
       totalBytes: null,
       error: null,
-      dismissedVersion: previousDismissed === update.version ? previousDismissed : null,
+      dismissedVersion:
+        !check.silent || previousDismissed !== update.version ? null : previousDismissed,
     });
     return state;
   } catch (error) {
-    if (silent) {
-      emit({
-        ...INITIAL_STATE,
-        status: 'idle',
-      });
-    } else {
-      emit({
-        ...INITIAL_STATE,
-        status: 'error',
-        error: formatUpdateError(error),
-      });
-    }
+    await releasePendingUpdate();
+    emit(
+      check.silent
+        ? { ...INITIAL_STATE, status: 'idle' }
+        : {
+            ...INITIAL_STATE,
+            status: 'error',
+            error: formatUpdateError(error, 'Unable to check for updates.'),
+          },
+    );
     return state;
+  } finally {
+    activeCheck = null;
   }
 }
 
@@ -256,7 +277,9 @@ export async function installAvailableUpdate(): Promise<UpdateState> {
       }
     });
 
-    pendingUpdate = null;
+    // Close the Rust `Update` handle once installation completes: `relaunch()`
+    // may fail or exit the process, so don't leave the resource open.
+    await releasePendingUpdate();
     emit({
       ...state,
       status: 'ready',
@@ -272,33 +295,36 @@ export async function installAvailableUpdate(): Promise<UpdateState> {
         emit({
           ...state,
           status: 'ready',
-          error: formatUpdateError(error),
+          error: formatUpdateError(error, 'Unable to restart the application.'),
         });
       }
     }
     return state;
   } catch (error) {
+    await releasePendingUpdate();
     emit({
       ...state,
       status: 'error',
-      error: formatUpdateError(error),
+      error: formatUpdateError(error, 'Unable to install the update.'),
     });
     return state;
   }
 }
 
 /** Relaunch after an update has finished installing. */
-export async function relaunchAfterUpdate(): Promise<void> {
-  if (!activeHost.relaunchApp) return;
+export async function relaunchAfterUpdate(): Promise<UpdateState> {
+  if (!activeHost.relaunchApp) return state;
   try {
     await activeHost.relaunchApp();
+    if (state.error) emit({ ...state, error: null });
   } catch (error) {
     emit({
       ...state,
       status: 'ready',
-      error: formatUpdateError(error),
+      error: formatUpdateError(error, 'Unable to restart the application.'),
     });
   }
+  return state;
 }
 
 /** Hide the banner for the currently announced version (remains in Settings). */
@@ -321,6 +347,7 @@ export function setUpdaterHostForTests(
 export async function disposeUpdater(): Promise<void> {
   await releasePendingUpdate();
   activeHost = defaultHost;
+  activeCheck = null;
   state = { ...INITIAL_STATE };
   listeners.clear();
 }
