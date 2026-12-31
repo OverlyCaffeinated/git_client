@@ -64,10 +64,13 @@ The `Release` workflow then:
    artifacts and calls `softprops/action-gh-release` **once** to attach them to
    the single Draft Release created by `publish-tauri`. Keeping this in one job
    avoids the draft race (and preserves the Tauri `releaseBody` warning).
-5. **publish-marketplace** — on non-prerelease tags, downloads the same five
-   `.vsix` artifacts and publishes all platform-specific packages to the Visual
+5. **publish-marketplace** — runs **only when the Draft Release is published**
+   (`release: types: [released]`) as the **latest** public, non-prerelease
+   GitHub Release. It downloads the attached `.vsix` assets directly from that
+   GitHub Release and publishes all platform-specific packages to the Visual
    Studio Marketplace in one `vsce publish --packagePath` call, authenticated
-   with Trusted Publishing (OIDC).
+   with Trusted Publishing (OIDC). Pushing a tag never publishes to the
+   Marketplace on its own.
 
 All release-creation/upload steps are skipped when `dry_run` is enabled.
 
@@ -97,7 +100,11 @@ prerelease.
 3. Click **Generate release notes**. Categories come from `.github/release.yml`
    (Features, Bug Fixes, Maintenance, Other Changes); PRs labelled
    `ignore-for-release` and bot-authored PRs are excluded.
-4. Review the notes and click **Publish release**.
+4. Review the notes, leave **Set as the latest release** checked for a stable
+   release, and click **Publish release**. Publishing a stable release as latest
+   automatically triggers the `publish-marketplace` job in `release.yml` to
+   download the release's `.vsix` assets and publish them to the Visual Studio
+   Marketplace.
 
 ## Installing a VSIX
 
@@ -120,7 +127,10 @@ file-based installation.
 ## Publishing to the Marketplace
 
 The `publish-marketplace` job publishes the five platform-specific `.vsix`
-artifacts to the Visual Studio Marketplace after the Draft Release is assembled.
+artifacts attached to a GitHub Release to the Visual Studio Marketplace **only
+after a maintainer publishes the Draft Release** as the **latest** public,
+non-prerelease release (`release: types: [released]`). Drafts, prereleases, and
+older non-latest releases are skipped automatically.
 It uses [Trusted Publishing](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#publish-with-github-actions-and-trusted-publishing)
 (OIDC) rather than a Personal Access Token, because Azure DevOps global PATs
 are being retired.
