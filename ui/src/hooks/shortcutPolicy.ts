@@ -29,6 +29,9 @@ export type ShortcutId =
   | 'toggleCommandLog'
   | 'palette'
   | 'paletteFallback'
+  | 'fontIncrease'
+  | 'fontDecrease'
+  | 'fontReset'
   | 'escape';
 
 /** Every id, handy for exhaustive tests and overlays. */
@@ -49,6 +52,9 @@ export const SHORTCUT_IDS: readonly ShortcutId[] = [
   'toggleCommandLog',
   'palette',
   'paletteFallback',
+  'fontIncrease',
+  'fontDecrease',
+  'fontReset',
   'escape',
 ];
 
@@ -72,6 +78,10 @@ const VSCODE_DISABLED: ReadonlySet<ShortcutId> = new Set<ShortcutId>([
   // Ctrl/Cmd+Shift+L is "select all occurrences" in the VS Code workbench.
   'toggleCommandLog',
   'palette',
+  // VS Code owns Ctrl/Cmd+= / - / 0 for editor/workbench zoom.
+  'fontIncrease',
+  'fontDecrease',
+  'fontReset',
 ]);
 
 export function isShortcutEnabled(hostKind: ShortcutHostKind, id: ShortcutId): boolean {
@@ -174,4 +184,32 @@ export function isCommandLogShortcut(
   const otherMod = isMac ? !!event.ctrlKey : !!event.metaKey;
   if (!mod || otherMod || !event.shiftKey || event.altKey) return false;
   return event.key.toLowerCase() === 'l' || event.code === 'KeyL';
+}
+
+/**
+ * GIT-101: Cmd/Ctrl+= / - / 0 step the UI text scale on the Tauri desktop.
+ * Exact Mod only (Shift is tolerated for the `+` / `_` shifted key symbols on
+ * US layouts). VS Code reserves these chords for its own zoom, so policy
+ * disables all three in the webview and never calls preventDefault there.
+ */
+export function isFontSizeShortcut(
+  event: KeyState,
+  hostKind: ShortcutHostKind,
+  isMac = detectMacPlatform(),
+): 'fontIncrease' | 'fontDecrease' | 'fontReset' | null {
+  const mod = isMac ? !!event.metaKey : !!event.ctrlKey;
+  const otherMod = isMac ? !!event.ctrlKey : !!event.metaKey;
+  if (!mod || otherMod || event.altKey) return null;
+  const key = event.key;
+  const code = event.code;
+
+  let id: 'fontIncrease' | 'fontDecrease' | 'fontReset' | null = null;
+  if (key === '=' || key === '+' || code === 'Equal') {
+    if (!event.shiftKey || key === '+') id = 'fontIncrease';
+  } else if (key === '-' || key === '_' || code === 'Minus') {
+    if (!event.shiftKey || key === '_') id = 'fontDecrease';
+  } else if (key === '0' || code === 'Digit0' || code === 'Numpad0') {
+    if (!event.shiftKey) id = 'fontReset';
+  }
+  return id && isShortcutEnabled(hostKind, id) ? id : null;
 }

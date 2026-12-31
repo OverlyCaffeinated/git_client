@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import {
   detectMacPlatform,
   isCommandLogShortcut,
+  isFontSizeShortcut,
   isPaletteShortcut,
   isPaneToggleShortcut,
   isShortcutEnabled,
@@ -24,6 +25,10 @@ export interface ShortcutHandlers {
   onToggleRightSidebar?: () => void;
   /** Ctrl/Cmd+Shift+L toggles the Git command log drawer (GIT-94). */
   onToggleCommandLog?: () => void;
+  /** GIT-101: Cmd/Ctrl+= / - / 0 step the UI text scale (Tauri only). */
+  onFontIncrease?: () => void;
+  onFontDecrease?: () => void;
+  onFontReset?: () => void;
   /** Focus the commit search field (Mod+F or `/`, GIT-73). */
   onSearch?: () => void;
   onEscape?: () => void;
@@ -130,6 +135,17 @@ export function useShortcuts(
       if (isCommandLogShortcut(event, host, isMac)) {
         event.preventDefault();
         current.onToggleCommandLog?.();
+        return;
+      }
+
+      // GIT-101: font-scale chords on the desktop host only; VS Code's own
+      // zoom shortcuts keep their default behaviour in the webview.
+      const fontShortcut = isFontSizeShortcut(event, host, isMac);
+      if (fontShortcut) {
+        event.preventDefault();
+        if (fontShortcut === 'fontIncrease') current.onFontIncrease?.();
+        else if (fontShortcut === 'fontDecrease') current.onFontDecrease?.();
+        else current.onFontReset?.();
         return;
       }
 

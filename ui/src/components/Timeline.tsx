@@ -1,6 +1,7 @@
 import * as React from 'react';
+import { getFontScale, subscribeFontSize } from '../fontSize';
 import type { CommitSummary, GraphLayout, HistoryScope, RepoSnapshot } from '../types';
-import { GraphCanvas, GRAPH_ROW_HEIGHT, graphContentWidth } from './GraphCanvas';
+import { GraphCanvas, graphContentWidth, graphRowHeight } from './GraphCanvas';
 import {
   clampCommitMenuPosition,
   copyCommitText,
@@ -70,7 +71,6 @@ interface CommitMenuState {
 }
 
 const OVERSCAN = 8;
-const ROW_HEIGHT = GRAPH_ROW_HEIGHT;
 
 function normalizeTimestamp(value: unknown): number | null {
   const number = Number(value);
@@ -120,25 +120,25 @@ const CommitSearchBar = ({
   const fieldStyle: React.CSSProperties = {
     flex: '1 1 auto',
     minWidth: 0,
-    height: 26,
+    height: '2rem',
     boxSizing: 'border-box',
     padding: '0 8px',
     color: 'var(--text, #c9d1d9)',
     background: 'var(--bg-input, rgba(255,255,255,0.04))',
     border: '1px solid var(--border, rgba(139,148,158,0.3))',
     borderRadius: 4,
-    fontSize: 12,
+    fontSize: '0.9231rem',
     outlineOffset: 1,
   };
   const buttonStyle: React.CSSProperties = {
-    height: 26,
+    height: '2rem',
     padding: '0 8px',
     color: 'var(--text-muted, #8b949e)',
     background: 'transparent',
     border: '1px solid var(--border, rgba(139,148,158,0.3))',
     borderRadius: 4,
     cursor: 'pointer',
-    fontSize: 11,
+    fontSize: '0.8462rem',
     whiteSpace: 'nowrap',
   };
 
@@ -155,7 +155,7 @@ const CommitSearchBar = ({
       }}
     >
       <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-        <span aria-hidden="true" style={{ color: 'var(--text-faint, #6e7681)', fontSize: 13 }}>
+        <span aria-hidden="true" style={{ color: 'var(--text-faint, #6e7681)', fontSize: '1rem' }}>
           ⌕
         </span>
         <input
@@ -188,7 +188,7 @@ const CommitSearchBar = ({
             title="Clear search filters"
             aria-label="Clear search filters"
             onClick={onClear}
-            style={{ ...buttonStyle, fontSize: 14, lineHeight: '24px', padding: '0 7px' }}
+            style={{ ...buttonStyle, fontSize: '1.0769rem', lineHeight: '1.8462rem', padding: '0 7px' }}
           >
             ×
           </button>
@@ -200,7 +200,7 @@ const CommitSearchBar = ({
             aria-live="polite"
             style={{
               flex: '0 0 auto',
-              fontSize: 10,
+              fontSize: '0.7692rem',
               color: 'var(--text-muted, #8b949e)',
               background: 'var(--bg-row-hover, rgba(139,148,158,0.08))',
               borderRadius: 999,
@@ -278,6 +278,11 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
   const scrollRef = React.useRef<HTMLDivElement | null>(null);
   const [scrollTop, setScrollTop] = React.useState(0);
   const [viewportHeight, setViewportHeight] = React.useState(600);
+  // GIT-101: virtualized row height follows the active font scale and is
+  // forwarded to GraphCanvas so SVG geometry and click targets stay aligned.
+  const [fontScale, setFontScale] = React.useState(getFontScale);
+  React.useEffect(() => subscribeFontSize((state) => setFontScale(state.scale)), []);
+  const ROW_HEIGHT = graphRowHeight(fontScale);
   // GIT-74: right-click commit menu. Same dismissal pattern as Sidebar.
   const [menu, setMenu] = React.useState<CommitMenuState | null>(null);
   // GIT-75: an anchor and optional second commit, picked via the context menu
@@ -374,7 +379,21 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
     const element = scrollRef.current;
     if (element) element.scrollTop = 0;
     if (scrollTop !== 0) setScrollTop(0);
-  }, [total, scrollTop]);
+  }, [total, scrollTop, ROW_HEIGHT]);
+
+  // Preserve the top visible commit when the row height changes (GIT-101):
+  // scaling scrollTop by the new/old row ratio keeps the viewport anchored.
+  const previousRowHeight = React.useRef(ROW_HEIGHT);
+  React.useEffect(() => {
+    const before = previousRowHeight.current;
+    previousRowHeight.current = ROW_HEIGHT;
+    if (before === ROW_HEIGHT) return;
+    const element = scrollRef.current;
+    if (!element || element.scrollTop <= 0) return;
+    const next = Math.round((element.scrollTop * ROW_HEIGHT) / before);
+    element.scrollTop = next;
+    setScrollTop(next);
+  }, [ROW_HEIGHT]);
 
   // A new repository discards any half-built comparison (GIT-75).
   React.useEffect(() => {
@@ -404,7 +423,7 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
       element.scrollTop = Math.max(0, top - element.clientHeight / 2 + ROW_HEIGHT / 2);
       setScrollTop(element.scrollTop);
     }
-  }, [selectedHash, indexByHash]);
+  }, [selectedHash, indexByHash, ROW_HEIGHT]);
 
   const hasFilter = Boolean(
     searchFilter.query.trim() || searchFilter.author.trim() || searchFilter.path.trim(),
@@ -524,7 +543,7 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
             flex: '1 1 auto',
             padding: 24,
             color: 'var(--text-muted, #8b949e)',
-            fontSize: 13,
+            fontSize: '1rem',
           }}
         >
           {hasFilter
@@ -639,7 +658,7 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
                         style={{
                           color: 'var(--text, #c9d1d9)',
                           fontWeight: selected ? 600 : 400,
-                          fontSize: 12,
+                          fontSize: '0.9231rem',
                           whiteSpace: 'nowrap',
                           overflow: 'hidden',
                           textOverflow: 'ellipsis',
@@ -650,13 +669,13 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
                       </span>
                       <span
                         className="timeline-author"
-                        style={{ color: 'var(--text-muted, #8b949e)', fontSize: 11, whiteSpace: 'nowrap' }}
+                        style={{ color: 'var(--text-muted, #8b949e)', fontSize: '0.8462rem', whiteSpace: 'nowrap' }}
                       >
                         {commit?.authorName ?? 'Unknown'}
                       </span>
                       <span
                         className="timeline-time"
-                        style={{ color: 'var(--text-faint, #6e7681)', fontSize: 11, whiteSpace: 'nowrap' }}
+                        style={{ color: 'var(--text-faint, #6e7681)', fontSize: '0.8462rem', whiteSpace: 'nowrap' }}
                       >
                         {relativeTime(commit?.authorTime)}
                       </span>
@@ -666,7 +685,7 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
                           marginLeft: 'auto',
                           color: 'var(--text-faint, #6e7681)',
                           fontFamily: 'var(--font-mono, ui-monospace, Menlo, monospace)',
-                          fontSize: 11,
+                          fontSize: '0.8462rem',
                           whiteSpace: 'nowrap',
                         }}
                       >
@@ -700,6 +719,7 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
                   maxLane={graphMaxLane}
                   startIndex={start}
                   endIndex={end}
+                  rowHeight={ROW_HEIGHT}
                   onSelect={onSelect}
                 />
               </div>

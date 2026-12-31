@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { getFontScale, subscribeFontSize } from '../fontSize';
 import { subscribeTheme } from '../theme';
 import type { CommitSummary, Decoration, GraphLayout, GraphRow } from '../types';
 import {
@@ -10,8 +11,18 @@ import {
   windowRowTop,
 } from './graphWindow';
 
-/** Row height shared with the virtualized Timeline list. */
+/** Base row height at 100% text scale, shared with the virtualized Timeline. */
 export const GRAPH_ROW_HEIGHT = 28;
+
+/**
+ * GIT-101: derive the active row height from the UI text scale so nodes, rail
+ * edges, ref pills and virtualized scroll math stay aligned at every scale.
+ * The scale multiplies the base height (28 -> 24 at 85%, 42 at 150%).
+ */
+export function graphRowHeight(scale: number): number {
+  const safe = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  return Math.max(1, Math.round(GRAPH_ROW_HEIGHT * safe));
+}
 
 /** Length of the stub drawn for a parent that is absent from the layout
  * (filtered out or not loaded yet). A full row would point at the centre of an
@@ -102,6 +113,8 @@ interface Pill {
   x: number;
   y: number;
   width: number;
+  height: number;
+  fontSize: number;
 }
 
 export interface GraphCanvasProps {
@@ -115,6 +128,8 @@ export interface GraphCanvasProps {
   startIndex?: number;
   /** Global index one past the last rendered row. Defaults to all rows. */
   endIndex?: number;
+  /** Active row height; defaults to the height derived from the font scale. */
+  rowHeight?: number;
   /** Hovering a pill keeps its `<title>`; clicking it selects the commit. */
   onSelect?(hash: string): void;
 }
@@ -161,9 +176,21 @@ function pillKind(dec: Decoration): PillKind {
 /**
  * Build pills for one row. `rowTop` is the row's offset inside the visible
  * window, so clip paths and rendered pill geometry share the same absolute Y.
+ * Pill height/line spacing follow `rowHeight` so two compact lines still fit
+ * cleanly inside a scaled row.
  */
-function buildPills(refs: Decoration[], startX: number, rowTop = 0): Pill[] {
+function buildPills(
+  refs: Decoration[],
+  startX: number,
+  rowTop = 0,
+  rowHeight = GRAPH_ROW_HEIGHT,
+): Pill[] {
   const pills: Pill[] = [];
+  const pillScale = rowHeight / GRAPH_ROW_HEIGHT;
+  const pillHeight = Math.max(9, Math.round(11 * pillScale));
+  // Two compact lines stay fully inside the row at every font scale.
+  const firstLineY = Math.max(2, Math.round((rowHeight - pillHeight * 2 - 2) / 2));
+  const lineStride = pillHeight + 2;
   let x = startX;
   let line = 0;
 
@@ -202,20 +229,22 @@ function buildPills(refs: Decoration[], startX: number, rowTop = 0): Pill[] {
 
     // Truncate first, then advance by the actual (bounded) width so pills on
     // the same line can never overlap or spill past the decoration area.
-    const fitted = fitPillLabel(label, PILL_MAX_WIDTH);
+    const fitted = fitPillLabel(label, PILL_MAX_WIDTH, 5.6 * pillScale, 12 * pillScale);
     if (x + fitted.width > startX + DECORATION_AREA - 6) {
       line += 1;
       x = startX;
     }
-    if (line > 1) break; // two compact lines fit inside a 28px row
+    if (line > 1) break; // two compact lines fit inside a scaled row
 
     pills.push({
       kind,
       label: fitted.label,
       title, // full name stays in the tooltip even when the label is clipped
       x,
-      y: rowTop + (line === 0 ? 3 : 15),
+      y: rowTop + firstLineY + line * lineStride,
       width: fitted.width,
+      height: pillHeight,
+      fontSize: 9 * pillScale,
     });
     x += fitted.width + PILL_GAP;
   }
@@ -268,6 +297,14 @@ export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
   React.useEffect(() => subscribeTheme(() => setThemeVersion((version) => version + 1)), []);
   const palette = React.useMemo(readGraphPalette, [themeVersion]);
 
+  // GIT-101: follow the UI text scale unless the parent supplied an explicit
+  // row height (Timeline passes its virtualized row height).
+  const [scale, setScale] = React.useState(getFontScale);
+  React.useEffect(() => subscribeFontSize((state) => setScale(state.scale)), []);
+  const rawRowHeight = props.rowHeight ?? graphRowHeight(scale);
+  const rowHeight =
+    Number.isFinite(rawRowHeight) && rawRowHeight > 0 ? Math.round(rawRowHeight) : GRAPH_ROW_HEIGHT;
+
   // Every rail crossing this window, including pass-through lanes and rails
   // entering from above. Each one is drawn from its true source row so its
   // curve is independent of where the window happens to start.
@@ -295,18 +332,18 @@ export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
   }, [maxLaneProp, layout, allRows]);
 
   const width = graphContentWidth(maxLane);
-  const height = Math.max(GRAPH_ROW_HEIGHT, rows.length * GRAPH_ROW_HEIGHT);
+  const height = Math.max(rowHeight, rows.length * rowHeight);
 
   if (rows.length === 0) {
     return (
       <div
         className="graph-canvas-empty"
         style={{
-          height: GRAPH_ROW_HEIGHT,
+          height: rowHeight,
           display: 'flex',
           alignItems: 'center',
           color: 'var(--text-muted, #8b949e)',
-          fontSize: 11,
+          fontSize: '0.8462rem',
         }}
       >
         No commits to graph
@@ -316,12 +353,17 @@ export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
 
   const decorationStart = maxLane * LANE_WIDTH + 8;
   const decoratedRows = rows.map((row, offset) => {
-    const rowTop = windowRowTop(start + offset, start, GRAPH_ROW_HEIGHT);
+    const rowTop = windowRowTop(start + offset, start, rowHeight);
     return {
       row,
       globalIndex: start + offset,
       rowTop,
-      pills: buildPills((decorations && decorations[row.hash]) || [], decorationStart, rowTop),
+      pills: buildPills(
+        (decorations && decorations[row.hash]) || [],
+        decorationStart,
+        rowTop,
+        rowHeight,
+      ),
     };
   });
 
@@ -347,7 +389,7 @@ export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
                 x={pill.x + 2}
                 y={pill.y + 1}
                 width={Math.max(0, pill.width - 4)}
-                height={9}
+                height={Math.max(7, pill.height - 2)}
                 rx={4}
               />
             </clipPath>
@@ -373,8 +415,13 @@ export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
        * outside [0, height] is clipped by the SVG. */}
       {drawnEdges.map(({ sourceIndex, edgeIndex, toHash, toLane, kind, targetIndex }) => {
         const sourceRow = allRows[sourceIndex];
-        const y1 = rowCenterY(sourceIndex, start, GRAPH_ROW_HEIGHT);
-        const y2 = edgeTargetY(targetIndex, start, GRAPH_ROW_HEIGHT, y1 + MISSING_PARENT_STUB);
+        const y1 = rowCenterY(sourceIndex, start, rowHeight);
+        const y2 = edgeTargetY(
+          targetIndex,
+          start,
+          rowHeight,
+          y1 + Math.round(MISSING_PARENT_STUB * (rowHeight / GRAPH_ROW_HEIGHT)),
+        );
         const sourceX = laneX(sourceRow.lane);
         const targetX = laneX(toLane);
         const bend = (y2 - y1) / 2;
@@ -394,7 +441,7 @@ export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
       })}
 
       {decoratedRows.map(({ row, globalIndex, rowTop, pills }) => {
-        const y = rowTop + GRAPH_ROW_HEIGHT / 2;
+        const y = rowTop + rowHeight / 2;
         const x = laneX(row.lane);
         const color = laneColor(row, palette.lanes);
         const selected = selectedHash === row.hash;
@@ -441,7 +488,7 @@ export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
                     x={pill.x}
                     y={pill.y}
                     width={pill.width}
-                    height={11}
+                    height={pill.height}
                     rx={5}
                     fill={style.background}
                     fillOpacity={0.22}
@@ -450,9 +497,9 @@ export const GraphCanvas = (props: GraphCanvasProps): React.ReactElement => {
                   />
                   <text
                     x={pill.x + pill.width / 2}
-                    y={pill.y + 8.5}
+                    y={pill.y + pill.height * 0.77}
                     textAnchor="middle"
-                    fontSize={9}
+                    fontSize={pill.fontSize}
                     fontFamily="var(--font-ui, system-ui, sans-serif)"
                     fill={style.text}
                     clipPath={clipPath}

@@ -253,7 +253,7 @@ function EmptyState({ toolbar }: { toolbar?: React.ReactNode }): React.ReactElem
         gap: 6,
         padding: '40px 16px',
         color: 'var(--text-muted, #8b949e)',
-        fontSize: 13,
+        fontSize: '1rem',
       }}
     >
       {/* Keep the options toolbar above the empty state: enabling `-w` can
@@ -268,9 +268,9 @@ function EmptyState({ toolbar }: { toolbar?: React.ReactNode }): React.ReactElem
           gap: 6,
         }}
       >
-        <span style={{ fontSize: 22, opacity: 0.6 }}>▤</span>
+        <span style={{ fontSize: '1.6923rem', opacity: 0.6 }}>▤</span>
         <span>No file changes to display</span>
-        <span style={{ fontSize: 11, opacity: 0.8 }}>
+        <span style={{ fontSize: '0.8462rem', opacity: 0.8 }}>
           Select a commit or stage changes to see a diff here.
         </span>
       </div>
@@ -385,7 +385,7 @@ function HunkHeader({ hunk }: { hunk: DiffHunk }): React.ReactElement {
       className="diff-hunk-header"
       style={{
         fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
-        fontSize: 11,
+        fontSize: '0.8462rem',
         color: 'var(--text-muted, #8b949e)',
         background: 'var(--surface-2, #161b22)',
         padding: '4px 10px',
@@ -490,7 +490,7 @@ const ACTION_STYLE: React.CSSProperties = {
   color: 'var(--text, #c9d1d9)',
   cursor: 'pointer',
   fontFamily: 'inherit',
-  fontSize: 11,
+  fontSize: '0.8462rem',
   padding: '2px 7px',
 };
 const DANGER_STYLE: React.CSSProperties = { ...ACTION_STYLE, color: 'var(--red-text, #ff7b72)' };
@@ -562,7 +562,7 @@ function HunkView({
           Discard hunk
         </button>
       )}
-      <span style={{ color: 'var(--text-faint, #6e7681)', fontSize: 10 }}>{disabledReason}</span>
+      <span style={{ color: 'var(--text-faint, #6e7681)', fontSize: '0.7692rem' }}>{disabledReason}</span>
     </div>
   ) : canMutate && onApplyPatch && (
     <div className="diff-hunk-actions" style={{ whiteSpace: 'normal' }}>
@@ -597,7 +597,7 @@ function HunkView({
           )}
         </>
       )}
-      <span style={{ color: 'var(--text-faint, #6e7681)', fontSize: 10 }}>
+      <span style={{ color: 'var(--text-faint, #6e7681)', fontSize: '0.7692rem' }}>
         {lineSelectionEnabled
           ? 'Click +/− lines to select; Shift-click selects a range.'
           : 'Switch to Unified to select individual lines.'}
@@ -622,7 +622,7 @@ function HunkView({
               <div
                 key={rowIndex}
                 className={`diff-split-row diff-split-row--${row.kind}`}
-                style={{ display: 'flex', minHeight: 18, lineHeight: '18px', fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)', fontSize: 12, whiteSpace: 'pre' }}
+                style={{ display: 'flex', minHeight: '1.3846rem', lineHeight: '1.3846rem', fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)', fontSize: '0.9231rem', whiteSpace: 'pre' }}
               >
                 <SplitCell line={row.left} cellKind={leftKind} side="left" path={path} spans={row.left ? wordMap.get(row.left) : undefined} />
                 <SplitCell line={row.right} cellKind={rightKind} side="right" path={path} spans={row.right ? wordMap.get(row.right) : undefined} />
@@ -664,8 +664,8 @@ function HunkView({
                   borderLeft: `2px solid ${isSelected ? '#58a6ff' : style.border}`,
                   cursor: selectable ? 'pointer' : undefined,
                   fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
-                  fontSize: 12,
-                  lineHeight: '18px',
+                  fontSize: '0.9231rem',
+                  lineHeight: '1.3846rem',
                 }}
               >
                 <span className="diff-gutter diff-gutter-old" style={GUTTER_STYLE}>
@@ -898,14 +898,14 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
                   display: 'inline-flex',
                   alignItems: 'center',
                   justifyContent: 'center',
-                  width: 20,
-                  height: 20,
+                  width: '1.5385rem',
+                  height: '1.5385rem',
                   borderRadius: 4,
                   background: badgeColor.background,
                   color: badgeColor.text,
                   fontFamily: 'var(--font-mono, monospace)',
                   fontWeight: 700,
-                  fontSize: 12,
+                  fontSize: '0.9231rem',
                 }}
               >
                 {badge}
@@ -913,11 +913,11 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
               <span
                 className="diff-file-path"
                 title={pathLabel}
-                style={{ fontFamily: 'var(--font-mono, monospace)', fontSize: 12, color: 'var(--text, #c9d1d9)', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                style={{ fontFamily: 'var(--font-mono, monospace)', fontSize: '0.9231rem', color: 'var(--text, #c9d1d9)', overflow: 'hidden', textOverflow: 'ellipsis' }}
               >
                 {pathLabel}
               </span>
-              <span className="diff-counts" style={{ marginLeft: 'auto', fontFamily: 'var(--font-mono, monospace)', fontSize: 11, whiteSpace: 'nowrap' }}>
+              <span className="diff-counts" style={{ marginLeft: 'auto', fontFamily: 'var(--font-mono, monospace)', fontSize: '0.8462rem', whiteSpace: 'nowrap' }}>
                 <span style={{ color: 'var(--green, #7ee787)' }}>+{additions}</span>
                 <span style={{ color: 'var(--text-faint, #6e7681)' }}> </span>
                 <span style={{ color: 'var(--red, #ff7b72)' }}>−{deletions}</span>
@@ -949,7 +949,7 @@ export const DiffView = (props: DiffViewProps): React.ReactElement => {
                     key={noticeIndex}
                     className="diff-notice"
                     style={{
-                      fontSize: 11,
+                      fontSize: '0.8462rem',
                       color: 'var(--text-muted, #8b949e)',
                       background: 'var(--notice-bg, rgba(88, 166, 255, 0.08))',
                       border: '1px solid var(--border, #30363d)',

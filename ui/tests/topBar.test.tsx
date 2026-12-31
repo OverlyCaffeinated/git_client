@@ -11,6 +11,7 @@ import TestRenderer, { act } from 'react-test-renderer';
 
 import { TopBar } from '../src/components/TopBar';
 import { PULL_CHOICES } from '../src/components/pullStrategy';
+import { FONT_SCALE_STORAGE_KEY, disposeFontSize, getFontSizeState } from '../src/fontSize';
 import { host } from '../src/host';
 import { AppProvider, SETTINGS_STORAGE_KEY } from '../src/store';
 import { applyTheme, disposeTheme, getThemeState, setThemePreference } from '../src/theme';
@@ -20,9 +21,16 @@ import type { PullStrategy, RepoSnapshot } from '../src/types';
 // inert so the test exercises only the pull menu's own state transitions.
 const noop = (): void => {};
 const listeners = new Map<string, Array<() => void>>();
+const cssVars = new Map<string, string>();
 const fakeDocument = {
   hidden: false,
-  documentElement: { dataset: {} as Record<string, string> },
+  documentElement: {
+    dataset: {} as Record<string, string>,
+    style: {
+      setProperty: (name: string, value: string) => cssVars.set(name, value),
+      getPropertyValue: (name: string) => cssVars.get(name) ?? '',
+    },
+  },
   addEventListener: (type: string, fn: () => void) => {
     listeners.set(type, [...(listeners.get(type) ?? []), fn]);
   },
@@ -312,9 +320,52 @@ async function main(): Promise<void> {
     disposeTheme();
   }
 
+  /* 8. GIT-101: the settings popover exposes −, % readout, + and Reset. */
+  disposeFontSize();
+  storage.delete(FONT_SCALE_STORAGE_KEY);
+  act(() => {
+    renderer = TestRenderer.create(
+      <AppProvider>
+        <TopBar {...props} />
+      </AppProvider>,
+    );
+  });
+  try {
+    click(renderer, renderer.root.find((node) => node.props['aria-label'] === 'Settings'));
+    const byLabel = (label: string): Button =>
+      renderer.root.find((node) => node.type === 'button' && node.props['aria-label'] === label);
+    const readout = (): string =>
+      textOf(renderer.root.find((node) => node.props.className === 'font-scale-value').props.children).join('');
+
+    assert.equal(readout(), '100%');
+    assert.equal(byLabel('Decrease font size').props.disabled, false);
+    assert.equal(byLabel('Increase font size').props.disabled, false);
+    assert.equal(byLabel('Reset font size').props.disabled, true);
+
+    click(renderer, byLabel('Increase font size'));
+    assert.equal(readout(), '105%');
+    assert.equal(getFontSizeState().percent, 105);
+    assert.equal(storage.get(FONT_SCALE_STORAGE_KEY), '105');
+    assert.equal(cssVars.get('--font-scale'), '1.05');
+    assert.equal(byLabel('Reset font size').props.disabled, false);
+
+    click(renderer, byLabel('Decrease font size'));
+    assert.equal(readout(), '100%');
+    click(renderer, byLabel('Increase font size'));
+    click(renderer, byLabel('Reset font size'));
+    assert.equal(readout(), '100%');
+    assert.equal(storage.get(FONT_SCALE_STORAGE_KEY), '100');
+    assert.equal(cssVars.get('--font-scale'), '1');
+    assert.equal(byLabel('Reset font size').props.disabled, true);
+  } finally {
+    act(() => renderer.unmount());
+    disposeFontSize();
+    storage.delete(FONT_SCALE_STORAGE_KEY);
+  }
+
   host.getStoredValue = originalGet;
   host.setStoredValue = originalSet;
-  console.log('TopBar pull strategy + theme switcher UI tests passed');
+  console.log('TopBar pull strategy + theme switcher + font size UI tests passed');
 }
 
 main().catch((error) => {

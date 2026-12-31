@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 
 import {
+  isFontSizeShortcut,
   isPaletteShortcut,
   isPaneToggleShortcut,
   isShortcutEnabled,
@@ -24,6 +25,10 @@ function main(): void {
     'newBranch',
     'jumpHead',
     'palette',
+    // GIT-101: VS Code owns Mod+= / - / 0 for editor zoom.
+    'fontIncrease',
+    'fontDecrease',
+    'fontReset',
   ] as ShortcutId[]) {
     assert.equal(isShortcutEnabled('vscode', id), false, `vscode must not hijack ${id}`);
   }
@@ -85,6 +90,26 @@ function main(): void {
     'Mod+B still belongs to newBranch, not a pane toggle');
   assert.equal(isPaneToggleShortcut({ key: ']', metaKey: true }, 'tauri', false), null,
     'on non-Mac, Cmd+] is the other modifier and must not be hijacked');
+
+  // GIT-101: Mod+= / - / 0 step the text scale on the desktop host only.
+  assert.equal(isFontSizeShortcut({ key: '=', ctrlKey: true }, 'tauri', false), 'fontIncrease');
+  assert.equal(isFontSizeShortcut({ key: '+', ctrlKey: true, shiftKey: true }, 'tauri', false), 'fontIncrease');
+  assert.equal(isFontSizeShortcut({ key: '-', ctrlKey: true }, 'tauri', false), 'fontDecrease');
+  assert.equal(isFontSizeShortcut({ key: '_', ctrlKey: true, shiftKey: true }, 'tauri', false), 'fontDecrease');
+  assert.equal(isFontSizeShortcut({ key: '0', ctrlKey: true }, 'tauri', false), 'fontReset');
+  assert.equal(isFontSizeShortcut({ key: '=', metaKey: true }, 'tauri', true), 'fontIncrease');
+  assert.equal(isFontSizeShortcut({ key: '-', metaKey: true }, 'tauri', true), 'fontDecrease');
+  assert.equal(isFontSizeShortcut({ key: '0', metaKey: true }, 'tauri', true), 'fontReset');
+  assert.equal(isFontSizeShortcut({ key: '=' }, 'tauri', false), null, 'modifier required');
+  assert.equal(isFontSizeShortcut({ key: '=', ctrlKey: true, shiftKey: true }, 'tauri', false), null);
+  assert.equal(isFontSizeShortcut({ key: '=', ctrlKey: true, altKey: true }, 'tauri', false), null);
+  assert.equal(isFontSizeShortcut({ key: '0', ctrlKey: true, shiftKey: true }, 'tauri', false), null);
+  assert.equal(isFontSizeShortcut({ key: '=', metaKey: true }, 'tauri', false), null,
+    'on non-Mac, Cmd+= is the other modifier');
+  assert.equal(isFontSizeShortcut({ key: '=', ctrlKey: true }, 'vscode', false), null,
+    'VS Code keeps its own zoom shortcuts');
+  assert.equal(isFontSizeShortcut({ key: '-', ctrlKey: true }, 'vscode', false), null);
+  assert.equal(isFontSizeShortcut({ key: '0', metaKey: true }, 'vscode', true), null);
 
   // The policy is exhaustive: no id is accidentally omitted from the list.
   assert.equal(new Set(SHORTCUT_IDS).size, SHORTCUT_IDS.length);

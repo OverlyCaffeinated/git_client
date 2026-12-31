@@ -46,7 +46,7 @@ const styles: Record<string, CSSProperties> = {
   },
   title: {
     margin: '0 0 10px',
-    fontSize: 24,
+    fontSize: '1.8462rem',
     fontWeight: 700,
     letterSpacing: '-0.02em',
   },
@@ -54,7 +54,7 @@ const styles: Record<string, CSSProperties> = {
     margin: '0 auto 26px',
     maxWidth: 380,
     lineHeight: 1.6,
-    fontSize: 14,
+    fontSize: '1.0769rem',
     color: 'var(--text-muted, #9aa8b8)',
   },
   actions: {
@@ -74,7 +74,7 @@ const styles: Record<string, CSSProperties> = {
     background: 'var(--accent-strong, #2f7fd4)',
     color: '#fff',
     fontWeight: 650,
-    fontSize: 14,
+    fontSize: '1.0769rem',
     cursor: 'pointer',
     boxShadow: '0 6px 16px rgba(0,0,0,0.35)',
   },
@@ -88,12 +88,12 @@ const styles: Record<string, CSSProperties> = {
     background: 'var(--bg-elevated, #141b24)',
     color: 'var(--text, #e6edf3)',
     fontWeight: 600,
-    fontSize: 14,
+    fontSize: '1.0769rem',
     cursor: 'pointer',
   },
   hint: {
     marginTop: 20,
-    fontSize: 12,
+    fontSize: '0.9231rem',
     color: 'var(--text-muted, #9aa8b8)',
   },
   recentSection: {
@@ -110,7 +110,7 @@ const styles: Record<string, CSSProperties> = {
     marginBottom: 8,
   },
   recentTitle: {
-    fontSize: 12,
+    fontSize: '0.9231rem',
     fontWeight: 650,
     color: 'var(--text-muted, #9aa8b8)',
     letterSpacing: '0.04em',
@@ -122,7 +122,7 @@ const styles: Record<string, CSSProperties> = {
     border: '1px solid var(--border, #232c38)',
     background: 'transparent',
     color: 'var(--text-muted, #9aa8b8)',
-    fontSize: 11,
+    fontSize: '0.8462rem',
     cursor: 'pointer',
   },
   recentList: {
@@ -153,7 +153,7 @@ const styles: Record<string, CSSProperties> = {
     cursor: 'pointer',
   },
   recentName: {
-    fontSize: 13,
+    fontSize: '1rem',
     fontWeight: 600,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
@@ -161,7 +161,7 @@ const styles: Record<string, CSSProperties> = {
   },
   recentPath: {
     fontFamily: 'var(--mono, monospace)',
-    fontSize: 11,
+    fontSize: '0.8462rem',
     color: 'var(--text-muted, #9aa8b8)',
     overflow: 'hidden',
     textOverflow: 'ellipsis',
@@ -169,20 +169,20 @@ const styles: Record<string, CSSProperties> = {
   },
   recentRemove: {
     flex: '0 0 auto',
-    width: 26,
-    height: 26,
+    width: '2rem',
+    height: '2rem',
     marginRight: 4,
     borderRadius: 6,
     border: 0,
     background: 'transparent',
     color: 'var(--text-muted, #9aa8b8)',
-    fontSize: 16,
+    fontSize: '1.2308rem',
     lineHeight: 1,
     cursor: 'pointer',
   },
   recentHint: {
     marginTop: 8,
-    fontSize: 11,
+    fontSize: '0.8462rem',
     color: 'var(--text-muted, #9aa8b8)',
   },
 };
