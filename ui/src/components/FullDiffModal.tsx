@@ -10,6 +10,17 @@ import {
 } from '../api';
 import { OpenFileButton } from '../OpenFileButton';
 import { swapCompare, withThreeDot, type CompareRequest } from '../compare';
+import { host } from '../host';
+import {
+  clamp,
+  fitFullDiffSidebarWidth,
+  fullDiffGridColumns,
+  FULL_DIFF_SIDEBAR_DEFAULT,
+  FULL_DIFF_SIDEBAR_MAX,
+  FULL_DIFF_SIDEBAR_MIN,
+  FULL_DIFF_SIDEBAR_WIDTH_KEY,
+  storedFullDiffSidebarWidth,
+} from '../paneLayout';
 import type { DiffOptions, FileBlobContent, FileDiff, FileDiffSummary } from '../types';
 import {
   DiffView,
@@ -182,7 +193,23 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
   const [fullError, setFullError] = React.useState<string | null>(null);
   const fullRequestRef = React.useRef(0);
 
+  // GIT-102: the stored preference stays in [MIN, MAX]; only the rendered
+  // width is fitted to the modal so a narrow window cannot crush the diff.
+  const [sidebarWidth, setSidebarWidth] = React.useState(() =>
+    storedFullDiffSidebarWidth((key) => host.getStoredValue(key)),
+  );
+  const [containerWidth, setContainerWidth] = React.useState(() =>
+    typeof window !== 'undefined' && Number.isFinite(window.innerWidth)
+      ? window.innerWidth
+      : Number.POSITIVE_INFINITY,
+  );
+  const [dragging, setDragging] = React.useState(false);
+  const fittedSidebarWidth = fitFullDiffSidebarWidth(sidebarWidth, containerWidth);
+  const bodyColumns = fullDiffGridColumns(fittedSidebarWidth);
+
   const modalRef = React.useRef<HTMLDivElement | null>(null);
+  const bodyRef = React.useRef<HTMLDivElement | null>(null);
+  const dragCleanupRef = React.useRef<(() => void) | null>(null);
   const closeRef = React.useRef<HTMLButtonElement | null>(null);
   const previousFocus = React.useRef<HTMLElement | null>(null);
   const initialAppliedRef = React.useRef(false);
@@ -580,6 +607,119 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
     void loadAllRef.current();
   };
 
+  // GIT-102: persist the configured width through HostBridge so both Tauri
+  // desktop and the VS Code webview restore it on the next open/reload.
+  React.useEffect(() => {
+    try {
+      host.setStoredValue(FULL_DIFF_SIDEBAR_WIDTH_KEY, String(sidebarWidth));
+    } catch {
+      // Storage may be unavailable; resizing still works for this session.
+    }
+  }, [sidebarWidth]);
+
+  // Track the actual body width (94vw modal, borders, host chrome) instead of
+  // assuming window.innerWidth. ResizeObserver handles viewport and host-panel
+  // resizes; the window listener covers environments without ResizeObserver.
+  React.useEffect(() => {
+    if (!open) return;
+    const body = bodyRef.current;
+    const measure = (width: number) => {
+      if (Number.isFinite(width) && width > 0) setContainerWidth(width);
+    };
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && body) {
+      observer = new ResizeObserver((entries) => {
+        const entry = entries[0];
+        if (entry) measure(entry.contentRect.width);
+      });
+      observer.observe(body);
+    }
+    const onResize = () => measure(body?.clientWidth ?? window.innerWidth);
+    window.addEventListener('resize', onResize);
+    onResize();
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', onResize);
+    };
+  }, [open]);
+
+  const cleanupDrag = React.useCallback((notify = true) => {
+    const cleanup = dragCleanupRef.current;
+    dragCleanupRef.current = null;
+    cleanup?.();
+    if (notify) setDragging(false);
+  }, []);
+
+  // A drag interrupted by unmount must never leave global listeners or the
+  // body-wide col-resize cursor behind.
+  React.useEffect(() => () => cleanupDrag(false), [cleanupDrag]);
+  // `!open` returns null without unmounting the component, so closing the modal
+  // mid-drag (e.g. Escape) must release the listeners and body class itself.
+  React.useEffect(() => {
+    if (!open) cleanupDrag();
+  }, [open, cleanupDrag]);
+
+  const startResize = (
+    event: React.PointerEvent<HTMLDivElement> | React.MouseEvent<HTMLDivElement>,
+  ): void => {
+    if (event.button !== 0) return;
+    if (dragCleanupRef.current) return;
+    event.preventDefault();
+    const startX = event.clientX;
+    // Start from the fitted width: a narrow viewport may have reduced the
+    // rendered sidebar below the stored preference, and dragging from the
+    // preference would create a dead zone before the handle appears to move.
+    const startWidth = fittedSidebarWidth;
+    const onMove = (move: PointerEvent | MouseEvent) => {
+      const next = clamp(
+        startWidth + (move.clientX - startX),
+        FULL_DIFF_SIDEBAR_MIN,
+        FULL_DIFF_SIDEBAR_MAX,
+      );
+      setSidebarWidth(next);
+    };
+    const onUp = () => cleanupDrag();
+    const win = typeof window !== 'undefined' ? window : null;
+    win?.addEventListener('pointermove', onMove as EventListener);
+    win?.addEventListener('pointerup', onUp);
+    win?.addEventListener('pointercancel', onUp);
+    // Mouse listeners make drag work in hosts/callers that dispatch mouse
+    // events rather than pointer events. Both compute from the same origin, so
+    // duplicate pointer+mouse move events are idempotent.
+    win?.addEventListener('mousemove', onMove as EventListener);
+    win?.addEventListener('mouseup', onUp);
+    document.body?.classList?.add?.('is-resizing');
+    dragCleanupRef.current = () => {
+      win?.removeEventListener('pointermove', onMove as EventListener);
+      win?.removeEventListener('pointerup', onUp);
+      win?.removeEventListener('pointercancel', onUp);
+      win?.removeEventListener('mousemove', onMove as EventListener);
+      win?.removeEventListener('mouseup', onUp);
+      document.body?.classList?.remove?.('is-resizing');
+    };
+    setDragging(true);
+  };
+
+  const resetSidebarWidth = (): void => {
+    cleanupDrag();
+    setSidebarWidth(FULL_DIFF_SIDEBAR_DEFAULT);
+  };
+
+  const onResizeKeyDown = (event: React.KeyboardEvent<HTMLDivElement>): void => {
+    const step = event.shiftKey ? 48 : 16;
+    let next: number;
+    // Step from the rendered (fitted) width so ArrowLeft has an immediate
+    // effect even when the stored preference exceeds the available viewport.
+    if (event.key === 'ArrowLeft') next = fittedSidebarWidth - step;
+    else if (event.key === 'ArrowRight') next = fittedSidebarWidth + step;
+    else if (event.key === 'Home') next = FULL_DIFF_SIDEBAR_MIN;
+    else if (event.key === 'End') next = FULL_DIFF_SIDEBAR_MAX;
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+    setSidebarWidth(clamp(next, FULL_DIFF_SIDEBAR_MIN, FULL_DIFF_SIDEBAR_MAX));
+  };
+
   if (!open) return null;
 
   return (
@@ -695,7 +835,11 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
           </button>
         </header>
 
-        <div className="full-diff-body">
+        <div
+          ref={bodyRef}
+          className="full-diff-body"
+          style={{ gridTemplateColumns: bodyColumns }}
+        >
           <aside className="full-diff-sidebar" aria-label="Changed files">
             <input
               className="full-diff-filter"
@@ -758,6 +902,22 @@ export function FullDiffModal(props: FullDiffModalProps): React.ReactElement | n
               )}
             </div>
           </aside>
+
+          <div
+            className={`pane-handle${dragging ? ' is-dragging' : ''}`}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize changed files sidebar"
+            aria-valuemin={FULL_DIFF_SIDEBAR_MIN}
+            aria-valuemax={FULL_DIFF_SIDEBAR_MAX}
+            aria-valuenow={fittedSidebarWidth}
+            title="Drag to resize · Double-click to reset"
+            tabIndex={0}
+            onPointerDown={startResize}
+            onMouseDown={startResize}
+            onDoubleClick={resetSidebarWidth}
+            onKeyDown={onResizeKeyDown}
+          />
 
           <main className="full-diff-main">
             {patchError && (

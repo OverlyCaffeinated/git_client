@@ -1000,8 +1000,9 @@ input::placeholder, textarea::placeholder { color: var(--text-dim); }
   background: var(--border);
 }
 
-/* ---------- Draggable pane dividers (GIT-28) ---------- */
-.resize-handle {
+/* ---------- Draggable pane dividers (GIT-28, GIT-102) ---------- */
+.resize-handle,
+.pane-handle {
   position: relative;
   display: grid;
   place-items: center;
@@ -1010,7 +1011,8 @@ input::placeholder, textarea::placeholder { color: var(--text-dim); }
   touch-action: none;
   transition: background .12s ease;
 }
-.resize-handle::after {
+.resize-handle::after,
+.pane-handle::after {
   content: '';
   width: 2px;
   height: 30px;
@@ -1020,15 +1022,21 @@ input::placeholder, textarea::placeholder { color: var(--text-dim); }
   transition: background .12s ease, opacity .12s ease, height .12s ease;
 }
 .resize-handle:hover,
-.resize-handle--active {
+.resize-handle--active,
+.pane-handle:hover,
+.pane-handle.is-dragging {
   background: var(--accent-strong);
 }
 .resize-handle:hover::after,
-.resize-handle--active::after {
+.resize-handle--active::after,
+.pane-handle:hover::after,
+.pane-handle.is-dragging::after {
   background: #fff;
   opacity: 1;
   height: 54px;
 }
+.pane-handle.is-dragging { user-select: none; }
+.pane-handle:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 body.is-resizing,
 body.is-resizing * {
   cursor: col-resize !important;
@@ -2016,15 +2024,17 @@ body.is-resizing * {
 .full-diff-file-history:hover { border-color: var(--accent); color: var(--accent); }
 .full-diff-body {
   display: grid;
-  grid-template-columns: 300px minmax(0, 1fr);
+  /* GIT-102: FullDiffModal supplies dynamic inline columns (sidebar, handle,
+     main); this is the fallback when no inline style is present. */
+  grid-template-columns: 300px 6px minmax(0, 1fr);
   flex: 1 1 auto;
   min-height: 0;
 }
 .full-diff-sidebar {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
-  border-right: 1px solid var(--border);
   background: var(--bg);
 }
 .full-diff-filter {
@@ -2067,7 +2077,8 @@ body.is-resizing * {
 }
 .full-diff-badge--all { color: var(--accent); background: var(--accent-soft); }
 .full-diff-file-path {
-  flex: 1 1 auto;
+  /* GIT-102: shrink first at any sidebar width so long paths truncate cleanly. */
+  flex: 1 1 0;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;

@@ -4,7 +4,14 @@ import assert from 'node:assert/strict';
 import {
   CENTER_MIN,
   clamp,
+  fitFullDiffSidebarWidth,
   fitWidths,
+  fullDiffGridColumns,
+  FULL_DIFF_MAIN_MIN,
+  FULL_DIFF_SIDEBAR_DEFAULT,
+  FULL_DIFF_SIDEBAR_MAX,
+  FULL_DIFF_SIDEBAR_MIN,
+  FULL_DIFF_SIDEBAR_WIDTH_KEY,
   HANDLE_WIDTH,
   LAYOUT_MIN,
   LEFT_MAX,
@@ -14,6 +21,7 @@ import {
   RIGHT_MAX,
   RIGHT_MIN,
   storedBoolean,
+  storedFullDiffSidebarWidth,
   workspaceGridColumns,
 } from '../src/paneLayout';
 
@@ -121,6 +129,55 @@ function main(): void {
     ),
     false,
     'a throwing host getter falls back instead of crashing the app',
+  );
+
+  /* ---------- GIT-102: Full Diff sidebar fitting, grid and storage ---------- */
+  assert.equal(FULL_DIFF_SIDEBAR_WIDTH_KEY, 'git.fullDiff.sidebarWidth');
+  assert.equal(FULL_DIFF_SIDEBAR_DEFAULT, 300);
+  assert.equal(FULL_DIFF_SIDEBAR_MIN, 180);
+  assert.equal(FULL_DIFF_SIDEBAR_MAX, 600);
+  assert.equal(FULL_DIFF_MAIN_MIN, 360);
+
+  // Min/max clamping on a roomy container.
+  const ROOMY = 1600;
+  assert.equal(fitFullDiffSidebarWidth(300, ROOMY), 300);
+  assert.equal(fitFullDiffSidebarWidth(50, ROOMY), FULL_DIFF_SIDEBAR_MIN);
+  assert.equal(fitFullDiffSidebarWidth(9999, ROOMY), FULL_DIFF_SIDEBAR_MAX);
+
+  // Narrow container: shrink the displayed width so the main pane keeps 360px,
+  // without changing the preference the caller passes in.
+  const NARROW = 900;
+  const maxFitted = NARROW - FULL_DIFF_MAIN_MIN - HANDLE_WIDTH; // 534
+  assert.equal(fitFullDiffSidebarWidth(600, NARROW), maxFitted);
+  assert.equal(fitFullDiffSidebarWidth(400, NARROW), 400);
+  assert.equal(fitFullDiffSidebarWidth(300, NARROW), 300);
+
+  // Even the minimums cannot fit: keep the sidebar at its minimum.
+  assert.equal(fitFullDiffSidebarWidth(300, 200), FULL_DIFF_SIDEBAR_MIN);
+  assert.equal(fitFullDiffSidebarWidth(600, 0), FULL_DIFF_SIDEBAR_MIN);
+  // Non-finite container width behaves like an unbounded container.
+  assert.equal(fitFullDiffSidebarWidth(420, Number.POSITIVE_INFINITY), 420);
+
+  // Grid tracks: sidebar, 6px handle, and a flexible main pane with min 0.
+  assert.equal(fullDiffGridColumns(300), `300px ${HANDLE_WIDTH}px minmax(0, 1fr)`);
+  assert.equal(fullDiffGridColumns(maxFitted), `${maxFitted}px ${HANDLE_WIDTH}px minmax(0, 1fr)`);
+
+  // Storage parsing: missing/corrupt/throwing values fall back to 300,
+  // out-of-range numeric values clamp to [180, 600].
+  const readWidth = (raw: string | null) => (key: string) =>
+    key === FULL_DIFF_SIDEBAR_WIDTH_KEY ? raw : null;
+  assert.equal(storedFullDiffSidebarWidth(readWidth('420')), 420);
+  assert.equal(storedFullDiffSidebarWidth(readWidth('40')), FULL_DIFF_SIDEBAR_MIN);
+  assert.equal(storedFullDiffSidebarWidth(readWidth('1200')), FULL_DIFF_SIDEBAR_MAX);
+  assert.equal(storedFullDiffSidebarWidth(readWidth(null)), FULL_DIFF_SIDEBAR_DEFAULT);
+  assert.equal(storedFullDiffSidebarWidth(readWidth('')), FULL_DIFF_SIDEBAR_DEFAULT);
+  assert.equal(storedFullDiffSidebarWidth(readWidth('   ')), FULL_DIFF_SIDEBAR_DEFAULT);
+  assert.equal(storedFullDiffSidebarWidth(readWidth('oops')), FULL_DIFF_SIDEBAR_DEFAULT);
+  assert.equal(
+    storedFullDiffSidebarWidth(() => {
+      throw new Error('storage unavailable');
+    }),
+    FULL_DIFF_SIDEBAR_DEFAULT,
   );
 
   console.log('pane layout tests passed');

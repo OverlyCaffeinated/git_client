@@ -1,10 +1,11 @@
 /**
- * Pure, DOM-free workspace layout helpers (GIT-81).
+ * Pure, DOM-free workspace layout helpers (GIT-81, GIT-102).
  *
  * The three-pane workspace used to keep its width maths, grid template and
  * host-storage parsing inside `App.tsx`, where they could only be exercised by
  * a running browser. Keeping them here lets plain Node tests cover every
- * visibility combination without React, a DOM or a host adapter.
+ * visibility combination and the Full Diff sidebar fit without React, a DOM or
+ * a host adapter.
  */
 
 export const LEFT_WIDTH_KEY = 'git.panes.leftWidth';
@@ -24,6 +25,13 @@ export const GAP_TOTAL = 4;
 export const LAYOUT_BUFFER = 24;
 /* Both panes need 200 + 6 + 340 + 6 + 300 + 4 = 856px. */
 export const LAYOUT_MIN = LEFT_MIN + RIGHT_MIN + CENTER_MIN + HANDLE_WIDTH * 2 + GAP_TOTAL;
+
+/* GIT-102: Full Diff modal's changed-files sidebar and its resize handle. */
+export const FULL_DIFF_SIDEBAR_WIDTH_KEY = 'git.fullDiff.sidebarWidth';
+export const FULL_DIFF_SIDEBAR_DEFAULT = 300;
+export const FULL_DIFF_SIDEBAR_MIN = 180;
+export const FULL_DIFF_SIDEBAR_MAX = 600;
+export const FULL_DIFF_MAIN_MIN = 360;
 
 export function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -132,5 +140,39 @@ export function storedBoolean(
     return parseStoredBoolean(read(key), fallback);
   } catch {
     return fallback;
+  }
+}
+
+/**
+ * Clamp the *displayed* Full Diff sidebar width so the diff pane always keeps
+ * `FULL_DIFF_MAIN_MIN`. The caller keeps the unclamped preference in state and
+ * storage, so a temporarily narrow window never destroys the user's setting.
+ */
+export function fitFullDiffSidebarWidth(width: number, containerWidth: number): number {
+  const sidebar = clamp(width, FULL_DIFF_SIDEBAR_MIN, FULL_DIFF_SIDEBAR_MAX);
+  if (!Number.isFinite(containerWidth)) return sidebar;
+  // If even the minimums cannot fit, keep the sidebar at its minimum rather
+  // than collapsing it to zero or returning a negative track size.
+  const available = containerWidth - FULL_DIFF_MAIN_MIN - HANDLE_WIDTH;
+  if (available < FULL_DIFF_SIDEBAR_MIN) return FULL_DIFF_SIDEBAR_MIN;
+  return Math.min(sidebar, available);
+}
+
+/** Grid tracks for the Full Diff body: sidebar, draggable handle, main pane. */
+export function fullDiffGridColumns(sidebarWidth: number): string {
+  return `${sidebarWidth}px ${HANDLE_WIDTH}px minmax(0, 1fr)`;
+}
+
+/** Read the persisted Full Diff sidebar width; missing/corrupt values fall back. */
+export function storedFullDiffSidebarWidth(read: StoredValueReader): number {
+  try {
+    const raw = read(FULL_DIFF_SIDEBAR_WIDTH_KEY);
+    if (raw === null || raw.trim() === '') return FULL_DIFF_SIDEBAR_DEFAULT;
+    const value = Number(raw);
+    return Number.isFinite(value)
+      ? clamp(value, FULL_DIFF_SIDEBAR_MIN, FULL_DIFF_SIDEBAR_MAX)
+      : FULL_DIFF_SIDEBAR_DEFAULT;
+  } catch {
+    return FULL_DIFF_SIDEBAR_DEFAULT;
   }
 }
