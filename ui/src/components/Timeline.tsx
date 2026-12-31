@@ -370,20 +370,13 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
     setScrollTop(0);
   }, [repoKey, filterKey]);
 
-  // A filter that shrinks the result (down to zero, which unmounts the scroll
-  // container) leaves `scrollTop` far past the content. Without a reset the
-  // remounted window would render an empty slice that the user cannot scroll
-  // back out of, because a short list has no scrollbar.
-  React.useEffect(() => {
-    if (total !== 0 && scrollTop <= total * ROW_HEIGHT) return;
-    const element = scrollRef.current;
-    if (element) element.scrollTop = 0;
-    if (scrollTop !== 0) setScrollTop(0);
-  }, [total, scrollTop, ROW_HEIGHT]);
-
   // Preserve the top visible commit when the row height changes (GIT-101):
   // scaling scrollTop by the new/old row ratio keeps the viewport anchored.
+  // This must run before the out-of-bounds clamp below: when zooming out near
+  // the bottom of a long history, the old scrollTop can exceed the new total
+  // content height, and clamping first would reset the viewport to the top.
   const previousRowHeight = React.useRef(ROW_HEIGHT);
+  const anchoredScrollTop = React.useRef<number | null>(null);
   React.useEffect(() => {
     const before = previousRowHeight.current;
     previousRowHeight.current = ROW_HEIGHT;
@@ -391,9 +384,25 @@ export const Timeline = (props: TimelineProps): React.ReactElement => {
     const element = scrollRef.current;
     if (!element || element.scrollTop <= 0) return;
     const next = Math.round((element.scrollTop * ROW_HEIGHT) / before);
+    // The clamp effect in this same commit still sees the pre-scale `scrollTop`
+    // from React state, so hand it the anchored position instead.
+    anchoredScrollTop.current = next;
     element.scrollTop = next;
     setScrollTop(next);
   }, [ROW_HEIGHT]);
+
+  // A filter that shrinks the result (down to zero, which unmounts the scroll
+  // container) leaves `scrollTop` far past the content. Without a reset the
+  // remounted window would render an empty slice that the user cannot scroll
+  // back out of, because a short list has no scrollbar.
+  React.useEffect(() => {
+    const effectiveTop = anchoredScrollTop.current ?? scrollTop;
+    anchoredScrollTop.current = null;
+    if (total !== 0 && effectiveTop <= total * ROW_HEIGHT) return;
+    const element = scrollRef.current;
+    if (element) element.scrollTop = 0;
+    if (scrollTop !== 0) setScrollTop(0);
+  }, [total, scrollTop, ROW_HEIGHT]);
 
   // A new repository discards any half-built comparison (GIT-75).
   React.useEffect(() => {

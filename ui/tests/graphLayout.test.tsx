@@ -256,6 +256,75 @@ function main(): void {
     }
   }
 
+  /* 5. Zooming out near the bottom of a long history keeps the viewport
+        anchored (GIT-101 review fix). The pre-scale scrollTop exceeds the new
+        total content height, so the out-of-bounds clamp must not reset to the
+        top before the row-height anchor scales the position. */
+  {
+    disposeFontSize();
+    setFontScalePercent(150);
+    const total = 100;
+    const tallRow = graphRowHeight(1.5); // 42
+    const shortRow = graphRowHeight(1); // 28
+    const fakeTimeline = { scrollTop: 0, clientHeight: 600 };
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(
+        <Timeline
+          snapshot={snapshot(total)}
+          layout={layoutFor(total)}
+          selectedHash={null}
+          onSelect={noop}
+        />,
+        {
+          createNodeMock: (element) =>
+            element.type === 'div' && element.props.className === 'timeline'
+              ? fakeTimeline
+              : null,
+        },
+      );
+    });
+    try {
+      const windowTop = () =>
+        renderer.root.findByProps({ className: 'timeline-window' }).props.style.top as number;
+
+      // Scroll to the bottom of the taller layout (4200px content, 600px view).
+      fakeTimeline.scrollTop = total * tallRow - fakeTimeline.clientHeight;
+      act(() => {
+        renderer.root.findByProps({ className: 'timeline' }).props.onScroll({
+          currentTarget: fakeTimeline,
+        });
+      });
+      const anchoredIndex = Math.floor(fakeTimeline.scrollTop / tallRow);
+      assert.equal(windowTop(), (anchoredIndex - 8) * tallRow);
+
+      // Zoom out: 3600 > total * 28 (2800) would trip the clamp if it ran
+      // first. The anchor scales to 2400 and the same commit stays visible.
+      act(() => setFontScalePercent(100));
+      assert.equal(fakeTimeline.scrollTop, Math.round(3600 * shortRow / tallRow));
+      assert.equal(windowTop(), (anchoredIndex - 8) * shortRow);
+      assert.ok(windowTop() > 0, 'viewport stays near the bottom instead of jumping to top');
+
+      // A filter shrinking the list at an unchanged row height still clamps
+      // the out-of-bounds scroll position back to the top.
+      act(() => {
+        renderer.update(
+          <Timeline
+            snapshot={snapshot(5)}
+            layout={layoutFor(5)}
+            selectedHash={null}
+            onSelect={noop}
+          />,
+        );
+      });
+      assert.equal(fakeTimeline.scrollTop, 0);
+      assert.equal(windowTop(), 0);
+    } finally {
+      act(() => renderer.unmount());
+      disposeFontSize();
+    }
+  }
+
   console.log('graph layout scaling tests passed');
 }
 
