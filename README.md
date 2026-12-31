@@ -55,6 +55,14 @@ user's own Git means hooks, credential helpers, SSH/HTTPS auth, and all ref
 formats behave exactly as expected. `GitRepo` is the seam for a future backend
 swap. See the ADR for details.
 
+### App icon
+
+`vscode-ext/icon.png` is the canonical logo shared by the VS Code extension and
+the Tauri desktop app. The desktop icon set in `src-tauri/icons/` (PNG, ICO and
+ICNS, also used for the Linux hicolor icons in `flake.nix`) is generated from
+it with `node scripts/sync-app-icon.mjs`; `./scripts/verify.sh` verifies that the
+two stay in sync.
+
 ## Prerequisites
 
 - **Rust 1.95+** (stable toolchain, `rustfmt`, `clippy` optional)
