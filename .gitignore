@@ -50,6 +50,7 @@ ui/tests/.pushTags.test.cjs
 ui/tests/.remoteManager.test.cjs
 ui/tests/.submodules.test.cjs
 ui/tests/.gitignore.test.cjs
+ui/tests/.fullDiffResize.test.cjs
 
 # VS Code extension build output (generated from ui/dist-vscode)
 vscode-ext/dist/
