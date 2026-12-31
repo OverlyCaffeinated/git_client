@@ -5,6 +5,12 @@ on:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
       - 'v[0-9]+.[0-9]+.[0-9]+-*'
+  # GIT-106: publish VSIXs to the VS Code Marketplace only after a maintainer
+  # reviews and publishes the Draft Release (non-prerelease, set as latest).
+  # Keeping this trigger on release.yml preserves the Marketplace OIDC Trusted
+  # Publishing policy without requiring publisher reconfiguration.
+  release:
+    types: [released]
   workflow_dispatch:
     inputs:
       tag:
@@ -23,6 +29,7 @@ permissions:
 jobs:
   verify:
     name: Verify version and tests
+    if: github.event_name != 'release'
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -383,40 +390,72 @@ jobs:
           files: vsix-artifacts/*.vsix
           fail_on_unmatched_files: true
 
-  # Publishes the five platform-specific VSIXs built by publish-vscode to the
-  # Visual Studio Marketplace with Trusted Publishing (OIDC); no PAT secret is
-  # needed. Skipped for dry runs and semver prerelease tags, whose versions the
-  # Marketplace rejects (it only accepts major.minor.patch).
+  # GIT-106: Publishes the five platform-specific VSIXs attached to the GitHub
+  # Release to the Visual Studio Marketplace with Trusted Publishing (OIDC)
+  # only after a maintainer publishes the Draft Release as the latest public
+  # (non-prerelease) release. Never runs on tag push, dry runs, draft updates,
+  # prereleases, or older non-latest releases.
   publish-marketplace:
     name: Publish to VS Code Marketplace
-    needs: [verify, publish-tauri, publish-vscode, attach-vsix]
     if: >-
-      ${{ !cancelled()
-          && needs.verify.result == 'success'
-          && needs.publish-vscode.result == 'success'
-          && needs.attach-vsix.result == 'success'
-          && inputs.dry_run != true
-          && !contains(inputs.tag || (github.ref_type == 'tag' && github.ref_name || ''), '-') }}
+      ${{ github.event_name == 'release'
+          && github.event.action == 'released'
+          && !github.event.release.draft
+          && !github.event.release.prerelease
+          && !contains(github.event.release.tag_name, '-') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
     steps:
-      - name: Download VSIX artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: vsix-*
-          path: vsix-artifacts
-          merge-multiple: true
+      - name: Verify release is set as latest
+        id: check_latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          latest_tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name')"
+          if [[ "$latest_tag" != "$RELEASE_TAG" ]]; then
+            echo "Release '$RELEASE_TAG' is not the latest public release (latest is '$latest_tag'); skipping VS Code Marketplace publish."
+            echo "is_latest=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release '$RELEASE_TAG' is the latest public release."
+            echo "is_latest=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download VSIX assets from the GitHub Release
+        if: steps.check_latest.outputs.is_latest == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p vsix-artifacts
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern '*.vsix' \
+            --dir vsix-artifacts
+          shopt -s nullglob
+          vsix_files=(vsix-artifacts/*.vsix)
+          if (( ${#vsix_files[@]} == 0 )); then
+            echo "::error::No .vsix assets found on release '$RELEASE_TAG'."
+            exit 1
+          fi
+          ls -la vsix-artifacts/*.vsix
 
       # @vscode/vsce >= 4.0.0 requires Node 22 for --oidc. The --packagePath
       # form reads TargetPlatform from each VSIX manifest, so one invocation
       # publishes all five targets for this version; --target cannot be
       # combined with --packagePath.
       - name: Set up Node
+        if: steps.check_latest.outputs.is_latest == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: '22'
 
       - name: Publish platform-specific VSIXs
+        if: steps.check_latest.outputs.is_latest == 'true'
         run: npx --yes @vscode/vsce@4 publish --packagePath vsix-artifacts/*.vsix --skip-duplicate --oidc
