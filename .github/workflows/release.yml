@@ -188,6 +188,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
           DRY_RUN: ${{ inputs.dry_run }}
+          HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         run: |
           if [[ "$RELEASE_TAG" == *-* ]]; then
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
@@ -204,11 +205,25 @@ jobs:
             echo "name=Git Client v__VERSION__" >> "$GITHUB_OUTPUT"
             echo "draft=true" >> "$GITHUB_OUTPUT"
           fi
+          # GIT-105: tauri.conf.json enables createUpdaterArtifacts by default.
+          # When TAURI_SIGNING_PRIVATE_KEY is unset (e.g. dry runs or before the
+          # secret is added), disable updater artifact signing via a temp config
+          # override so the release matrix still produces installers cleanly.
+          if [[ "$HAS_UPDATER_KEY" == "true" ]]; then
+            echo "updater_args=" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not set; skipping Tauri updater artifacts and latest.json."
+            mkdir -p target
+            printf '{"bundle":{"createUpdaterArtifacts":false}}\n' > target/tauri-no-updater.json
+            echo "updater_args=--config target/tauri-no-updater.json" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Build and upload bundles
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           # Run from the repository root so the configured beforeBuildCommand
           # (`npm run build --prefix ui`) resolves correctly.
@@ -221,7 +236,7 @@ jobs:
             **Note:** Current builds are unsigned; on macOS you may need to allow the app in Privacy & Security, and on Windows bypass SmartScreen.
           releaseDraft: ${{ steps.meta.outputs.draft == 'true' }}
           prerelease: ${{ steps.meta.outputs.draft == 'true' && steps.meta.outputs.prerelease == 'true' }}
-          args: ${{ matrix.args }}
+          args: ${{ matrix.args }} ${{ steps.meta.outputs.updater_args }}
 
   # Platform-specific VS Code extensions. Each matrix leg ships the shared
   # React UI plus a native git-rpc binary for its target and uploads the .vsix

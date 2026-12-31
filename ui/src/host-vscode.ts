@@ -230,6 +230,8 @@ export function createVsCodeHost(options: VsCodeHostOptions = {}): HostBridge {
     kind: 'vscode',
     // GIT-99: the editor's own light/dark/high-contrast theme owns the palette.
     supportsThemeSwitcher: false,
+    // GIT-105: VS Code updates extensions via the Marketplace, not Tauri.
+    supportsAutoUpdate: false,
 
     invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
       const id = nextId++;
@@ -311,6 +313,7 @@ const instance = (): HostBridge => (singleton ??= createVsCodeHost());
 export const host: HostBridge = {
   kind: 'vscode',
   supportsThemeSwitcher: false,
+  supportsAutoUpdate: false,
   invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
     return instance().invoke<T>(command, args);
   },

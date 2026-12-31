@@ -27,6 +27,14 @@ import {
   subscribeTheme,
   type ThemePreference,
 } from '../theme';
+import {
+  checkForAppUpdate,
+  formatUpdateProgress,
+  getUpdateState,
+  installAvailableUpdate,
+  relaunchAfterUpdate,
+  subscribeUpdate,
+} from '../updater';
 import type { PullStrategy, RepoSnapshot } from '../types';
 
 /** The remote operation currently in flight for the active tab. */
@@ -190,6 +198,7 @@ export function TopBar({
     config,
     setConfig,
     openHostSettings,
+    pushToast,
   } = useApp();
   const [pathInput, setPathInput] = useState(repoPath ?? snapshot?.path ?? '');
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -212,6 +221,20 @@ export function TopBar({
   // GIT-101: keep the font size readout in sync with shortcuts/palette too.
   const [fontScaleState, setFontScaleState] = useState(getFontSizeState);
   useEffect(() => subscribeFontSize(setFontScaleState), []);
+  // GIT-105: keep the desktop updater status in sync with startup/palette checks.
+  const [updateState, setUpdateState] = useState(getUpdateState);
+  useEffect(() => subscribeUpdate(setUpdateState), []);
+
+  // Surface install / relaunch failures from Settings as toasts too, not just
+  // inside the popover (which may be closed before the async action settles).
+  const handleInstallUpdate = async () => {
+    const result = await installAvailableUpdate();
+    if (result.status === 'error' && result.error) pushToast('error', result.error);
+  };
+  const handleRelaunchAfterUpdate = async () => {
+    const result = await relaunchAfterUpdate();
+    if (result.error) pushToast('error', result.error);
+  };
 
   useEffect(() => {
     setPathInput(repoPath ?? snapshot?.path ?? '');
@@ -762,6 +785,56 @@ export function TopBar({
                     onChange={(event) => setConfig({ restoreTabs: event.target.checked })}
                   />
                 </label>
+              )}
+              {host.supportsAutoUpdate && (
+                <div className="settings-update-group">
+                  {updateState.status === 'available' && updateState.version ? (
+                    <button
+                      className="btn btn--primary btn--small"
+                      type="button"
+                      onClick={() => void handleInstallUpdate()}
+                    >
+                      Update to v{updateState.version}
+                    </button>
+                  ) : updateState.status === 'ready' ? (
+                    <button
+                      className="btn btn--primary btn--small"
+                      type="button"
+                      onClick={() => void handleRelaunchAfterUpdate()}
+                    >
+                      Restart to Finish Update
+                    </button>
+                  ) : (
+                    <button
+                      className="btn btn--ghost btn--small"
+                      type="button"
+                      disabled={
+                        updateState.status === 'checking' ||
+                        updateState.status === 'downloading' ||
+                        updateState.status === 'installing'
+                      }
+                      onClick={() => void checkForAppUpdate({ silent: false })}
+                    >
+                      {updateState.status === 'checking'
+                        ? 'Checking for Updates…'
+                        : updateState.status === 'downloading'
+                          ? `Downloading… ${formatUpdateProgress(updateState.downloadedBytes, updateState.totalBytes)}`.trim()
+                          : updateState.status === 'installing'
+                            ? 'Installing Update…'
+                            : 'Check for Updates'}
+                    </button>
+                  )}
+                  {updateState.status === 'up-to-date' && (
+                    <div className="settings-update-note" role="status">
+                      You&apos;re up to date.
+                    </div>
+                  )}
+                  {updateState.error && (
+                    <div className="settings-update-note settings-update-note--error" role="alert">
+                      {updateState.error}
+                    </div>
+                  )}
+                </div>
               )}
               {openHostSettings && (
                 <button

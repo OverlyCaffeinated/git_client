@@ -183,6 +183,46 @@ Use **Actions → Release → Run workflow**:
 This is useful for validating a workflow change or testing a build target
 before cutting a version.
 
+## Desktop auto-updates (Tauri updater)
+
+The Tauri desktop application checks for updates against the latest published
+GitHub Release via `tauri-plugin-updater`:
+
+```text
+https://github.com/OverlyCaffeinated/git_client/releases/latest/download/latest.json
+```
+
+GitHub's `/releases/latest/download/latest.json` resolves only to the latest
+**published, non-prerelease** release, so Draft Releases and `-rc` prereleases
+never trigger updates until a stable release is published.
+
+### One-time signing key setup
+
+Tauri requires every updater bundle to be signed with a Minisign keypair
+(separate from Apple Developer ID / Windows Authenticode signing):
+
+1. Generate a keypair locally (never commit the private key):
+
+   ```bash
+   cargo tauri signer generate -w ~/.tauri/git-client.key
+   ```
+
+2. Paste the contents of `~/.tauri/git-client.key.pub` into
+   `plugins.updater.pubkey` in `src-tauri/tauri.conf.json` and commit it.
+3. Add repository secrets under **Settings → Secrets and variables → Actions**:
+
+   | Secret | Purpose |
+   | --- | --- |
+   | `TAURI_SIGNING_PRIVATE_KEY` | Contents of `~/.tauri/git-client.key` |
+   | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Password set during key generation (optional if blank) |
+
+When `TAURI_SIGNING_PRIVATE_KEY` is configured, `tauri-apps/tauri-action` signs
+all updater archives (`.app.tar.gz`, `.AppImage`, NSIS/MSI updater bundles, and
+`.sig` files) and merges them into a single `latest.json` attached to the Draft
+Release. If the secret is not yet set (for example during a dry run on a fork),
+the workflow logs a warning and skips updater artifacts while still building the
+standard installers.
+
 ## Unsigned builds and future signing
 
 Today the bundles are **ad-hoc signed, not notarized**:

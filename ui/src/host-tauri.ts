@@ -6,11 +6,14 @@
  */
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
-import type { HostBridge } from './host';
+import { relaunch as tauriRelaunch } from '@tauri-apps/plugin-process';
+import { check as checkTauriUpdate } from '@tauri-apps/plugin-updater';
+import type { AppUpdate, HostBridge, UpdateProgressEvent } from './host';
 
 export const host: HostBridge = {
   kind: 'tauri',
   supportsThemeSwitcher: true,
+  supportsAutoUpdate: true,
 
   invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
     return tauriInvoke<T>(command, args);
@@ -43,6 +46,36 @@ export const host: HostBridge = {
     } catch {
       // Storage may be unavailable (private mode); resizing still works.
     }
+  },
+
+  async checkForUpdate(): Promise<AppUpdate | null> {
+    const update = await checkTauriUpdate();
+    if (!update) return null;
+    return {
+      currentVersion: update.currentVersion,
+      version: update.version,
+      date: update.date,
+      body: update.body,
+      downloadAndInstall(onProgress?: (event: UpdateProgressEvent) => void): Promise<void> {
+        return update.downloadAndInstall((raw) => {
+          if (!onProgress) return;
+          if (raw.event === 'Started') {
+            onProgress({ event: 'started', contentLength: raw.data.contentLength });
+          } else if (raw.event === 'Progress') {
+            onProgress({ event: 'progress', chunkLength: raw.data.chunkLength });
+          } else {
+            onProgress({ event: 'finished' });
+          }
+        });
+      },
+      close(): Promise<void> {
+        return update.close();
+      },
+    };
+  },
+
+  relaunchApp(): Promise<void> {
+    return tauriRelaunch();
   },
 };
 

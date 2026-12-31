@@ -12,6 +12,23 @@
 
 export type HostKind = 'tauri' | 'vscode';
 
+/** Progress payload emitted while downloading a desktop app update (GIT-105). */
+export interface UpdateProgressEvent {
+  event: 'started' | 'progress' | 'finished';
+  contentLength?: number;
+  chunkLength?: number;
+}
+
+/** Host-agnostic handle for an available desktop app update (GIT-105). */
+export interface AppUpdate {
+  currentVersion: string;
+  version: string;
+  date?: string;
+  body?: string;
+  downloadAndInstall(onProgress?: (event: UpdateProgressEvent) => void): Promise<void>;
+  close(): Promise<void>;
+}
+
 /**
  * Lightweight preferences shared by both hosts. VS Code pushes these from
  * `contributes.configuration`; Tauri reads/writes them through host storage.
@@ -52,6 +69,12 @@ export interface HostBridge {
    */
   supportsThemeSwitcher: boolean;
 
+  /**
+   * GIT-105: only the Tauri desktop app supports in-app auto-updates via
+   * GitHub Releases. VS Code manages extension updates through the Marketplace.
+   */
+  supportsAutoUpdate: boolean;
+
   /** Invoke a command by its canonical name; args use camelCase keys. */
   invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
 
@@ -76,6 +99,12 @@ export interface HostBridge {
 
   /** Open the host's own settings surface (VS Code Settings view). */
   openSettings?(): void;
+
+  /** Check for an available desktop app update (Tauri only, GIT-105). */
+  checkForUpdate?(): Promise<AppUpdate | null>;
+
+  /** Relaunch the desktop app after installing an update (Tauri only, GIT-105). */
+  relaunchApp?(): Promise<void>;
 }
 
 // Default to the desktop host. Vite's `vscode` mode replaces this module with

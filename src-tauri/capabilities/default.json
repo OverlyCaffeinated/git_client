@@ -3,5 +3,10 @@
   "identifier": "default",
   "description": "Default permissions for the main Git Client window",
   "windows": ["main"],
-  "permissions": ["core:default", "dialog:default"]
+  "permissions": [
+    "core:default",
+    "dialog:default",
+    "process:allow-restart",
+    "updater:default"
+  ]
 }
