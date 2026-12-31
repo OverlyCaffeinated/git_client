@@ -29,7 +29,9 @@ Create a **fine-grained personal access token** with minimal scopes:
 
 The token is used only to obtain short-lived (~1 hour) runner registration and
 removal tokens; it is passed as an environment variable at container start and
-is never baked into the image or committed. Treat it like a password and rotate
+is never baked into the image or committed. The entrypoint moves it to an
+unexported shell variable and unsets `GITHUB_TOKEN` immediately, so workflow
+jobs never inherit the admin-scoped token. Treat it like a password and rotate
 it periodically.
 
 ## 2. Configure `.env`
@@ -45,9 +47,17 @@ Edit `.env` (gitignored) and set `GITHUB_TOKEN` plus **exactly one** of:
   on the repository, or
 - `ORG_URL=https://github.com/OverlyCaffeinated` — runner registered on the org.
 
-Optional settings: `RUNNER_NAME`, `RUNNER_LABELS` (additive; the runner always
-carries `self-hosted`, `linux`, and `x64`/`arm64`), and `GITHUB_API_URL` for
-GitHub Enterprise Server.
+Optional settings: `RUNNER_NAME` (a prefix; the entrypoint appends the short
+container hostname so sibling containers never evict each other via
+`--replace`), `RUNNER_LABELS` (additive; the runner always carries
+`self-hosted`, `linux`, and `x64`/`arm64`), and `GITHUB_API_URL` for GitHub
+Enterprise Server (auto-derived as `https://<host>/api/v3` from `REPO_URL` or
+`ORG_URL` when omitted).
+
+This compose stack is designed for a **single runner replica**: the named cache
+volumes (`cargo-target`, `runner-work/_tool`, etc.) are shared by the service.
+For multiple concurrent runners, use separate compose projects (or distinct
+volume names) so builds and tool caches do not contend.
 
 ## 3. Start the runner
 
@@ -60,11 +70,14 @@ docker compose -f docker/github-runner/docker-compose.yml up -d --build
 The entrypoint requests a fresh registration token on every start, configures
 `--ephemeral --replace --unattended`, and runs one job per container lifetime.
 `restart: unless-stopped` immediately starts a new container (and re-registers)
-after each ephemeral job finishes.
+after each ephemeral job finishes. On each start, the entrypoint removes
+leftover job workspaces from `$RUNNER_WORKDIR` while preserving `_tool`, so
+ephemeral jobs stay clean.
 
 Named volumes persist `~/.cargo/registry`, `~/.cargo/git`, `CARGO_TARGET_DIR`,
-`~/.npm`, and the runner work/tool cache across jobs so subsequent CI runs are
-fast. To clear caches: `docker compose -f docker/github-runner/docker-compose.yml down -v`.
+`~/.npm`, and the runner tool cache (`_work/_tool`) across jobs so subsequent
+CI runs are fast. To clear caches:
+`docker compose -f docker/github-runner/docker-compose.yml down -v`.
 
 ## 4. Route CI to the runner
 
@@ -88,7 +101,8 @@ this container only serves Linux CI.
 ## 5. Verify
 
 1. GitHub → **Settings → Actions → Runners** (or org-level Runners) shows
-   `RUNNER_NAME` as **Idle** with labels `self-hosted`, `linux`, `x64`/`arm64`.
+   `<RUNNER_NAME>-<container-id>` as **Idle** with labels `self-hosted`,
+   `linux`, `x64`/`arm64`.
 2. Open or push to a PR: `contract`, `rust`, `ui`, and `vscode-ext` all run on
    the local runner and report green check statuses back to GitHub.
 3. `docker compose -f docker/github-runner/docker-compose.yml logs -f` shows

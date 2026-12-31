@@ -82,7 +82,8 @@ RUN case "$TARGETARCH" in \
     && tar -xzf /tmp/actions-runner.tar.gz -C "$RUNNER_ROOT" \
     && rm -f /tmp/actions-runner.tar.gz
 
-COPY --chown=runner:runner entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod 0755 /usr/local/bin/entrypoint.sh
+# Root-owned and read-only to `runner` so a workflow job cannot persist
+# changes to the entrypoint across `restart: unless-stopped` restarts.
+COPY --chown=root:root --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

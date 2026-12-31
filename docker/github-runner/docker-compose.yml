@@ -1,6 +1,7 @@
 # GIT-104 — local ephemeral self-hosted GitHub Actions runner.
 # Copy .env.example to .env, fill in GITHUB_TOKEN and REPO_URL/ORG_URL, then:
 #   docker compose -f docker/github-runner/docker-compose.yml up -d --build
+# Single-replica by design: named cache volumes are shared by the service.
 services:
   runner:
     build:
