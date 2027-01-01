@@ -262,6 +262,8 @@ test('focusRepo targets a specific repo before ready and on an already-open pane
 
 test('manifest places the icon on the command and keeps the palette title short', () => {
   const manifest = JSON.parse(readFileSync(join(__dirname, '..', 'package.json'), 'utf8'));
+  // GIT-109: the extension is a normal (non-preview) Marketplace release.
+  assert.equal(manifest.preview, undefined);
   const command = manifest.contributes.commands.find(
     (entry: { command: string }) => entry.command === 'overlyCaffeinatedGit.open',
   );

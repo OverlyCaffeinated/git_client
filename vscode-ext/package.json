@@ -6,7 +6,6 @@
   "publisher": "OverlyCaffeinatedLLC",
   "license": "MIT",
   "icon": "icon.png",
-  "preview": true,
   "extensionKind": [
     "workspace"
   ],
