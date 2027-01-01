@@ -1279,6 +1279,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!host.subscribeHostEvents) return;
     let disposed = false;
+    // GIT-107: keep the root key of the most recent `focusRepo` request so an
+    // in-flight `workspaceFolders` loop cannot snap selection back to the first
+    // repository after the user clicked another one.
+    let requestedFocusKey: string | null = null;
 
     const unsubscribe = host.subscribeHostEvents((event) => {
       if (disposed) return;
@@ -1314,6 +1318,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const target = event.path.trim();
         if (!target) return;
         const key = rootKey(target);
+        requestedFocusKey = key;
         const existing = key
           ? tabsRef.current.find(
               (tab) => rootKey(tab.repoPath) === key || rootKey(tab.snapshot?.path) === key,
@@ -1328,6 +1333,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
       void (async () => {
         let firstTabId: string | null = null;
+        let focusedTabId: string | null = null;
 
         for (const folder of event.folders) {
           if (disposed) return;
@@ -1368,6 +1374,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           if (existing) {
             openedRootsRef.current.add(key);
             if (!firstTabId) firstTabId = existing.id;
+            if (requestedFocusKey && key === requestedFocusKey) focusedTabId = existing.id;
             continue;
           }
 
@@ -1408,10 +1415,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
           openedRootsRef.current.add(key);
           if (!firstTabId) firstTabId = tabId;
+          if (requestedFocusKey && key === requestedFocusKey) focusedTabId = tabId;
         }
 
-        // Keep the first valid repository selected, not the last folder.
-        if (!disposed && firstTabId) setActiveTabId(firstTabId);
+        // A sidebar focus request wins over the first-folder default, even
+        // when its `openRepo` RPC is still in flight.
+        if (!disposed) {
+          if (requestedFocusKey) {
+            if (focusedTabId) setActiveTabId(focusedTabId);
+          } else if (firstTabId) {
+            setActiveTabId(firstTabId);
+          }
+        }
       })();
     });
 
