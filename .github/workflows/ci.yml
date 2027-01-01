@@ -28,6 +28,11 @@ jobs:
       - name: Check command contract across UI, Tauri and git-rpc
         run: node scripts/check-contract.mjs
 
+      # Source-only check: verifies decoded pixels and container structure so
+      # deflate differences across Node/zlib builds cannot cause false failures.
+      - name: Check desktop icons match the VS Code extension logo
+        run: node scripts/sync-app-icon.mjs --check
+
   rust:
     name: Rust workspace
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}

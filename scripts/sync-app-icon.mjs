@@ -4,12 +4,17 @@
  * logo (`vscode-ext/icon.png`), which is the canonical source artwork.
  *
  * Pure Node (no native image tooling): decodes the 8-bit RGBA source PNG,
- * resizes it with box averaging (downscale) or bilinear interpolation
- * (upscale), and writes the PNG, ICO and ICNS containers Tauri expects.
+ * resizes it with premultiplied-alpha box averaging (downscale) or bilinear
+ * interpolation (upscale), and writes the PNG, ICO and ICNS containers Tauri
+ * expects.
  *
  * Usage:
  *   node scripts/sync-app-icon.mjs          # regenerate src-tauri/icons/*
- *   node scripts/sync-app-icon.mjs --check  # fail if icons are out of sync
+ *   node scripts/sync-app-icon.mjs --check  # verify decoded pixels + container structure
+ *
+ * `--check` deliberately compares decoded pixels and container framing rather
+ * than raw deflate bytes: compressed PNG output is not byte-identical across
+ * Node/zlib builds (e.g. macOS vs. Nix / system zlib).
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -41,28 +46,40 @@ function pngChunk(type, data) {
   return Buffer.concat([header, data, crc]);
 }
 
-/** Decode a non-interlaced 8-bit RGBA PNG into { width, height, pixels }. */
-function decodeRgbaPng(buffer) {
-  if (!buffer.subarray(0, 8).equals(PNG_SIGNATURE)) {
-    throw new Error('Source icon is not a PNG');
+/** Decode a non-interlaced 8-bit square RGBA PNG into { width, height, pixels }. */
+function decodeRgbaPng(buffer, label = 'PNG') {
+  if (buffer.length < 8 || !buffer.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    throw new Error(`${label}: not a PNG`);
   }
   let offset = 8;
   let width = 0;
   let height = 0;
+  let sawIhdr = false;
   const idat = [];
   while (offset + 12 <= buffer.length) {
     const length = buffer.readUInt32BE(offset);
     const type = buffer.toString('ascii', offset + 4, offset + 8);
+    if (offset + 12 + length > buffer.length) {
+      throw new Error(`${label}: truncated ${type} chunk`);
+    }
     const data = buffer.subarray(offset + 8, offset + 8 + length);
     if (type === 'IHDR') {
+      if (length !== 13) throw new Error(`${label}: invalid IHDR length`);
       width = data.readUInt32BE(0);
       height = data.readUInt32BE(4);
-      const bitDepth = data[8];
-      const colorType = data[9];
-      const interlace = data[12];
-      if (bitDepth !== 8 || colorType !== 6 || interlace !== 0) {
-        throw new Error('Source icon must be a non-interlaced 8-bit RGBA PNG');
+      if (
+        width <= 0 ||
+        height <= 0 ||
+        width !== height ||
+        data[8] !== 8 ||
+        data[9] !== 6 ||
+        data[10] !== 0 ||
+        data[11] !== 0 ||
+        data[12] !== 0
+      ) {
+        throw new Error(`${label}: expected a square, non-interlaced 8-bit RGBA PNG`);
       }
+      sawIhdr = true;
     } else if (type === 'IDAT') {
       idat.push(data);
     } else if (type === 'IEND') {
@@ -70,8 +87,14 @@ function decodeRgbaPng(buffer) {
     }
     offset += 12 + length;
   }
+  if (!sawIhdr || idat.length === 0 || offset + 12 > buffer.length) {
+    throw new Error(`${label}: missing IHDR, IDAT or IEND chunk`);
+  }
   const raw = inflateSync(Buffer.concat(idat));
   const stride = width * 4;
+  if (raw.length !== height * (stride + 1)) {
+    throw new Error(`${label}: unexpected decompressed scanline length`);
+  }
   const pixels = Buffer.alloc(stride * height);
   const paeth = (a, b, c) => {
     const p = a + b - c;
@@ -107,7 +130,7 @@ function decodeRgbaPng(buffer) {
           result = value + paeth(left, up, upLeft);
           break;
         default:
-          throw new Error(`Unsupported PNG filter ${filter}`);
+          throw new Error(`${label}: unsupported PNG filter ${filter}`);
       }
       pixels[rowStart + x] = result & 0xff;
     }
@@ -115,11 +138,15 @@ function decodeRgbaPng(buffer) {
   return { width, height, pixels };
 }
 
-/** Resize RGBA pixels with area averaging for downscales, bilinear for upscales. */
+/** Resize premultiplied RGBA with box averaging (down) or bilinear (up). */
 function resizeRgba(source, targetSize) {
   const { width, height, pixels } = source;
   const out = Buffer.alloc(targetSize * targetSize * 4);
   const scale = width / targetSize;
+  const premulAt = (x, y, channel) => {
+    const src = (y * width + x) * 4;
+    return pixels[src + channel] * pixels[src + 3];
+  };
   for (let y = 0; y < targetSize; y += 1) {
     for (let x = 0; x < targetSize; x += 1) {
       const dst = (y * targetSize + x) * 4;
@@ -136,16 +163,19 @@ function resizeRgba(source, targetSize) {
         for (let sy = y0; sy < y1; sy += 1) {
           for (let sx = x0; sx < x1; sx += 1) {
             const src = (sy * width + sx) * 4;
-            r += pixels[src];
-            g += pixels[src + 1];
-            b += pixels[src + 2];
-            a += pixels[src + 3];
+            const alpha = pixels[src + 3];
+            r += pixels[src] * alpha;
+            g += pixels[src + 1] * alpha;
+            b += pixels[src + 2] * alpha;
+            a += alpha;
           }
         }
-        out[dst] = Math.round(r / count);
-        out[dst + 1] = Math.round(g / count);
-        out[dst + 2] = Math.round(b / count);
         out[dst + 3] = Math.round(a / count);
+        if (a > 0) {
+          out[dst] = Math.min(255, Math.round(r / a));
+          out[dst + 1] = Math.min(255, Math.round(g / a));
+          out[dst + 2] = Math.min(255, Math.round(b / a));
+        }
       } else {
         const fx = (x + 0.5) * scale - 0.5;
         const fy = (y + 0.5) * scale - 0.5;
@@ -155,12 +185,15 @@ function resizeRgba(source, targetSize) {
         const y1 = Math.min(height - 1, y0 + 1);
         const dx = Math.max(0, Math.min(1, fx - x0));
         const dy = Math.max(0, Math.min(1, fy - y0));
-        for (let c = 0; c < 4; c += 1) {
-          const top = pixels[(y0 * width + x0) * 4 + c] * (1 - dx) +
-            pixels[(y0 * width + x1) * 4 + c] * dx;
-          const bottom = pixels[(y1 * width + x0) * 4 + c] * (1 - dx) +
-            pixels[(y1 * width + x1) * 4 + c] * dx;
-          out[dst + c] = Math.round(top * (1 - dy) + bottom * dy);
+        const channels = [0, 1, 2, 3].map((c) => {
+          const top = premulAt(x0, y0, c) * (1 - dx) + premulAt(x1, y0, c) * dx;
+          const bottom = premulAt(x0, y1, c) * (1 - dx) + premulAt(x1, y1, c) * dx;
+          return top * (1 - dy) + bottom * dy;
+        });
+        const alpha = Math.round(channels[3]);
+        out[dst + 3] = alpha;
+        for (let c = 0; c < 3; c += 1) {
+          out[dst + c] = alpha > 0 ? Math.min(255, Math.round(channels[c] / channels[3])) : 0;
         }
       }
     }
@@ -226,49 +259,151 @@ function buildIcns(entries) {
   return Buffer.concat([header, body]);
 }
 
-const source = decodeRgbaPng(readFileSync(SOURCE));
-const cache = new Map();
-function pngAt(size) {
-  if (!cache.has(size)) cache.set(size, encodeRgbaPng(size, resizeRgba(source, size)));
-  return cache.get(size);
+function assertSamePixels(actual, size, expectedPixels, label) {
+  const decoded = decodeRgbaPng(actual, label);
+  if (
+    decoded.width !== size ||
+    decoded.height !== size ||
+    !decoded.pixels.equals(expectedPixels)
+  ) {
+    throw new Error(`${label}: decoded pixels differ from vscode-ext/icon.png`);
+  }
 }
 
+function checkIco(buffer, entries, label) {
+  if (buffer.length < 6 || buffer.readUInt16LE(0) !== 0 || buffer.readUInt16LE(2) !== 1) {
+    throw new Error(`${label}: invalid ICONDIR header`);
+  }
+  const count = buffer.readUInt16LE(4);
+  if (count !== entries.length) {
+    throw new Error(`${label}: expected ${entries.length} ICO entries, found ${count}`);
+  }
+  let offset = 6 + count * 16;
+  for (let i = 0; i < count; i += 1) {
+    const base = 6 + i * 16;
+    const dim = entries[i].size >= 256 ? 0 : entries[i].size;
+    if (
+      buffer[base] !== dim ||
+      buffer[base + 1] !== dim ||
+      buffer[base + 2] !== 0 ||
+      buffer[base + 3] !== 0 ||
+      buffer.readUInt16LE(base + 4) !== 1 ||
+      buffer.readUInt16LE(base + 6) !== 32
+    ) {
+      throw new Error(`${label}: invalid ICONDIRENTRY ${i}`);
+    }
+    const length = buffer.readUInt32LE(base + 8);
+    const imageOffset = buffer.readUInt32LE(base + 12);
+    if (imageOffset !== offset || imageOffset + length > buffer.length) {
+      throw new Error(`${label}: invalid ICO entry offset/length ${i}`);
+    }
+    assertSamePixels(
+      buffer.subarray(imageOffset, imageOffset + length),
+      entries[i].size,
+      entries[i].pixels,
+      `${label} entry ${i}`,
+    );
+    offset += length;
+  }
+  if (offset !== buffer.length) throw new Error(`${label}: trailing ICO bytes`);
+}
+
+function checkIcns(buffer, entries, label) {
+  if (
+    buffer.length < 8 ||
+    buffer.toString('ascii', 0, 4) !== 'icns' ||
+    buffer.readUInt32BE(4) !== buffer.length
+  ) {
+    throw new Error(`${label}: invalid icns header`);
+  }
+  let offset = 8;
+  for (const entry of entries) {
+    if (offset + 8 > buffer.length) throw new Error(`${label}: truncated chunk list`);
+    const type = buffer.toString('ascii', offset, offset + 4);
+    const length = buffer.readUInt32BE(offset + 4);
+    if (type !== entry.type || length < 8 || offset + length > buffer.length) {
+      throw new Error(`${label}: unexpected chunk ${type} or invalid length`);
+    }
+    assertSamePixels(
+      buffer.subarray(offset + 8, offset + length),
+      entry.size,
+      entry.pixels,
+      `${label}/${type}`,
+    );
+    offset += length;
+  }
+  if (offset !== buffer.length) throw new Error(`${label}: trailing ICNS bytes`);
+}
+
+const source = decodeRgbaPng(readFileSync(SOURCE), SOURCE);
+const pixelCache = new Map();
+const pngCache = new Map();
+function pixelsAt(size) {
+  if (!pixelCache.has(size)) pixelCache.set(size, resizeRgba(source, size));
+  return pixelCache.get(size);
+}
+function pngAt(size) {
+  if (!pngCache.has(size)) pngCache.set(size, encodeRgbaPng(size, pixelsAt(size)));
+  return pngCache.get(size);
+}
+
+const icoEntries = [
+  { size: 32, pixels: pixelsAt(32) },
+  { size: 256, pixels: pixelsAt(256) },
+];
+const icnsEntries = [
+  ['icp4', 16],
+  ['ic11', 32],
+  ['icp5', 32],
+  ['ic12', 64],
+  ['icp6', 64],
+  ['ic07', 128],
+  ['ic08', 256],
+  ['ic13', 256],
+  ['ic09', 512],
+  ['ic14', 512],
+  ['ic10', 1024],
+].map(([type, size]) => ({ type, size, pixels: pixelsAt(size) }));
+
 const outputs = new Map([
-  ['32x32.png', pngAt(32)],
-  ['128x128.png', pngAt(128)],
-  ['128x128@2x.png', pngAt(256)],
-  ['icon.ico', buildIco([
-    { size: 32, png: pngAt(32) },
-    { size: 256, png: pngAt(256) },
-  ])],
-  ['icon.icns', buildIcns([
-    ['icp4', pngAt(16)],
-    ['ic11', pngAt(32)],
-    ['icp5', pngAt(32)],
-    ['ic12', pngAt(64)],
-    ['icp6', pngAt(64)],
-    ['ic07', pngAt(128)],
-    ['ic08', pngAt(256)],
-    ['ic13', pngAt(256)],
-    ['ic09', pngAt(512)],
-    ['ic14', pngAt(512)],
-    ['ic10', pngAt(1024)],
-  ])],
+  ['32x32.png', { bytes: pngAt(32), verify: (buf) => assertSamePixels(buf, 32, pixelsAt(32), '32x32.png') }],
+  ['128x128.png', { bytes: pngAt(128), verify: (buf) => assertSamePixels(buf, 128, pixelsAt(128), '128x128.png') }],
+  ['128x128@2x.png', { bytes: pngAt(256), verify: (buf) => assertSamePixels(buf, 256, pixelsAt(256), '128x128@2x.png') }],
+  ['icon.ico', {
+    bytes: buildIco(icoEntries.map((entry, i) => ({ size: entry.size, png: pngAt(entry.size) }))),
+    verify: (buf) => checkIco(buf, icoEntries, 'icon.ico'),
+  }],
+  ['icon.icns', {
+    bytes: buildIcns(icnsEntries.map((entry) => [entry.type, pngAt(entry.size)])),
+    verify: (buf) => checkIcns(buf, icnsEntries, 'icon.icns'),
+  }],
 ]);
 
 const check = process.argv.includes('--check');
 let outOfSync = false;
-for (const [name, expected] of outputs) {
+for (const [name, entry] of outputs) {
   const target = join(ICON_DIR, name);
   if (check) {
-    const actual = readFileSync(target);
-    if (!actual.equals(expected)) {
-      console.error(`out of sync: src-tauri/icons/${name}`);
+    let actual;
+    try {
+      actual = readFileSync(target);
+    } catch (error) {
+      if (error && error.code === 'ENOENT') {
+        console.error(`missing: src-tauri/icons/${name}`);
+        outOfSync = true;
+        continue;
+      }
+      throw error;
+    }
+    try {
+      entry.verify(actual);
+    } catch (error) {
+      console.error(`out of sync: src-tauri/icons/${name} (${error.message})`);
       outOfSync = true;
     }
   } else {
-    writeFileSync(target, expected);
-    console.log(`wrote src-tauri/icons/${name} (${expected.length} bytes)`);
+    writeFileSync(target, entry.bytes);
+    console.log(`wrote src-tauri/icons/${name} (${entry.bytes.length} bytes)`);
   }
 }
 if (check) {
