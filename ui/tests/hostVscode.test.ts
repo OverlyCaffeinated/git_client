@@ -310,6 +310,25 @@ async function main(): Promise<void> {
     unsubscribe();
   }
 
+  /* 8b. GIT-107: focusRepo events are replayed after workspaceFolders. */
+  {
+    const port = fakePort();
+    const api = fakeApi();
+    const host = createVsCodeHost({
+      getVsCodeApi: api.acquire,
+      getMessagePort: () => port,
+    });
+    port.emit({ type: 'hostEvent', event: { type: 'workspaceFolders', folders: ['/a', '/b'] } });
+    port.emit({ type: 'hostEvent', event: { type: 'focusRepo', path: ' /b ' } });
+    port.emit({ type: 'hostEvent', event: { type: 'focusRepo', path: '   ' } });
+    const seen: unknown[] = [];
+    host.subscribeHostEvents((event) => seen.push(event));
+    assert.deepEqual(seen, [
+      { type: 'workspaceFolders', folders: ['/a', '/b'] },
+      { type: 'focusRepo', path: '/b' },
+    ]);
+  }
+
   /* 9. openSettings forwards a request to the extension. */
   {
     const port = fakePort();

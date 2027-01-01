@@ -10,6 +10,7 @@
  *   { type: 'rpcResult', id, ok, result | error }    <- extension
  *   { type: 'hostEvent', event: { type: 'config', config } }      <- extension
  *   { type: 'hostEvent', event: { type: 'visibility', visible } } <- extension
+ *   { type: 'hostEvent', event: { type: 'focusRepo', path } }     <- extension
  *
  * The failure payload is the exact serialized `GitError` from `git-core`; it
  * is rejected as-is so the shared UI can render its friendly/hint/details
@@ -121,6 +122,10 @@ function hostEventFrom(data: Record<string, unknown>): HostEvent | null {
     // reset the UI's effective config to an empty object.
     return Object.keys(config).length > 0 ? { type: 'config', config } : null;
   }
+  if (candidate.type === 'focusRepo' && typeof candidate.path === 'string') {
+    const path = candidate.path.trim();
+    return path ? { type: 'focusRepo', path } : null;
+  }
   return null;
 }
 
@@ -145,6 +150,7 @@ export function createVsCodeHost(options: VsCodeHostOptions = {}): HostBridge {
   let lastWorkspaceFolders: Extract<HostEvent, { type: 'workspaceFolders' }> | undefined;
   let lastConfig: Extract<HostEvent, { type: 'config' }> | undefined;
   let lastVisibility: Extract<HostEvent, { type: 'visibility' }> | undefined;
+  let lastFocusRepo: Extract<HostEvent, { type: 'focusRepo' }> | undefined;
   let nextId = 1;
 
   const emit = (event: HostEvent): void => {
@@ -152,7 +158,8 @@ export function createVsCodeHost(options: VsCodeHostOptions = {}): HostBridge {
     // which can arrive before React mounts a subscriber.
     if (event.type === 'workspaceFolders') lastWorkspaceFolders = event;
     else if (event.type === 'config') lastConfig = event;
-    else lastVisibility = event;
+    else if (event.type === 'visibility') lastVisibility = event;
+    else if (event.type === 'focusRepo') lastFocusRepo = event;
     for (const listener of listeners) listener(event);
   };
 
@@ -274,10 +281,12 @@ export function createVsCodeHost(options: VsCodeHostOptions = {}): HostBridge {
       // The extension may push folders/config/visibility before React has
       // mounted: replay every known event so a late subscriber sees them.
       // Config and visibility go first so workspace tabs auto-open with the
-      // configured page size/scope and never poll while the panel is hidden.
+      // configured page size/scope and never poll while the panel is hidden;
+      // focusRepo goes last so it wins over initial tab selection.
       if (lastConfig) listener(lastConfig);
       if (lastVisibility) listener(lastVisibility);
       if (lastWorkspaceFolders) listener(lastWorkspaceFolders);
+      if (lastFocusRepo) listener(lastFocusRepo);
       return () => {
         listeners.delete(listener);
       };

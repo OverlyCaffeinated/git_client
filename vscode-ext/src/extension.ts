@@ -1,6 +1,7 @@
 /** VS Code extension entry point for the shared Git client UI (GIT-56). */
 import * as vscode from 'vscode';
 import { RpcClient } from './rpcClient';
+import { GitClientSidebarView, SIDEBAR_VIEW_ID } from './sidebarView';
 import { GitClientPanel } from './webviewPanel';
 
 let rpc: RpcClient | undefined;
@@ -16,9 +17,20 @@ export function activate(context: vscode.ExtensionContext): void {
   });
   context.subscriptions.push({ dispose: () => rpc?.dispose() });
 
+  // GIT-107: register the Activity Bar sidebar webview alongside the full editor panel.
+  const sidebarView = new GitClientSidebarView(rpc);
   context.subscriptions.push(
-    vscode.commands.registerCommand('overlyCaffeinatedGit.open', () => {
-      if (rpc) GitClientPanel.show(context.extensionUri, rpc);
+    sidebarView,
+    vscode.window.registerWebviewViewProvider(
+      SIDEBAR_VIEW_ID,
+      sidebarView,
+      { webviewOptions: { retainContextWhenHidden: true } },
+    ),
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand('overlyCaffeinatedGit.open', (repoPath?: string) => {
+      if (rpc) GitClientPanel.show(context.extensionUri, rpc, repoPath);
     }),
   );
 

@@ -18,6 +18,7 @@ ui/.vite/
 ui/tests/.commandPalette.test.cjs
 ui/tests/.graphWindow.test.cjs
 ui/tests/.hostVscode.test.cjs
+ui/tests/.hostFocusRepo.test.cjs
 ui/tests/.theme.test.cjs
 ui/tests/.shortcuts.test.cjs
 ui/tests/.branchTree.test.cjs
@@ -64,6 +65,7 @@ vscode-ext/bin/
 vscode-ext/tests/.rpcClient.test.cjs
 vscode-ext/tests/.pathSafety.test.cjs
 vscode-ext/tests/.webviewPanel.test.cjs
+vscode-ext/tests/.sidebarView.test.cjs
 
 # Tauri generated files (icons/config are source; gen/ is regenerated)
 src-tauri/gen/

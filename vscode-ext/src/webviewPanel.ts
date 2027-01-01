@@ -12,6 +12,7 @@
  *                        { type: 'hostEvent', event: { type: 'workspaceFolders', folders } }
  *                        { type: 'hostEvent', event: { type: 'config', config } }
  *                        { type: 'hostEvent', event: { type: 'visibility', visible } }
+ *                        { type: 'hostEvent', event: { type: 'focusRepo', path } }
  */
 import * as vscode from 'vscode';
 import { randomBytes } from 'node:crypto';
@@ -130,7 +131,7 @@ function findAssets(mediaDir: string): WebviewAssets {
 }
 
 /** True for a folder that is itself (or lies inside) a Git work tree. */
-function isInsideGitRepository(folderPath: string): boolean {
+export function isInsideGitRepository(folderPath: string): boolean {
   try {
     let current = resolve(folderPath);
     while (true) {
@@ -145,6 +146,20 @@ function isInsideGitRepository(folderPath: string): boolean {
   }
 }
 
+/** Deduplicated workspace folders that are Git repositories (GIT-56 / GIT-107). */
+export function workspaceGitFolders(): string[] {
+  const folders = vscode.workspace.workspaceFolders ?? [];
+  const seen = new Set<string>();
+  const paths: string[] = [];
+  for (const folder of folders) {
+    const path = folder.uri.fsPath;
+    if (seen.has(path) || !isInsideGitRepository(path)) continue;
+    seen.add(path);
+    paths.push(path);
+  }
+  return paths;
+}
+
 export class GitClientPanel {
   private static current: GitClientPanel | undefined;
 
@@ -153,9 +168,13 @@ export class GitClientPanel {
   private readonly rpc: RpcClient;
   private readonly disposables: vscode.Disposable[] = [];
   private disposed = false;
+  /** GIT-107: repository requested by the sidebar, sent after `ready`. */
+  private pendingFocusPath: string | null = null;
+  private readyReceived = false;
 
-  private constructor(extensionUri: vscode.Uri, rpc: RpcClient) {
+  private constructor(extensionUri: vscode.Uri, rpc: RpcClient, repoPath?: string) {
     this.rpc = rpc;
+    this.pendingFocusPath = repoPath?.trim() || null;
     this.mediaUri = vscode.Uri.joinPath(extensionUri, 'media');
 
     this.panel = vscode.window.createWebviewPanel(
@@ -200,14 +219,27 @@ export class GitClientPanel {
   }
 
   /** Create the panel or bring the existing one to the foreground. */
-  static show(extensionUri: vscode.Uri, rpc: RpcClient): GitClientPanel {
+  static show(extensionUri: vscode.Uri, rpc: RpcClient, repoPath?: string): GitClientPanel {
     if (GitClientPanel.current) {
       GitClientPanel.current.panel.reveal(vscode.ViewColumn.One);
+      GitClientPanel.current.focusRepo(repoPath);
       return GitClientPanel.current;
     }
-    const panel = new GitClientPanel(extensionUri, rpc);
+    const panel = new GitClientPanel(extensionUri, rpc, repoPath);
     GitClientPanel.current = panel;
     return panel;
+  }
+
+  /** Ask the UI to select a specific repository once (or as soon as it is ready). */
+  private focusRepo(repoPath?: string): void {
+    const path = repoPath?.trim();
+    if (!path) return;
+    if (this.readyReceived) this.sendFocusRepo(path);
+    else this.pendingFocusPath = path;
+  }
+
+  private sendFocusRepo(path: string): void {
+    this.post({ type: 'hostEvent', event: { type: 'focusRepo', path } });
   }
 
   /** Dispose the singleton when the extension deactivates. */
@@ -300,10 +332,16 @@ export class GitClientPanel {
       case 'ready': {
         // Settings and visibility must land before workspace folders so
         // auto-opened tabs use the configured page size/scope and do not poll
-        // while the panel is hidden.
+        // while the panel is hidden. focusRepo goes last so it wins over the
+        // initial first-tab selection.
+        this.readyReceived = true;
         this.sendConfig();
         this.sendVisibility(this.panel.visible);
         this.sendWorkspaceFolders();
+        if (this.pendingFocusPath) {
+          this.sendFocusRepo(this.pendingFocusPath);
+          this.pendingFocusPath = null;
+        }
         return;
       }
       case 'openFileInEditor': {
@@ -321,23 +359,10 @@ export class GitClientPanel {
     }
   }
 
-  private workspaceFolders(): string[] {
-    const folders = vscode.workspace.workspaceFolders ?? [];
-    const seen = new Set<string>();
-    const paths: string[] = [];
-    for (const folder of folders) {
-      const path = folder.uri.fsPath;
-      if (seen.has(path) || !isInsideGitRepository(path)) continue;
-      seen.add(path);
-      paths.push(path);
-    }
-    return paths;
-  }
-
   private sendWorkspaceFolders(): void {
     this.post({
       type: 'hostEvent',
-      event: { type: 'workspaceFolders', folders: this.workspaceFolders() },
+      event: { type: 'workspaceFolders', folders: workspaceGitFolders() },
     });
   }
 
