@@ -57,7 +57,9 @@ export type HostEvent =
       folders: string[];
     }
   | { type: 'visibility'; visible: boolean }
-  | { type: 'config'; config: HostConfig };
+  | { type: 'config'; config: HostConfig }
+  /** GIT-107: focus (or open) a specific repository requested from VS Code. */
+  | { type: 'focusRepo'; path: string };
 
 export interface HostBridge {
   kind: HostKind;

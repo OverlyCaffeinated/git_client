@@ -169,17 +169,14 @@ export interface FakeEditor {
 
 export const window = {
   panels: [] as FakePanel[],
-  views: [] as FakeWebviewView[],
   registeredViews: new Map<string, { provider: unknown; options?: unknown }>(),
   warnings: [] as string[],
   editors: [] as FakeEditor[],
-  registeredViewProviders: new Map<string, unknown>(),
   createOutputChannel(): { dispose(): void } {
     return { dispose: () => undefined };
   },
   registerWebviewViewProvider(id: string, provider: unknown, options?: unknown): Disposable {
     window.registeredViews.set(id, { provider, options });
-    window.registeredViewProviders.set(id, provider);
     return { dispose: () => window.registeredViews.delete(id) };
   },
   createWebviewPanel(): FakePanel {

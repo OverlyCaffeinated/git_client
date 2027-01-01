@@ -1308,6 +1308,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
         return;
       }
 
+      // GIT-107: VS Code's sidebar can request a specific repository. Focus an
+      // existing tab by root key, or open it if it is not loaded yet.
+      if (event.type === 'focusRepo') {
+        const target = event.path.trim();
+        if (!target) return;
+        const key = rootKey(target);
+        const existing = key
+          ? tabsRef.current.find(
+              (tab) => rootKey(tab.repoPath) === key || rootKey(tab.snapshot?.path) === key,
+            )
+          : undefined;
+        if (existing) setActiveTabId(existing.id);
+        else void openRepo(target);
+        return;
+      }
+
       if (event.type !== 'workspaceFolders') return;
 
       void (async () => {
@@ -1403,7 +1419,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       disposed = true;
       unsubscribe();
     };
-  }, [applyConfig, checkActiveTab, invalidateStatus, loadStatus, recordRecent, updateTabs]);
+  }, [applyConfig, checkActiveTab, invalidateStatus, loadStatus, openRepo, recordRecent, updateTabs]);
 
   const value = useMemo<AppState>(
     () => ({

@@ -6,9 +6,15 @@
  * repository or clicks "Open Full View". The sidebar stays small and responsive
  * instead of squeezing the three-pane desktop layout into ~300px.
  *
+ * The static HTML shell is loaded once; refresh results are delivered via
+ * `postMessage` so scroll/focus survive updates even with
+ * `retainContextWhenHidden: true`.
+ *
  * Messages (webview → extension):
  *   { type: 'ready' | 'refresh' | 'openFullView' }
  *   { type: 'openRepo', path }
+ * Messages (extension → webview):
+ *   { type: 'repos', repos: SidebarRepo[] }
  */
 import * as vscode from 'vscode';
 import { randomBytes } from 'node:crypto';
@@ -19,28 +25,29 @@ import { workspaceGitFolders } from './webviewPanel';
 export const SIDEBAR_VIEW_ID = 'overlyCaffeinatedGit.sidebar';
 const OPEN_COMMAND = 'overlyCaffeinatedGit.open';
 
-interface SidebarRepo {
+/** Wire-safe row model posted to the sidebar webview. */
+export interface SidebarRepo {
   path: string;
   name: string;
-  branch: string | null;
-  detached: boolean;
-  unborn: boolean;
-  ahead: number;
-  behind: number;
+  head: string;
+  sync: string;
   staged: number;
   unstaged: number;
   untracked: number;
   hasConflicts: boolean;
   operation: string | null;
+  error?: string;
 }
 
-function escapeHtml(value: unknown): string {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+const OPERATION_LABELS: Record<string, string> = {
+  merge: 'merge',
+  rebase: 'rebase',
+  cherryPick: 'cherry-pick',
+  revert: 'revert',
+};
+
+function operationLabel(value: unknown): string | null {
+  return typeof value === 'string' ? (OPERATION_LABELS[value] ?? value) : null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -51,60 +58,52 @@ function count(value: unknown): number {
   return Array.isArray(value) ? value.length : 0;
 }
 
-/** Normalize an `open_repository` snapshot into the compact sidebar model. */
-function asSidebarRepo(path: string, result: unknown): SidebarRepo {
+/** Normalize an `open_repository` result (bare snapshot or wrapper) for the sidebar. */
+export function asSidebarRepo(path: string, result: unknown, error?: string): SidebarRepo {
   const snap = isRecord(result) && isRecord(result.snapshot) ? result.snapshot : result;
   const head = isRecord(snap) && isRecord(snap.head) ? snap.head : null;
   const status = isRecord(snap) && isRecord(snap.status) ? snap.status : null;
   const name =
     isRecord(snap) && typeof snap.name === 'string' && snap.name.trim() ? snap.name : basename(path);
+  if (error) {
+    return {
+      path,
+      name,
+      head: '',
+      sync: '',
+      staged: 0,
+      unstaged: 0,
+      untracked: 0,
+      hasConflicts: false,
+      operation: null,
+      error,
+    };
+  }
   const branch = head && typeof head.branch === 'string' ? head.branch : null;
+  const headText = head?.detached
+    ? 'detached HEAD'
+    : head?.unborn
+      ? 'no commits yet'
+      : branch ?? 'HEAD';
+  const ahead = isRecord(snap) && typeof snap.ahead === 'number' ? snap.ahead : 0;
+  const behind = isRecord(snap) && typeof snap.behind === 'number' ? snap.behind : 0;
+  const sync = `${ahead > 0 ? `↑${ahead}` : ''}${behind > 0 ? `↓${behind}` : ''}`;
   return {
     path,
     name,
-    branch,
-    detached: !!head?.detached,
-    unborn: !!head?.unborn,
-    ahead: isRecord(snap) && typeof snap.ahead === 'number' ? snap.ahead : 0,
-    behind: isRecord(snap) && typeof snap.behind === 'number' ? snap.behind : 0,
+    head: headText,
+    sync,
     staged: status ? count(status.staged) : 0,
     unstaged: status ? count(status.unstaged) : 0,
     untracked: status ? count(status.untracked) : 0,
     hasConflicts: !!status?.hasConflicts,
-    operation:
-      isRecord(snap) && typeof snap.operation === 'string' ? snap.operation : null,
+    operation: operationLabel(isRecord(snap) ? snap.operation : null),
   };
 }
 
-function renderRepo(repo: SidebarRepo): string {
-  const head = repo.detached
-    ? 'detached HEAD'
-    : repo.unborn
-      ? 'no commits yet'
-      : repo.branch ?? 'HEAD';
-  const sync =
-    (repo.ahead > 0 ? `<span class="sync">↑${repo.ahead}</span>` : '') +
-    (repo.behind > 0 ? `<span class="sync">↓${repo.behind}</span>` : '');
-  const changes: string[] = [];
-  if (repo.staged > 0) changes.push(`<span class="badge badge--staged">${repo.staged} staged</span>`);
-  if (repo.unstaged > 0 || repo.untracked > 0) {
-    changes.push(`<span class="badge">${repo.unstaged + repo.untracked} changes</span>`);
-  }
-  if (repo.hasConflicts) changes.push('<span class="badge badge--warn">conflicts</span>');
-  if (repo.operation) changes.push(`<span class="badge badge--warn">${escapeHtml(repo.operation)}</span>`);
-  return `<button type="button" class="repo" data-action="openRepo" data-path="${escapeHtml(repo.path)}" title="${escapeHtml(repo.path)}">
-    <span class="repo-name">${escapeHtml(repo.name)}</span>
-    <span class="repo-head">${escapeHtml(head)}${sync}</span>
-    <span class="repo-changes">${changes.join('') || '<span class="clean">clean</span>'}</span>
-  </button>`;
-}
-
-/** Self-contained sidebar HTML: no external assets, strict per-load nonce CSP. */
-export function buildSidebarHtml(repos: SidebarRepo[], nonce: string): string {
+/** Static sidebar shell with strict per-load nonce CSP and safe DOM updates. */
+export function buildSidebarHtml(nonce: string): string {
   const csp = `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';`;
-  const list = repos.length
-    ? repos.map(renderRepo).join('\n')
-    : '<p class="empty">Open a Git repository in VS Code to see it here.</p>';
   return `<!DOCTYPE html>
 <html lang="en">
   <head>
@@ -180,9 +179,77 @@ export function buildSidebarHtml(repos: SidebarRepo[], nonce: string): string {
         <button type="button" data-action="openFullView" title="Open the full Git Client view">Open Full View</button>
       </div>
     </div>
-    <main class="repos">${list}</main>
+    <main class="repos" id="repos"><p class="empty">Loading repositories…</p></main>
     <script nonce="${nonce}">
       const api = acquireVsCodeApi();
+      const root = document.getElementById('repos');
+
+      function makeBadge(text, extraClass) {
+        const badge = document.createElement('span');
+        badge.className = extraClass ? 'badge ' + extraClass : 'badge';
+        badge.textContent = text;
+        return badge;
+      }
+
+      function renderRepos(repos) {
+        root.replaceChildren();
+        if (!repos.length) {
+          const empty = document.createElement('p');
+          empty.className = 'empty';
+          empty.textContent = 'Open a Git repository in VS Code to see it here.';
+          root.appendChild(empty);
+          return;
+        }
+        for (const repo of repos) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'repo';
+          button.dataset.action = 'openRepo';
+          button.dataset.path = repo.path;
+          button.title = repo.path;
+
+          const name = document.createElement('span');
+          name.className = 'repo-name';
+          name.textContent = repo.name;
+          button.appendChild(name);
+
+          const head = document.createElement('span');
+          head.className = 'repo-head';
+          head.textContent = repo.error ? '' : repo.head;
+          if (!repo.error && repo.sync) {
+            const sync = document.createElement('span');
+            sync.className = 'sync';
+            sync.textContent = repo.sync;
+            head.appendChild(sync);
+          }
+          button.appendChild(head);
+
+          const changes = document.createElement('span');
+          changes.className = 'repo-changes';
+          if (repo.error) {
+            changes.appendChild(makeBadge(repo.error, 'badge--warn'));
+          } else {
+            if (repo.staged > 0) changes.appendChild(makeBadge(repo.staged + ' staged', 'badge--staged'));
+            const others = repo.unstaged + repo.untracked;
+            if (others > 0) changes.appendChild(makeBadge(others + ' changes'));
+            if (repo.hasConflicts) changes.appendChild(makeBadge('conflicts', 'badge--warn'));
+            if (repo.operation) changes.appendChild(makeBadge(repo.operation, 'badge--warn'));
+            if (!changes.childNodes.length) {
+              const clean = document.createElement('span');
+              clean.className = 'clean';
+              clean.textContent = 'clean';
+              changes.appendChild(clean);
+            }
+          }
+          button.appendChild(changes);
+          root.appendChild(button);
+        }
+      }
+
+      window.addEventListener('message', (event) => {
+        const data = event.data;
+        if (data && data.type === 'repos' && Array.isArray(data.repos)) renderRepos(data.repos);
+      });
       document.addEventListener('click', (event) => {
         const target = event.target instanceof Element ? event.target.closest('[data-action]') : null;
         if (!target) return;
@@ -199,10 +266,15 @@ export function buildSidebarHtml(repos: SidebarRepo[], nonce: string): string {
 export class GitClientSidebarView implements vscode.WebviewViewProvider {
   private view: vscode.WebviewView | undefined;
   private readonly disposables: vscode.Disposable[] = [];
+  /** Generation counter so overlapping refreshes cannot apply stale results. */
+  private refreshGeneration = 0;
 
   constructor(private readonly rpc: RpcClient) {}
 
   resolveWebviewView(webviewView: vscode.WebviewView): void {
+    // A re-resolve can happen before the previous view's onDidDispose fires;
+    // clean up its listeners first so they never accumulate or clobber this one.
+    this.dispose();
     this.view = webviewView;
     webviewView.webview.options = { enableScripts: true };
     webviewView.webview.onDidReceiveMessage(
@@ -210,47 +282,55 @@ export class GitClientSidebarView implements vscode.WebviewViewProvider {
       undefined,
       this.disposables,
     );
-    webviewView.onDidDispose(() => this.dispose(), undefined, this.disposables);
+    webviewView.onDidDispose(
+      () => {
+        if (this.view === webviewView) this.dispose();
+      },
+      undefined,
+      this.disposables,
+    );
     webviewView.onDidChangeVisibility(
       () => {
-        if (webviewView.visible) void this.refresh();
+        if (webviewView.visible && this.view === webviewView) void this.refresh();
       },
       undefined,
       this.disposables,
     );
     vscode.workspace.onDidChangeWorkspaceFolders(
-      () => void this.refresh(),
+      () => {
+        if (this.view === webviewView) void this.refresh();
+      },
       undefined,
       this.disposables,
     );
-    this.render([]);
+    // Load the static shell once; subsequent updates go through postMessage.
+    webviewView.webview.html = buildSidebarHtml(randomBytes(16).toString('base64'));
     void this.refresh();
   }
 
-  /** Re-read workspace repositories and update the sidebar view. */
+  /** Re-read workspace repositories and post them to the sidebar view. */
   async refresh(): Promise<void> {
-    if (!this.view) return;
+    const gen = ++this.refreshGeneration;
+    const view = this.view;
+    if (!view) return;
     const repos: SidebarRepo[] = [];
     for (const path of workspaceGitFolders()) {
+      if (gen !== this.refreshGeneration || this.view !== view) return;
       try {
         const result = await this.rpc.call('open_repository', {
           path,
           opts: { limit: 1, includeStatus: true },
         });
+        if (gen !== this.refreshGeneration || this.view !== view) return;
         repos.push(asSidebarRepo(path, result));
-      } catch {
-        // A missing or broken repository must not break the sidebar: show the
-        // folder anyway so the user can open the full UI to inspect the error.
-        repos.push(asSidebarRepo(path, null));
+      } catch (error) {
+        if (gen !== this.refreshGeneration || this.view !== view) return;
+        const detail = error instanceof Error ? error.message : '';
+        repos.push(asSidebarRepo(path, null, 'unavailable' + (detail ? `: ${detail}` : '')));
       }
     }
-    this.render(repos);
-  }
-
-  private render(repos: SidebarRepo[]): void {
-    if (!this.view) return;
-    const nonce = randomBytes(16).toString('base64');
-    this.view.webview.html = buildSidebarHtml(repos, nonce);
+    if (gen !== this.refreshGeneration || this.view !== view) return;
+    void view.webview.postMessage({ type: 'repos', repos }).then(undefined, () => undefined);
   }
 
   private async onMessage(message: unknown): Promise<void> {
@@ -261,15 +341,22 @@ export class GitClientSidebarView implements vscode.WebviewViewProvider {
         await this.refresh();
         return;
       case 'openFullView':
-      case 'openRepo':
         await vscode.commands.executeCommand(OPEN_COMMAND);
         return;
+      case 'openRepo': {
+        const repoPath =
+          typeof message.path === 'string' && message.path.trim() ? message.path.trim() : undefined;
+        await vscode.commands.executeCommand(OPEN_COMMAND, repoPath);
+        return;
+      }
       default:
         return;
     }
   }
 
-  private dispose(): void {
+  /** Public so extension deactivation can dispose workspace listeners. */
+  dispose(): void {
+    this.refreshGeneration += 1;
     this.view = undefined;
     while (this.disposables.length) this.disposables.pop()?.dispose();
   }

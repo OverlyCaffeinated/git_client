@@ -227,6 +227,39 @@ test('webviewPanel relies on the ready handshake, not retry timers', () => {
   assert.match(source, /case 'ready':/);
 });
 
+test('focusRepo targets a specific repo before ready and on an already-open panel', async () => {
+  GitClientPanel.disposeCurrent();
+  const root = makeExtension(true);
+  const first = GitClientPanel.show(Uri.file(root), rpc(), '/repos/B');
+  const panel = window.panels[window.panels.length - 1];
+  const view = panel.webview;
+  assert.deepEqual(view.posted, [], 'focusRepo must wait for the ready handshake');
+
+  view.fire({ type: 'ready' });
+  await Promise.resolve();
+  const configEvent = view.posted[0];
+  const visibilityEvent = view.posted[1];
+  const foldersEvent = view.posted[2];
+  const focusEvent = view.posted[3];
+  assert.equal(configEvent.type, 'hostEvent');
+  assert.equal(visibilityEvent.type, 'hostEvent');
+  assert.equal(foldersEvent.type, 'hostEvent');
+  assert.deepEqual(focusEvent, {
+    type: 'hostEvent',
+    event: { type: 'focusRepo', path: '/repos/B' },
+  });
+
+  // Clicking another repo while the panel is already open sends a new focus event.
+  view.posted.length = 0;
+  const same = GitClientPanel.show(Uri.file(root), rpc(), '/repos/C');
+  assert.equal(same, first);
+  assert.deepEqual(panel.revealed, [1]);
+  assert.deepEqual(view.posted, [
+    { type: 'hostEvent', event: { type: 'focusRepo', path: '/repos/C' } },
+  ]);
+  GitClientPanel.disposeCurrent();
+});
+
 test('manifest places the icon on the command and keeps the palette title short', () => {
   const manifest = JSON.parse(readFileSync(join(__dirname, '..', 'package.json'), 'utf8'));
   const command = manifest.contributes.commands.find(

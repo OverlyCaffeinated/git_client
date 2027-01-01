@@ -18,17 +18,19 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push({ dispose: () => rpc?.dispose() });
 
   // GIT-107: register the Activity Bar sidebar webview alongside the full editor panel.
+  const sidebarView = new GitClientSidebarView(rpc);
   context.subscriptions.push(
+    sidebarView,
     vscode.window.registerWebviewViewProvider(
       SIDEBAR_VIEW_ID,
-      new GitClientSidebarView(rpc),
+      sidebarView,
       { webviewOptions: { retainContextWhenHidden: true } },
     ),
   );
 
   context.subscriptions.push(
-    vscode.commands.registerCommand('overlyCaffeinatedGit.open', () => {
-      if (rpc) GitClientPanel.show(context.extensionUri, rpc);
+    vscode.commands.registerCommand('overlyCaffeinatedGit.open', (repoPath?: string) => {
+      if (rpc) GitClientPanel.show(context.extensionUri, rpc, repoPath);
     }),
   );
 
