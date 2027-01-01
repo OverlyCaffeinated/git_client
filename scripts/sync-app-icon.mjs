@@ -145,7 +145,8 @@ function resizeRgba(source, targetSize) {
   const scale = width / targetSize;
   const premulAt = (x, y, channel) => {
     const src = (y * width + x) * 4;
-    return pixels[src + channel] * pixels[src + 3];
+    // Alpha is not premultiplied; only RGB channels are scaled by alpha.
+    return channel === 3 ? pixels[src + 3] : pixels[src + channel] * pixels[src + 3];
   };
   for (let y = 0; y < targetSize; y += 1) {
     for (let x = 0; x < targetSize; x += 1) {
